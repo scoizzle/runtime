@@ -5,7 +5,18 @@
 # Runs the arena-scope benchmark matrix (configurations x shapes x repetitions)
 # with ArenaBench.dll and summarises it.
 #
-# Usage: run-bench.sh <CORE_ROOT> <ArenaBench.dll> <out-dir> [--quick]
+# Usage: run-bench.sh <CORE_ROOT> <ArenaBench.dll> <out-dir> [options]
+#
+# Options (any order):
+#   --quick            1 repetition and a tenth of the iterations
+#   --configs a,b,c    run only these configurations (default: all)
+#   --shapes S1,S3     run only these shapes (default: all)
+#   --reps N           repetitions per cell (default 5, or 1 with --quick)
+#   --verify           contract check instead of the matrix: each selected
+#                      shape once, a twentieth of the iterations, scope mode
+#                      with DOTNET_GCArenaUnsafeNoBarrier=1 and
+#                      DOTNET_GCArenaVerifyClose=1; prints VERIFY <shape>
+#                      PASS|FAIL and exits non-zero if any shape fails
 #
 # Writes <out-dir>/results.jsonl (one JSON line per run, with "config",
 # "shape" and "rep" added), <out-dir>/runs.log (stderr of every run) and
@@ -21,16 +32,34 @@ if [[ "${ARENA_LOCK_HELD:-}" != 1 ]]; then
     exec "$LOCK_SCRIPT" bash "$(readlink -f "${BASH_SOURCE[0]}")" "$@"
 fi
 
-if [[ $# -lt 3 || $# -gt 4 || ( $# -eq 4 && "$4" != --quick ) ]]; then
-    echo "usage: $0 <CORE_ROOT> <ArenaBench.dll> <out-dir> [--quick]" >&2
+usage() {
+    echo "usage: $0 <CORE_ROOT> <ArenaBench.dll> <out-dir> [--quick] [--configs a,b,c] [--shapes S1,S3] [--reps N] [--verify]" >&2
+    [[ $# -gt 0 ]] && echo "run-bench: $*" >&2
     exit 2
-fi
+}
 
+[[ $# -ge 3 ]] || usage
 core_root=$(readlink -f "$1")
 bench_dll=$(readlink -f "$2")
 out_dir=$3
+shift 3
+
 quick=0
-[[ $# -eq 4 ]] && quick=1
+verify=0
+config_list=""
+shape_list=""
+reps_arg=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --quick) quick=1 ;;
+        --verify) verify=1 ;;
+        --configs) [[ $# -ge 2 && -n "$2" ]] || usage "--configs needs a value"; config_list=$2; shift ;;
+        --shapes) [[ $# -ge 2 && -n "$2" ]] || usage "--shapes needs a value"; shape_list=$2; shift ;;
+        --reps) [[ $# -ge 2 && "$2" =~ ^[1-9][0-9]*$ ]] || usage "--reps needs a positive integer"; reps_arg=$2; shift ;;
+        *) usage "unknown argument $1" ;;
+    esac
+    shift
+done
 
 [[ -x "$core_root/corerun" ]] || { echo "run-bench: no corerun in $core_root" >&2; exit 2; }
 [[ -f "$bench_dll" ]] || { echo "run-bench: $bench_dll not found" >&2; exit 2; }
@@ -57,35 +86,128 @@ s1_iter=800000
 s2_iter=70000
 s3_iter=700
 s3_think=10
-if [[ $quick == 1 ]]; then
+if [[ $verify == 1 ]]; then
+    # One twentieth of the normal iterations: the oracle suspends the EE and
+    # walks the whole heap at every scope close.
+    s1_iter=$((s1_iter / 20))
+    s2_iter=$((s2_iter / 20))
+    s3_iter=$((s3_iter / 20))
+elif [[ $quick == 1 ]]; then
     reps=1
     s1_iter=$((s1_iter / 10))
     s2_iter=$((s2_iter / 10))
     s3_iter=$((s3_iter / 10))
 fi
+[[ -n "$reps_arg" ]] && reps=$reps_arg
 
-shapes=(S1 S2 S3)
+all_shapes=(S1 S2 S3)
 declare -A shape_args=(
     [S1]="--threads 1 --think-ms 0 --iterations $s1_iter"
     [S2]="--threads 12 --think-ms 0 --iterations $s2_iter"
     [S3]="--threads 256 --think-ms $s3_think --iterations $s3_iter"
 )
 
-configs=(off-plain off-scope on-scope forcegen0-scope biggen0-plain)
+# wb3-*: DOTNET_GCWriteBarrier=3 selects the existing non-region ("server")
+# write barrier, which marks a card on (nearly) every reference store into the
+# heap: a proxy for the cost an always-marking arena barrier would add.
+# on-scope-q8k: arena quantum = the normal gen0 quantum (8 KB), separating
+# "fewer allocator slow-path trips" from the GC effect of arenas.
+all_configs=(off-plain off-scope on-scope on-scope-q8k forcegen0-scope biggen0-plain wb3-plain wb3-scope)
 declare -A config_env=(
     [off-plain]=""
     [off-scope]=""
     [on-scope]="DOTNET_GCArenaUnsafeNoBarrier=1"
+    [on-scope-q8k]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaQuantum=0x2000"
     [forcegen0-scope]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaForceGen0=1"
     [biggen0-plain]="DOTNET_GCgen0size=0x10000000"
+    [wb3-plain]="DOTNET_GCWriteBarrier=3"
+    [wb3-scope]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCWriteBarrier=3"
 )
 declare -A config_mode=(
     [off-plain]=plain
     [off-scope]=scope
     [on-scope]=scope
+    [on-scope-q8k]=scope
     [forcegen0-scope]=scope
     [biggen0-plain]=plain
+    [wb3-plain]=plain
+    [wb3-scope]=scope
 )
+
+# Comma-separated selection, validated and kept in the canonical order.
+select_from() {   # $1 = selection ("" = all), rest = known names
+    local sel=$1; shift
+    local -a picked=()
+    local name item found
+    if [[ -z "$sel" ]]; then
+        echo "$*"
+        return
+    fi
+    IFS=, read -r -a items <<< "$sel"
+    for item in "${items[@]}"; do
+        found=0
+        for name in "$@"; do [[ "$item" == "$name" ]] && found=1; done
+        [[ $found == 1 ]] || { echo "run-bench: unknown name '$item' (known: $*)" >&2; return 1; }
+    done
+    for name in "$@"; do
+        for item in "${items[@]}"; do
+            if [[ "$item" == "$name" ]]; then picked+=("$name"); break; fi
+        done
+    done
+    echo "${picked[*]}"
+}
+config_sel=$(select_from "$config_list" "${all_configs[@]}") || usage "bad --configs"
+shape_sel=$(select_from "$shape_list" "${all_shapes[@]}") || usage "bad --shapes"
+read -r -a configs <<< "$config_sel"
+read -r -a shapes <<< "$shape_sel"
+
+if [[ $verify == 1 ]]; then
+    verify_failures=0
+    for shape in "${shapes[@]}"; do
+        label="verify/$shape"
+        err="$out_dir/verify-$shape.stderr"
+        # shellcheck disable=SC2086
+        cmd=(env -i PATH="$PATH" HOME="$HOME" LANG=C
+             DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaVerifyClose=1
+             "$core_root/corerun" "$bench_dll"
+             --mode scope --bytes "$bytes" --warmup "$warmup" --label "$label"
+             ${shape_args[$shape]})
+        echo "run-bench: $label: ${cmd[*]:4}" >&2
+        echo "== $label: ${cmd[*]:4}" >> "$log"
+        set +e
+        line=$(timeout 1800 "${cmd[@]}" 2> "$err")
+        rc=$?
+        set -e
+        cat "$err" >> "$log"
+        reason=""
+        if [[ $rc -ne 100 || "$line" != "{"*"}" ]]; then
+            reason="exit=$rc"
+        else
+            printf '{"config":"verify","shape":"%s","rep":1,%s\n' "$shape" "${line#\{}" >> "$results"
+            # active: every enter returned true; arena13: oracle checks in the measured phase.
+            reason=$(python3 -I -c '
+import json, sys
+r = json.loads(sys.argv[1])
+bad = []
+if not r.get("active"): bad.append("not active (enterFalse=%s)" % r.get("enterFalse"))
+if r.get("arena13_closeChecks", 0) <= 0: bad.append("counter 13 did not grow")
+print("; ".join(bad))' "$line")
+            [[ -n "$reason" ]] && reason="exit=$rc ($reason)"
+        fi
+        if [[ -z "$reason" ]]; then
+            echo "VERIFY $shape PASS"
+        else
+            echo "VERIFY $shape FAIL $reason"
+            tail -n 10 "$err" | sed 's/^/    /'
+            verify_failures=$((verify_failures + 1))
+        fi
+    done
+    if [[ $verify_failures -ne 0 ]]; then
+        echo "run-bench: $verify_failures shape(s) failed the contract check" >&2
+        exit 1
+    fi
+    exit 0
+fi
 
 failures=0
 for shape in "${shapes[@]}"; do
@@ -117,13 +239,19 @@ for shape in "${shapes[@]}"; do
     done
 done
 
-python3 -I - "$results" "$s3_think" "$bytes" "$reps" > "$table" <<'PY'
+scope_configs=()
+for config in "${configs[@]}"; do
+    [[ ${config_mode[$config]} == scope ]] && scope_configs+=("$config")
+done
+scope_csv=$(IFS=,; echo "${scope_configs[*]}")
+python3 -I - "$results" "$s3_think" "$bytes" "$reps" "$(IFS=,; echo "${configs[*]}")" "$(IFS=,; echo "${shapes[*]}")" "$scope_csv" > "$table" <<'PY'
 import json, statistics, sys
 
 path, s3_think, bytes_per_iter, reps = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+configs = sys.argv[5].split(",")
+shapes = sys.argv[6].split(",")
+scope_configs = set(c for c in sys.argv[7].split(",") if c)
 rows = [json.loads(l) for l in open(path) if l.strip()]
-configs = ["off-plain", "off-scope", "on-scope", "forcegen0-scope", "biggen0-plain"]
-shapes = ["S1", "S2", "S3"]
 
 def med(rs, k):
     return statistics.median(r[k] for r in rs)
@@ -133,7 +261,8 @@ def fmt(v, digits=0):
 
 hdr = ["config", "shape", "active", "elapsed ms median (min-max)", "iter/s", "gen0-only GCs", "gen1 GCs",
        "gen2 GCs", "promoted bytes total", "total pause ms", "pause p50/p99/max ms", "peak RSS MB",
-       "max heap MB", "CPU cores"]
+       "max heap MB", "CPU cores", "max committed MB (samples)", "c5 regions acquired", "c8 folded at GC",
+       "c9 eph GCs in place", "c10 walked MB"]
 out = ["| " + " | ".join(hdr) + " |", "|" + "|".join("---" for _ in hdr) + "|"]
 mismatch_runs = []
 failed = []
@@ -161,7 +290,13 @@ for shape in shapes:
             fmt(med(ok, "peakRssBytes") / 2**20, 1),
             fmt(med(ok, "maxHeapAfterGcBytes") / 2**20, 1),
             fmt(med(ok, "avgCoresBusy"), 2),
-        ]) + " |")
+            f'{fmt(med(ok, "maxCommittedBytes") / 2**20, 1)} ({fmt(med(ok, "heapSamples"))})',
+        ] + ([
+            fmt(med(ok, "arena5_regionsAcquired")),
+            fmt(med(ok, "arena8_regionsToGen0AtGC")),
+            fmt(med(ok, "arena9_ephemeralGCsWithArena")),
+            fmt(med(ok, "arena10_arenaBytesWalkedAsRoots") / 2**20, 1),
+        ] if config in scope_configs else ["-"] * 4)) + " |")
 
 out.append("")
 out.append(f"Medians over {reps} repetition(s) per cell. All runs: DOTNET_gcServer=0 DOTNET_gcConcurrent=0, "
@@ -171,6 +306,11 @@ out.append("GC counts are by condemned generation: gen0-only = count(0)-count(1)
            "gen2 = count(2). Promoted bytes and pause percentiles come from the in-process GC event listener; "
            "max heap is the largest post-GC heap size (GCHeapStats generation sizes) over all GCs; "
            "CPU cores = process CPU time / elapsed.")
+out.append("max committed = largest GCMemoryInfo.TotalCommittedBytes, read once per GC after it ends "
+           "(samples = GCs sampled); it misses growth between GCs, so for runs with few GCs see peak RSS. "
+           "c5/c8/c9/c10 = deltas over the measured phase of arena counters 5 (regions acquired), 8 (regions "
+           "folded at GC start), 9 (ephemeral GCs that left arenas in place) and 10 (arena bytes walked as roots), "
+           "scope-mode rows only.")
 out.append("gcCountMismatch (CollectionCount(0) delta minus listener GC records): " +
            ("0 in every run." if not mismatch_runs else "; ".join(mismatch_runs)))
 if failed:
