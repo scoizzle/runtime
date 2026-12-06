@@ -843,15 +843,22 @@ unsigned int GCHeap::WhichGeneration (Object* object)
     }
 #endif
     gc_heap* hp = gc_heap::heap_of (o);
-    unsigned int g = hp->object_gennum (o);
 #ifdef ARENA_SCOPES
     // Arena regions are encoded as gen2 so that ephemeral GCs skip them, but
-    // their objects are logically gen0.
-    if ((g == max_generation) && gc_heap::arena_enabled_p && gc_heap::arena_region_p (o))
+    // their objects are logically gen0. The flag is tested before the
+    // generation is read: a fold on another thread sets generation 0 before it
+    // clears the flag, so a cleared flag means the generation read below is 0.
+    if (gc_heap::arena_enabled_p)
     {
-        g = 0;
+        if (gc_heap::arena_region_p (o))
+        {
+            dprintf (3, ("%zx is in an arena (gen 0)", (size_t)object));
+            return 0;
+        }
+        VOLATILE_MEMORY_BARRIER();
     }
 #endif //ARENA_SCOPES
+    unsigned int g = hp->object_gennum (o);
     dprintf (3, ("%zx is in gen %d", (size_t)object, g));
     return g;
 }
@@ -948,9 +955,14 @@ bool GCHeap::IsEphemeral (Object* object)
 #endif
     gc_heap* hp = gc_heap::heap_of (o);
 #ifdef ARENA_SCOPES
-    if (gc_heap::arena_enabled_p && gc_heap::arena_region_p (o))
+    // Flag first, then the generation (see WhichGeneration).
+    if (gc_heap::arena_enabled_p)
     {
-        return true;
+        if (gc_heap::arena_region_p (o))
+        {
+            return true;
+        }
+        VOLATILE_MEMORY_BARRIER();
     }
 #endif //ARENA_SCOPES
     return !!hp->ephemeral_pointer_p (o);
@@ -1982,6 +1994,20 @@ GCHeap::GarbageCollectGeneration (unsigned int gen, gc_reason reason)
 
 size_t GCHeap::GetTotalBytesInUse ()
 {
+#ifdef ARENA_SCOPES
+    // Open arenas are on no generation list, so their bytes are added below.
+    // The open list and the arenas' region chains change only under
+    // more_space_lock_soh (or with the EE suspended, which the gc lock
+    // excludes), and an arena_state is freed when its thread dies, so the walk
+    // holds that lock. It is taken before the gc lock, the order an
+    // allocation-triggered GC uses.
+    bool arena_locked_p = gc_heap::arena_enabled_p;
+    if (arena_locked_p)
+    {
+        gc_heap::enter_spin_lock_msl (&gc_heap::more_space_lock_soh);
+    }
+#endif //ARENA_SCOPES
+
     // take lock here to ensure gc_heap::n_heaps doesn't change under us
     enter_spin_lock (&pGenGCHeap->gc_lock);
 
@@ -1996,7 +2022,19 @@ size_t GCHeap::GetTotalBytesInUse ()
 #else
     size_t tot_size = ApproxTotalBytesInUse();
 #endif //MULTIPLE_HEAPS
+#ifdef ARENA_SCOPES
+    if (arena_locked_p)
+    {
+        tot_size += gc_heap::arena_open_used_bytes();
+    }
+#endif //ARENA_SCOPES
     leave_spin_lock (&pGenGCHeap->gc_lock);
+#ifdef ARENA_SCOPES
+    if (arena_locked_p)
+    {
+        leave_spin_lock (&gc_heap::more_space_lock_soh);
+    }
+#endif //ARENA_SCOPES
 
     return tot_size;
 }

@@ -1631,6 +1631,14 @@ void gc_heap::do_post_gc()
 
     update_recorded_gen_data (last_gc_info);
     last_gc_info->heap_size = get_total_heap_size();
+#ifdef ARENA_SCOPES
+    // Open arenas are on no generation list. Reported only; get_total_heap_size
+    // itself also feeds tuning and stays generation-based. EE still suspended.
+    if (arena_open_list != nullptr)
+    {
+        last_gc_info->heap_size += arena_open_used_bytes();
+    }
+#endif //ARENA_SCOPES
     last_gc_info->fragmentation = get_total_fragmentation();
     if (settings.exit_memory_load != 0)
         last_gc_info->memory_load = settings.exit_memory_load;

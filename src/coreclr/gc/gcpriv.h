@@ -1537,6 +1537,16 @@ float median_of_3 (float a, float b, float c);
 #ifdef ARENA_SCOPES
 // Arena scope prototype.
 //
+// The contract code inside a scope must obey: while a scope is open, and at the
+// moment it closes, no heap object outside that scope's arena regions may
+// refer to an object inside them. Stack slots, registers and GC handles are
+// fine. Finalizable objects and large objects allocated inside the scope are
+// outside the arena and count as outside. Nothing enforces this (there is no
+// write barrier check); GCArenaVerifyClose checks it when a scope closes or
+// spills. A violation is a dangling reference: once the arena is folded into
+// gen0 the referring older object has no card, and a later gen0 GC frees the
+// target.
+//
 // While a scope is open on a thread (and has not spilled), that thread's small
 // object allocations are served from private regions that are on no
 // generation's region list and are encoded as gen2/plan gen2 in the region
@@ -2533,13 +2543,18 @@ private:
     PER_HEAP_ISOLATED_METHOD bool arena_owns_p (arena_state* arena, uint8_t* o);
     PER_HEAP_ISOLATED_METHOD void arena_check_region_objects (heap_segment* region, int align_const, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_check_contract (arena_state* arena);
-    PER_HEAP_ISOLATED_METHOD void arena_verify_close (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_verify_suspend ();
+    PER_HEAP_ISOLATED_METHOD void arena_verify_suspended (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_verify_restart ();
+    PER_HEAP_ISOLATED_METHOD size_t arena_open_used_bytes ();
     PER_HEAP_ISOLATED_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
 
     // True if arena scopes can be opened (GCArenaUnsafeNoBarrier and not GCArenaForceGen0).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_enabled_p;
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_max_size;
-    // GCArenaVerifyClose: check the scope contract when each scope closes.
+    // GCArenaQuantum: the minimum quantum an arena hands to a context.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_quantum;
+    // GCArenaVerifyClose: check the scope contract when each scope closes or spills.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_close_p;
     // Open (active or spilled) scopes. See arena_state for the locking rules.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_state* arena_open_list;

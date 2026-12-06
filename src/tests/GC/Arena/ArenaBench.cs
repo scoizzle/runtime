@@ -9,13 +9,17 @@
 // calls are replaced by inert stubs) and prints one JSON line with GC counts,
 // promoted bytes, pause distribution, peak memory and arena counters.
 //
-// Arena scope contract obeyed by the code that runs inside a scope
-// (RunIteration and everything it calls): it allocates only plain object
-// graphs, arrays and strings created with new string(char, n); it reads and
-// writes only objects it allocated itself plus primitives in locals; it never
-// writes a static, never creates a delegate, never throws, never locks, and
-// only calls methods that were JIT-compiled during the unscoped warm-up.
-// Results are returned as primitives and checked after the scope is closed.
+// The arena scope contract: while a scope is open, and at the moment it
+// closes, no heap object outside that scope's arena regions may refer to an
+// object inside them (stack slots and GC handles are fine); finalizable and
+// large objects allocated in the scope count as outside. The code that runs
+// inside a scope here (RunIteration and everything it calls) obeys it by
+// construction: it allocates only plain object graphs, small arrays and
+// strings created with new string(char, n); it reads and writes only objects
+// it allocated itself plus primitives in locals; it never writes a static,
+// never creates a delegate, never throws, never locks, and only calls methods
+// that were JIT-compiled during the unscoped warm-up. Results are returned as
+// primitives and checked after the scope is closed.
 // The measurement machinery (event listener, heap sampling) runs only on the
 // event dispatch thread and the main thread, never inside a scope.
 

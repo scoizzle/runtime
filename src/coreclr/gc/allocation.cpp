@@ -5849,16 +5849,18 @@ CObjectHeader* gc_heap::allocate_uoh_object (size_t jsize, uint32_t flags, int g
 // Arena scope prototype. See arena_state in gcpriv.h for the model and the
 // locking rules. Everything here is workstation GC with regions only.
 
-// Arena allocation hands out generous quanta because every trip through the
-// allocation slow path costs a lock acquisition.
-#define ARENA_MIN_ALLOCATION_QUANTUM ((size_t)32 * 1024)
-
 void gc_heap::arena_initialize()
 {
     arena_enabled_p = GCConfig::GetGCArenaUnsafeNoBarrier() && !GCConfig::GetGCArenaForceGen0();
     int64_t max_size = GCConfig::GetGCArenaMaxSize();
     // 0 or a negative value means no cap.
     arena_max_size = (max_size > 0) ? (size_t)max_size : SIZE_MAX;
+    // Arena allocation hands out generous quanta by default (0x8000) because
+    // every trip through the allocation slow path costs a lock acquisition.
+    // Values below the normal allocation quantum act like it (see
+    // arena_try_allocate).
+    int64_t quantum = GCConfig::GetGCArenaQuantum();
+    arena_quantum = (quantum > 0) ? (size_t)quantum : 0;
     arena_verify_close_p = arena_enabled_p && GCConfig::GetGCArenaVerifyClose();
     arena_open_list = nullptr;
     memset (arena_counters, 0, sizeof (arena_counters));
@@ -5970,13 +5972,22 @@ void gc_heap::arena_exit (alloc_context* acontext)
         return;
     }
 
+    enter_spin_lock_msl (&more_space_lock_soh);
+
     if (arena_verify_close_p && (arena->state == arena_active))
     {
-        arena_verify_close (arena);
+        // The check and the fold happen under one suspension, so no reference
+        // can be stored between them.
+        arena_verify_suspend();
+        arena_verify_suspended (arena);
+        arena_exit_locked (arena, acontext);
+        arena_verify_restart();
+    }
+    else
+    {
+        arena_exit_locked (arena, acontext);
     }
 
-    enter_spin_lock_msl (&more_space_lock_soh);
-    arena_exit_locked (arena, acontext);
     leave_spin_lock (&more_space_lock_soh);
 
     arena_count (arena_cnt_scopes_closed, 1);
@@ -6259,7 +6270,7 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
 {
     size_t pad = Align (min_obj_size, align_const);
     size_t padded_size = size + pad;
-    size_t quantum = max (allocation_quantum, ARENA_MIN_ALLOCATION_QUANTUM);
+    size_t quantum = max (allocation_quantum, arena_quantum);
 
     if (settings.pause_mode != pause_no_gc)
     {
@@ -6325,16 +6336,35 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
     // Spill: fold what the scope allocated so far into gen0 and serve the rest
     // of the scope from gen0. A spilled scope must never use an arena again
     // (references from folded objects promoted later to newer arena objects
-    // would have no cards).
+    // would have no cards). The fold makes the arena's objects gen0 objects
+    // with no cards, so the contract must hold here as it does at close.
     arena_fix_context (acontext, TRUE, FALSE);
-    size_t folded = arena_fold (arena, false);
-    arena_count (arena_cnt_regions_folded_cap, (int64_t)folded);
-    arena->state = arena_spilled;
+
+    bool verifying_p = arena_verify_close_p;
+    if (verifying_p)
+    {
+        // Waiting for the gc lock lets a GC run, which may fold the arena
+        // itself (a blocking gen2 GC) and retire the parked quantum.
+        arena_verify_suspend();
+        arena_verify_suspended (arena);
+    }
+
+    if (arena->state == arena_active)
+    {
+        size_t folded = arena_fold (arena, false);
+        arena_count (arena_cnt_regions_folded_cap, (int64_t)folded);
+        arena->state = arena_spilled;
+    }
 
     acontext->alloc_ptr = arena->saved_alloc_ptr;
     acontext->alloc_limit = arena->saved_alloc_limit;
     arena->saved_alloc_ptr = 0;
     arena->saved_alloc_limit = 0;
+
+    if (verifying_p)
+    {
+        arena_verify_restart();
+    }
 
     leave_spin_lock (&more_space_lock_soh);
     return true;
@@ -6363,9 +6393,15 @@ size_t gc_heap::arena_fold (arena_state* arena, bool during_gc_p)
         assert (heap_segment_allocated (region) <= heap_segment_committed (region));
         assert (!heap_segment_swept_in_plan (region));
 
-        region->flags &= ~(heap_segment_flags_arena | heap_segment_flags_demoted);
+        // Generation 0 is published (heap_segment and region table) before the
+        // arena flag is cleared. GCHeap::WhichGeneration and IsEphemeral run
+        // concurrently on other threads and test the flag before reading the
+        // generation, so they see either "arena" (logically gen0) or gen0,
+        // never "gen2 and not arena".
         set_region_gen_num (region, 0);
         heap_segment_plan_gen_num (region) = 0;
+        VOLATILE_MEMORY_BARRIER();
+        region->flags &= ~(heap_segment_flags_arena | heap_segment_flags_demoted);
 
         folded_bytes += heap_segment_allocated (region) - heap_segment_mem (region);
 
@@ -6566,13 +6602,16 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
     }
 }
 
-// Close-time contract oracle (GCArenaVerifyClose).
+// Contract oracle (GCArenaVerifyClose).
 //
-// The contract: when a scope closes, no object outside the scope's arena may
-// refer to an object inside it. Results may only leave a scope through the
-// stack, registers and GC handles. Folding an arena turns its objects into
-// gen0 objects, and a reference to them from an older object would have no
-// card, so a violation is a dangling-reference bug waiting to happen.
+// The contract (see arena_state in gcpriv.h): while a scope is open, and at the
+// moment it closes, no heap object outside that scope's arena regions may refer
+// to an object inside them; stack slots, registers and GC handles are fine.
+// Finalizable and large objects allocated in the scope are outside. Folding an
+// arena (at close, at the size cap, or in a blocking gen2 GC) turns its objects
+// into gen0 objects, and a reference to them from an older object would have
+// no card, so a violation is a dangling-reference bug waiting to happen. The
+// oracle checks the contract at every fold.
 
 bool gc_heap::arena_owns_p (arena_state* arena, uint8_t* o)
 {
@@ -6616,7 +6655,7 @@ void gc_heap::arena_check_region_objects (heap_segment* region, int align_const,
                 if (arena_owns_p (arena, child))
                 {
                     fprintf (stderr,
-                        "ARENA CONTRACT VIOLATION: object %p (method table %p) slot %p refers to %p in a closing arena scope\n",
+                        "ARENA CONTRACT VIOLATION: object %p (method table %p) slot %p refers to %p in an arena scope that is being folded (closed or spilled)\n",
                         (void*)o, (void*)method_table (o), (void*)poo, (void*)child);
                     fflush (stderr);
                     FATAL_GC_ERROR();
@@ -6666,10 +6705,14 @@ void gc_heap::arena_check_contract (arena_state* arena)
 }
 
 // Suspends the EE the same way a GC does (holding the gc lock, with gc_started
-// set so that allocating threads wait), checks the contract for the closing
-// scope, and restarts the EE without doing a GC. Called on the owning thread
-// in cooperative mode, holding no lock.
-void gc_heap::arena_verify_close (arena_state* arena)
+// set so that allocating threads wait) without doing a GC. Called on the owning
+// thread in cooperative mode holding more_space_lock_soh, so the locks are
+// taken in the order an allocation-triggered GC takes them (trigger_gc_for_alloc
+// holds the allocation lock and GarbageCollectGeneration takes the gc lock).
+// While this thread waits for the gc lock another thread's GC may run (GCs not
+// triggered by allocation do not take the allocation lock); callers re-check
+// the arena's state afterwards.
+void gc_heap::arena_verify_suspend()
 {
     enter_spin_lock (&gc_lock);
     reset_gc_done();
@@ -6678,20 +6721,45 @@ void gc_heap::arena_verify_close (arena_state* arena)
     bool cooperative_mode = enable_preemptive();
     GCToEEInterface::SuspendEE (SUSPEND_FOR_GC);
     disable_preemptive (cooperative_mode);
+}
 
-    // A GC that ran while this thread waited for the lock may have folded the
-    // arena already (and checked it then).
+// Checks the contract for a scope that is about to be folded. The EE is
+// suspended by arena_verify_suspend. A GC that ran while this thread waited
+// for the lock may have folded the arena already (and checked it then).
+void gc_heap::arena_verify_suspended (arena_state* arena)
+{
     if (arena->state == arena_active)
     {
         fix_allocation_contexts (FALSE);
         arena_check_contract (arena);
         repair_allocation_contexts (TRUE);
     }
+}
 
+void gc_heap::arena_verify_restart()
+{
     GCToEEInterface::RestartEE (TRUE);
     gc_started = FALSE;
     set_gc_done();
     leave_spin_lock (&gc_lock);
+}
+
+// Bytes in use in the regions of open arenas. These regions are on no
+// generation list, so heap size reporting (GC.GetTotalMemory and the heap size
+// recorded for each GC) adds this. Not used for tuning or budgets. The caller
+// holds more_space_lock_soh (which every change to the open list and to an
+// open arena's region chain holds) or has the EE suspended.
+size_t gc_heap::arena_open_used_bytes()
+{
+    size_t used = 0;
+    for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
+    {
+        for (heap_segment* region = arena->head; region != nullptr; region = heap_segment_next (region))
+        {
+            used += heap_segment_allocated (region) - heap_segment_mem (region);
+        }
+    }
+    return used;
 }
 
 // Arena regions are on no generation list; account for their committed bytes

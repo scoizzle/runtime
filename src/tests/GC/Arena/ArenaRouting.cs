@@ -8,11 +8,13 @@
 // gen0. Every sub-test runs whether or not arena scopes are active; when they
 // are inactive the scopes are inert and only the data checks apply.
 //
-// Contract obeyed by everything that runs inside a scope here: objects
-// allocated in the scope are referenced only from other scope objects, the
-// stack and GC handles; nothing allocated outside the scope is made to point
-// at them. Code that runs inside a scope is warmed up outside first, does not
-// format strings and does not call Check (checks run after the scope closes).
+// The scope contract, obeyed by everything that runs inside a scope here:
+// while a scope is open, and at the moment it closes, no heap object outside
+// that scope's arena regions may refer to an object inside them (stack slots
+// and GC handles are fine). Finalizable and large objects allocated in the
+// scope are outside the arena. Code that runs inside a scope is warmed up
+// outside first, does not format strings and does not call Check (checks run
+// after the scope closes). '--violate <kind>' breaks the contract on purpose.
 
 using System;
 using System.Reflection;
@@ -201,7 +203,8 @@ internal static class Program
     // ---------------------------------------------------------------------
     // Deliberate contract violations (--violate <kind>). With
     // DOTNET_GCArenaVerifyClose=1 the GC must report the violation when the
-    // scope closes and terminate the process; returning from here is a failure.
+    // scope closes or spills and terminate the process; returning from here is
+    // a failure. 'cap' needs a small cap (DOTNET_GCArenaMaxSize <= 0x800000).
 
     private static object s_staticSlot;
 
@@ -213,6 +216,11 @@ internal static class Program
         Node older = new Node();
         older.Next = new Node();
         older.Next = null;
+        object[] warmHolder = new object[25_000];
+        warmHolder[0] = new Node();
+        AllocGarbage(64 * 1024);
+        GC.KeepAlive(warmHolder);
+        warmHolder = null;
         GC.Collect();
         GC.Collect();
 
@@ -239,6 +247,31 @@ internal static class Program
             s_exit();
             GC.KeepAlive(older);
             Console.WriteLine("FAIL: violate older: no violation reported (enter returned " + entered + ")");
+            return 1;
+        }
+
+        if (kind == "cap")
+        {
+            if (!s_capFromEnv || (s_cap > 8 * MB))
+            {
+                Console.WriteLine("FAIL: violate cap: needs DOTNET_GCArenaMaxSize <= 0x800000, cap is " + s_cap);
+                return 1;
+            }
+
+            // A 200,000-byte object[] allocated in the scope is a large object,
+            // outside the arena. Filling it with scope objects breaks the
+            // contract; the spill at the cap must catch it (the close does not
+            // check a spilled scope).
+            bool entered = s_enter();
+            object[] holder = new object[25_000];
+            for (int i = 0; i < holder.Length; i++)
+            {
+                holder[i] = new Node { Value = i };
+            }
+            AllocGarbage(s_cap + MB);
+            s_exit();
+            GC.KeepAlive(holder);
+            Console.WriteLine("FAIL: violate cap: no violation reported (enter returned " + entered + ", counter 7 = " + C(RegionsFoldedCap) + ")");
             return 1;
         }
 
@@ -532,6 +565,7 @@ internal static class Program
 
         bool entered = s_enter();
         long allocated = AllocGarbage(scopeBytes);
+        long memoryIn = GC.GetTotalMemory(false);
         int cc0In = GC.CollectionCount(0);
         long c4In = C(BytesAllocated);
         long allocatedIn = GC.GetAllocatedBytesForCurrentThread();
@@ -550,6 +584,9 @@ internal static class Program
             Check(c4In - c4 >= allocated, $"counter 4 grew by {c4In - c4}, expected at least {allocated}");
             Check(C(RegionsFoldedExit) > c6, "counter 6 did not grow at exit");
             Check(C(RegionsFoldedCap) == c7, "the scope spilled");
+            // Open arenas count toward GetTotalMemory.
+            Check(Math.Abs((memoryIn - startMemory) - allocated) <= allocated / 4,
+                $"GetTotalMemory inside the scope grew by {memoryIn - startMemory}, expected about {allocated}");
 
             // The folded bytes are charged to the gen0 budget, so ordinary
             // allocation must trigger a gen0 GC almost immediately.
