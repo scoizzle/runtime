@@ -1582,7 +1582,8 @@ GCHeap::FixAllocContext (gc_alloc_context* context, void* arg, void *heap)
         if ((heap == NULL) && (arg == NULL))
         {
             // The EE is tearing down this thread's allocation context; close a
-            // scope that is still open and release the arena state.
+            // scope that is still open and release the arena state. (The GC's
+            // own non-GC fixes do not come through here; see fix_alloc_context.)
             gc_heap::arena_thread_detach (acontext);
         }
         else if (gc_heap::arena_fix_thread_context (acontext, ((arg != 0) ? TRUE : FALSE)))

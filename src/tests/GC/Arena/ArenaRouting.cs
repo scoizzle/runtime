@@ -74,6 +74,7 @@ internal static class Program
     private const int EphemeralGcsInPlace = 9;
     private const int BytesWalked = 10;
     private const int FinalizableDiverted = 11;
+    private const int VerifyChecks = 13;
 
     private const long MB = 1024 * 1024;
     // Approximate bytes per node built by BuildGraph (node + data array).
@@ -101,11 +102,16 @@ internal static class Program
     private static int Main(string[] args)
     {
         string only = null;
+        string violate = null;
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "--only" && i + 1 < args.Length)
             {
                 only = args[++i];
+            }
+            else if (args[i] == "--violate" && i + 1 < args.Length)
+            {
+                violate = args[++i];
             }
             else
             {
@@ -146,6 +152,13 @@ internal static class Program
             ("stress", TestStress),
         };
 
+        bool verifyClose = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose") == "1";
+        if (violate != null)
+        {
+            return Violate(violate);
+        }
+
+        long verifyChecksBefore = C(VerifyChecks);
         int run = 0;
         try
         {
@@ -168,6 +181,12 @@ internal static class Program
 
             s_test = "args";
             Check(run > 0, "no test named " + only);
+
+            if (s_active && verifyClose)
+            {
+                s_test = "verify-close";
+                Check(C(VerifyChecks) > verifyChecksBefore, "counter 13 did not grow with GCArenaVerifyClose=1");
+            }
         }
         catch (TestFailure failure)
         {
@@ -177,6 +196,54 @@ internal static class Program
 
         Console.WriteLine("PASS active=" + (s_active ? "True" : "False") + " tests=" + run);
         return 100;
+    }
+
+    // ---------------------------------------------------------------------
+    // Deliberate contract violations (--violate <kind>). With
+    // DOTNET_GCArenaVerifyClose=1 the GC must report the violation when the
+    // scope closes and terminate the process; returning from here is a failure.
+
+    private static object s_staticSlot;
+
+    private static int Violate(string kind)
+    {
+        // Run the code paths outside a scope first (static base, JIT).
+        s_staticSlot = new Node();
+        s_staticSlot = null;
+        Node older = new Node();
+        older.Next = new Node();
+        older.Next = null;
+        GC.Collect();
+        GC.Collect();
+
+        if (kind == "static")
+        {
+            bool entered = s_enter();
+            s_staticSlot = new Node { Value = 1 };
+            s_exit();
+            Console.WriteLine("FAIL: violate static: no violation reported (enter returned " + entered + ")");
+            return 1;
+        }
+
+        if (kind == "older")
+        {
+            int generation = GC.GetGeneration(older);
+            if (generation != 2)
+            {
+                Console.WriteLine("FAIL: violate older: pre-scope object is in generation " + generation + ", expected 2");
+                return 1;
+            }
+
+            bool entered = s_enter();
+            older.Next = new Node { Value = 2 };
+            s_exit();
+            GC.KeepAlive(older);
+            Console.WriteLine("FAIL: violate older: no violation reported (enter returned " + entered + ")");
+            return 1;
+        }
+
+        Console.WriteLine("FAIL: violate: unknown kind " + kind);
+        return 1;
     }
 
     // ---------------------------------------------------------------------

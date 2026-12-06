@@ -1380,6 +1380,7 @@ heap_segment* gc_heap::saved_loh_segment_no_gc = 0;
 #ifdef ARENA_SCOPES
 bool         gc_heap::arena_enabled_p = false;
 size_t       gc_heap::arena_max_size = 0;
+bool         gc_heap::arena_verify_close_p = false;
 arena_state* gc_heap::arena_open_list = nullptr;
 int64_t      gc_heap::arena_counters[arena_cnt_count];
 bool         gc_heap::arena_left_in_place_p = false;

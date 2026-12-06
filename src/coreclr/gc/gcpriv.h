@@ -1632,6 +1632,9 @@ class gc_heap
     friend class mark_queue_t;
 
     friend struct ::cdac_data<gc_heap>;
+#ifdef ARENA_SCOPES
+    friend void fix_alloc_context (gc_alloc_context* acontext, void* param);
+#endif //ARENA_SCOPES
 
 #ifdef MULTIPLE_HEAPS
     typedef void (gc_heap::* card_fn) (uint8_t**, int);
@@ -2527,11 +2530,17 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_on_gc_start ();
     PER_HEAP_ISOLATED_METHOD void arena_walk_objects (card_fn fn, bool relocating);
     PER_HEAP_ISOLATED_METHOD bool arena_rejuvenate_handles_p ();
+    PER_HEAP_ISOLATED_METHOD bool arena_owns_p (arena_state* arena, uint8_t* o);
+    PER_HEAP_ISOLATED_METHOD void arena_check_region_objects (heap_segment* region, int align_const, arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_check_contract (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_verify_close (arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
 
     // True if arena scopes can be opened (GCArenaUnsafeNoBarrier and not GCArenaForceGen0).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_enabled_p;
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_max_size;
+    // GCArenaVerifyClose: check the scope contract when each scope closes.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_close_p;
     // Open (active or spilled) scopes. See arena_state for the locking rules.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_state* arena_open_list;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_counters[arena_cnt_count];
