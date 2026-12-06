@@ -46,12 +46,16 @@ table="$out_dir/table.md"
 # Shapes. Identical parameters for every configuration. Iteration counts are
 # per thread and sized for roughly 10-20 s per run on a 12-logical-core,
 # 23 GB machine in off-plain.
+# S3 think time: with 256 threads, off-plain kept ~7-8 logical cores busy at
+# 1-8 ms (allocation and GC-wait spinning, throughput flat at ~10K iter/s)
+# and ~4.5 of 12 at 10 ms, so 10 ms is the shortest calibrated value that
+# leaves the machine unsaturated. In flight: 256 x 100000 = 25.6 MB.
 bytes=100000
 warmup=100
 reps=5
-s1_iter=600000
-s2_iter=50000
-s3_iter=1000
+s1_iter=800000
+s2_iter=70000
+s3_iter=700
 s3_think=10
 if [[ $quick == 1 ]]; then
     reps=1
