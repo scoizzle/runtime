@@ -162,6 +162,13 @@ inline void FATAL_GC_ERROR()
 //#define STRESS_DYNAMIC_HEAP_COUNT
 #endif //USE_REGIONS && MULTIPLE_HEAPS
 
+#if defined(USE_REGIONS) && !defined(MULTIPLE_HEAPS)
+// Experimental "arena scope" prototype (config GCArenaUnsafeNoBarrier, off by
+// default). It is only implemented for workstation GC with regions; in every
+// other build the arena scope entry points are inert.
+#define ARENA_SCOPES
+#endif //USE_REGIONS && !MULTIPLE_HEAPS
+
 #ifdef USE_REGIONS
 // Currently this -
 // + creates some pins on our own
@@ -1527,6 +1534,71 @@ public:
 
 float median_of_3 (float a, float b, float c);
 
+#ifdef ARENA_SCOPES
+// Arena scope prototype.
+//
+// While a scope is open on a thread (and has not spilled), that thread's small
+// object allocations are served from private regions that are on no
+// generation's region list and are encoded as gen2/plan gen2 in the region
+// table, so ephemeral GCs neither collect nor move them and the gen0 budget is
+// not charged. Closing the scope "folds" the regions into gen0. A scope whose
+// objects were folded while it was still running "spills": from then on it
+// allocates from ordinary gen0 until it is closed.
+//
+// This state is owned by the GC and hangs off gc_alloc_context::gc_reserved_1
+// (unused in workstation GC). It stays attached to the allocation context
+// across scopes and is freed when the thread's allocation context is torn down.
+// The open list and every arena_state field are mutated only by the owning
+// thread in cooperative mode under more_space_lock_soh, or by the GC while the
+// EE is suspended.
+enum arena_scope_state : uint8_t
+{
+    arena_closed = 0,
+    arena_active = 1,
+    arena_spilled = 2
+};
+
+struct arena_state
+{
+    gc_alloc_context* owner;
+    arena_state* next_open;
+    arena_state* prev_open;
+    // The scope's regions, linked through heap_segment_next. tail is the
+    // region currently being allocated from.
+    heap_segment* head;
+    heap_segment* tail;
+    // The allocation quantum that is not currently in the owner's context: the
+    // thread's gen0 quantum while arena allocation is active, or the arena
+    // quantum while a finalizable allocation is diverted to gen0.
+    uint8_t* saved_alloc_ptr;
+    uint8_t* saved_alloc_limit;
+    // Bytes handed out from the arena during this scope.
+    size_t bytes;
+    uint8_t state;
+    bool diverting;
+};
+
+// Ids of the arena counters (a contract with the benchmark; do not renumber).
+enum arena_counter_id
+{
+    arena_cnt_open_on_context = 0,
+    arena_cnt_scopes_opened = 1,
+    arena_cnt_scopes_closed = 2,
+    arena_cnt_inert_enters = 3,
+    arena_cnt_bytes_allocated = 4,
+    arena_cnt_regions_acquired = 5,
+    arena_cnt_regions_folded_exit = 6,
+    arena_cnt_regions_folded_cap = 7,
+    arena_cnt_regions_folded_gc = 8,
+    arena_cnt_ephemeral_gcs_in_place = 9,
+    arena_cnt_bytes_walked = 10,
+    arena_cnt_finalizable_diverted = 11,
+    arena_cnt_promoted_bytes = 12,
+    arena_cnt_verify_checks = 13,
+    arena_cnt_count = 14
+};
+#endif //ARENA_SCOPES
+
 //class definition of the internal class
 class gc_heap
 {
@@ -2430,6 +2502,38 @@ private:
     PER_HEAP_METHOD void fix_youngest_allocation_area();
     PER_HEAP_METHOD void fix_allocation_context (alloc_context* acontext, BOOL for_gc_p,
                                  BOOL record_ac_p);
+#ifdef ARENA_SCOPES
+    // Arena scope prototype (see arena_state). Workstation regions only, so
+    // all of these are static.
+    PER_HEAP_ISOLATED_METHOD void arena_initialize ();
+    PER_HEAP_ISOLATED_METHOD bool arena_region_p (uint8_t* o);
+    PER_HEAP_ISOLATED_METHOD void arena_count (arena_counter_id id, int64_t value);
+    PER_HEAP_ISOLATED_METHOD int64_t arena_get_counter (gc_alloc_context* acontext, int id);
+    PER_HEAP_ISOLATED_METHOD bool arena_enter (alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_exit (alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_exit_locked (arena_state* arena, alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_thread_detach (alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD bool arena_try_allocate (arena_state* arena, alloc_context* acontext, size_t size,
+                                                      uint32_t flags, int align_const);
+    PER_HEAP_ISOLATED_METHOD heap_segment* arena_get_new_region (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_fix_context (alloc_context* acontext, BOOL for_gc_p, BOOL record_ac_p);
+    PER_HEAP_ISOLATED_METHOD bool arena_fix_thread_context (alloc_context* acontext, BOOL for_gc_p);
+    PER_HEAP_ISOLATED_METHOD void arena_trim_quantum (uint8_t* point, uint8_t* limit);
+    PER_HEAP_ISOLATED_METHOD void arena_repair_saved_contexts (BOOL repair_p);
+    PER_HEAP_ISOLATED_METHOD void arena_fix_saved_contexts (BOOL for_gc_p);
+    PER_HEAP_ISOLATED_METHOD size_t arena_fold (arena_state* arena, bool during_gc_p);
+    PER_HEAP_ISOLATED_METHOD arena_state* arena_begin_divert (alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_end_divert (alloc_context* acontext, arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_on_gc_start ();
+    PER_HEAP_ISOLATED_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
+
+    // True if arena scopes can be opened (GCArenaUnsafeNoBarrier and not GCArenaForceGen0).
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_enabled_p;
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_max_size;
+    // Open (active or spilled) scopes. See arena_state for the locking rules.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_state* arena_open_list;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_counters[arena_cnt_count];
+#endif //ARENA_SCOPES
     PER_HEAP_METHOD void fix_older_allocation_area (generation* older_gen);
     PER_HEAP_METHOD void set_allocation_heap_segment (generation* gen);
     PER_HEAP_METHOD void reset_allocation_pointers (generation* gen, uint8_t* start);
@@ -6200,6 +6304,9 @@ struct loh_padding_obj
 
 #ifdef USE_REGIONS
 #define heap_segment_flags_demoted       2048
+// The region belongs to an open arena scope: it is on no generation's region
+// list and is encoded as gen2/plan gen2 in the region table (see ARENA_SCOPES).
+#define heap_segment_flags_arena         4096
 
 struct generation_region_info
 {

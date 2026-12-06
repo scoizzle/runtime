@@ -1377,6 +1377,13 @@ heap_segment* gc_heap::saved_loh_segment_no_gc = 0;
 
 #ifndef MULTIPLE_HEAPS
 
+#ifdef ARENA_SCOPES
+bool         gc_heap::arena_enabled_p = false;
+size_t       gc_heap::arena_max_size = 0;
+arena_state* gc_heap::arena_open_list = nullptr;
+int64_t      gc_heap::arena_counters[arena_cnt_count];
+#endif //ARENA_SCOPES
+
 BOOL        gc_heap::gen0_bricks_cleared = FALSE;
 
 int         gc_heap::gen0_must_clear_bricks = 0;

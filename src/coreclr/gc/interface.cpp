@@ -844,6 +844,14 @@ unsigned int GCHeap::WhichGeneration (Object* object)
 #endif
     gc_heap* hp = gc_heap::heap_of (o);
     unsigned int g = hp->object_gennum (o);
+#ifdef ARENA_SCOPES
+    // Arena regions are encoded as gen2 so that ephemeral GCs skip them, but
+    // their objects are logically gen0.
+    if ((g == max_generation) && gc_heap::arena_enabled_p && gc_heap::arena_region_p (o))
+    {
+        g = 0;
+    }
+#endif //ARENA_SCOPES
     dprintf (3, ("%zx is in gen %d", (size_t)object, g));
     return g;
 }
@@ -939,6 +947,12 @@ bool GCHeap::IsEphemeral (Object* object)
     }
 #endif
     gc_heap* hp = gc_heap::heap_of (o);
+#ifdef ARENA_SCOPES
+    if (gc_heap::arena_enabled_p && gc_heap::arena_region_p (o))
+    {
+        return true;
+    }
+#endif //ARENA_SCOPES
     return !!hp->ephemeral_pointer_p (o);
 }
 
@@ -1490,6 +1504,15 @@ GCHeap::Alloc(gc_alloc_context* context, size_t size, uint32_t flags REQD_ALIGN_
     }
     else
     {
+#ifdef ARENA_SCOPES
+        // Finalizable objects are never allocated in an arena.
+        arena_state* diverted_arena = nullptr;
+        if ((flags & GC_ALLOC_FINALIZE) && (acontext->gc_reserved_1 != nullptr))
+        {
+            diverted_arena = gc_heap::arena_begin_divert (acontext);
+        }
+#endif //ARENA_SCOPES
+
         if (flags & GC_ALLOC_ALIGN8)
         {
             newAlloc = AllocAlign8 (acontext, hp, size, flags);
@@ -1498,6 +1521,13 @@ GCHeap::Alloc(gc_alloc_context* context, size_t size, uint32_t flags REQD_ALIGN_
         {
             newAlloc = (Object*) hp->allocate (size + ComputeMaxStructAlignPad(requiredAlignment), acontext, flags);
         }
+
+#ifdef ARENA_SCOPES
+        if (diverted_arena != nullptr)
+        {
+            gc_heap::arena_end_divert (acontext, diverted_arena);
+        }
+#endif //ARENA_SCOPES
 
 #ifdef MULTIPLE_HEAPS
         if (flags & GC_ALLOC_FINALIZE)
@@ -1545,6 +1575,22 @@ GCHeap::FixAllocContext (gc_alloc_context* context, void* arg, void *heap)
     gc_heap* hp = gc_heap::heap_of (alloc_ptr);
 #else
     gc_heap* hp = pGenGCHeap;
+
+#ifdef ARENA_SCOPES
+    if (acontext->gc_reserved_1 != nullptr)
+    {
+        if ((heap == NULL) && (arg == NULL))
+        {
+            // The EE is tearing down this thread's allocation context; close a
+            // scope that is still open and release the arena state.
+            gc_heap::arena_thread_detach (acontext);
+        }
+        else if (gc_heap::arena_fix_thread_context (acontext, ((arg != 0) ? TRUE : FALSE)))
+        {
+            return;
+        }
+    }
+#endif //ARENA_SCOPES
 #endif //MULTIPLE_HEAPS
 
     if (heap == NULL || heap == hp)
@@ -2729,73 +2775,43 @@ int GCHeap::RefreshMemoryLimit()
     return gc_heap::refresh_memory_limit();
 }
 
-// Arena scope prototype state. A scope is recorded as open on an allocation
-// context by storing a non-null sentinel in gc_reserved_1. In workstation GC
-// that field is otherwise unused.
-#ifndef MULTIPLE_HEAPS
-static uint8_t s_arenaScopeMarker;
-#endif // MULTIPLE_HEAPS
-static int64_t volatile s_arenaScopesOpened = 0;
-static int64_t volatile s_arenaScopesClosed = 0;
+// Arena scope prototype entry points. With ARENA_SCOPES (workstation GC with
+// regions) the GC owns per-thread arena state reachable from gc_reserved_1;
+// see arena_state in gcpriv.h. Every other flavor keeps scopes inert.
+#ifndef ARENA_SCOPES
 static int64_t volatile s_arenaInertEnters = 0;
+#endif //!ARENA_SCOPES
 
 bool GCHeap::EnterArenaScope(gc_alloc_context* acontext)
 {
-#ifdef MULTIPLE_HEAPS
-    // Server GC uses gc_reserved_1 as the allocation heap pointer, so arena
-    // scopes are always inert here.
+#ifdef ARENA_SCOPES
+    return gc_heap::arena_enter (static_cast<alloc_context*>(acontext));
+#else
+    // Server GC uses gc_reserved_1 as the allocation heap pointer, and segments
+    // have no regions to route into, so arena scopes are always inert here.
     (void)acontext;
     Interlocked::ExchangeAdd64(&s_arenaInertEnters, (int64_t)1);
     return false;
-#else
-    if ((acontext == nullptr) ||
-        !GCConfig::GetGCArenaUnsafeNoBarrier() ||
-        GCConfig::GetGCArenaForceGen0() ||
-        (acontext->gc_reserved_1 != nullptr))
-    {
-        Interlocked::ExchangeAdd64(&s_arenaInertEnters, (int64_t)1);
-        return false;
-    }
-
-    acontext->gc_reserved_1 = &s_arenaScopeMarker;
-    Interlocked::ExchangeAdd64(&s_arenaScopesOpened, (int64_t)1);
-    return true;
-#endif // MULTIPLE_HEAPS
+#endif //ARENA_SCOPES
 }
 
 void GCHeap::ExitArenaScope(gc_alloc_context* acontext)
 {
-#ifndef MULTIPLE_HEAPS
-    if ((acontext != nullptr) && (acontext->gc_reserved_1 == &s_arenaScopeMarker))
-    {
-        acontext->gc_reserved_1 = nullptr;
-        Interlocked::ExchangeAdd64(&s_arenaScopesClosed, (int64_t)1);
-    }
+#ifdef ARENA_SCOPES
+    gc_heap::arena_exit (static_cast<alloc_context*>(acontext));
 #else
     (void)acontext;
-#endif // MULTIPLE_HEAPS
+#endif //ARENA_SCOPES
 }
 
 int64_t GCHeap::GetArenaCounter(gc_alloc_context* acontext, int id)
 {
-    switch (id)
-    {
-    case 0:
-#ifndef MULTIPLE_HEAPS
-        return ((acontext != nullptr) && (acontext->gc_reserved_1 == &s_arenaScopeMarker)) ? 1 : 0;
+#ifdef ARENA_SCOPES
+    return gc_heap::arena_get_counter (acontext, id);
 #else
-        (void)acontext;
-        return 0;
-#endif // MULTIPLE_HEAPS
-    case 1:
-        return Interlocked::ExchangeAdd64(&s_arenaScopesOpened, (int64_t)0);
-    case 2:
-        return Interlocked::ExchangeAdd64(&s_arenaScopesClosed, (int64_t)0);
-    case 3:
-        return Interlocked::ExchangeAdd64(&s_arenaInertEnters, (int64_t)0);
-    default:
-        return 0;
-    }
+    (void)acontext;
+    return (id == 3) ? Interlocked::ExchangeAdd64(&s_arenaInertEnters, (int64_t)0) : 0;
+#endif //ARENA_SCOPES
 }
 
 } // namespace SVR/WKS

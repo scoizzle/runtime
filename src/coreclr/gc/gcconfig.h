@@ -150,7 +150,8 @@ public:
     INT_CONFIG   (GCDGen0GrowthMaxFactor,    "GCDGen0GrowthMaxFactor",    "System.GC.DGen0GrowthMaxFactor",    0,                  "Specifies the maximum growth factor in permil")                                          \
     BOOL_CONFIG  (GCCacheSizeFromSysConf,    "GCCacheSizeFromSysConf",    NULL,                                false,              "Specifies using sysconf to retrieve the last level cache size for Unix.")                \
     BOOL_CONFIG  (GCArenaUnsafeNoBarrier,    "GCArenaUnsafeNoBarrier",    NULL,                                false,              "Enables the unsafe arena scope prototype (no escape checks)")                            \
-    BOOL_CONFIG  (GCArenaForceGen0,          "GCArenaForceGen0",          NULL,                                false,              "Forces arena scopes to be inert so all allocation stays in gen0")
+    BOOL_CONFIG  (GCArenaForceGen0,          "GCArenaForceGen0",          NULL,                                false,              "Forces arena scopes to be inert so all allocation stays in gen0")                        \
+    INT_CONFIG   (GCArenaMaxSize,            "GCArenaMaxSize",            NULL,                                0x4000000,          "Bytes an arena scope may allocate before it spills into gen0")
 
 // This class is responsible for retreiving configuration information
 // for how the GC should operate.
