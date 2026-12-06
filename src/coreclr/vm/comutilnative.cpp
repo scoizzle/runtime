@@ -715,6 +715,67 @@ extern "C" int QCALLTYPE GCInterface_EndNoGCRegion(QCallExceptionStatus* qcallEr
     return retVal;
 }
 
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    BOOL retVal = FALSE;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+    ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        retVal = GCHeapUtilities::GetGCHeap()->EnterArenaScope(&pEEAllocContext->m_GCAllocContext) ? TRUE : FALSE;
+    }
+    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+
+    END_QCALL;
+
+    return retVal;
+}
+
+extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+    ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        GCHeapUtilities::GetGCHeap()->ExitArenaScope(&pEEAllocContext->m_GCAllocContext);
+    }
+    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+
+    END_QCALL;
+}
+
+extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    INT64 retVal = 0;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+        retVal = GCHeapUtilities::GetGCHeap()->GetArenaCounter(&pEEAllocContext->m_GCAllocContext, id);
+    }
+
+    END_QCALL;
+
+    return retVal;
+}
+
 FCIMPL0(int, GC_GetLastGCPercentTimeInGC)
 {
     FCALL_CONTRACT;

@@ -198,6 +198,10 @@ public:
 
     int StartNoGCRegion(uint64_t totalSize, bool lohSizeKnown, uint64_t lohSize, bool disallowFullBlockingGC);
     int EndNoGCRegion();
+
+    bool EnterArenaScope(gc_alloc_context* acontext);
+    void ExitArenaScope(gc_alloc_context* acontext);
+    int64_t GetArenaCounter(gc_alloc_context* acontext, int id);
     enable_no_gc_region_callback_status EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callback_threshold);
     FinalizerWorkItem* GetExtraWorkForFinalization();
     uint64_t GetGenerationBudget(int generation);

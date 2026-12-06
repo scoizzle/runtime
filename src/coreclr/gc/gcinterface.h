@@ -11,7 +11,7 @@
 // The minor version of the IGCHeap interface. Non-breaking changes are required
 // to bump the minor version number. GCs and EEs with minor version number
 // mismatches can still interoperate correctly, with some care.
-#define GC_INTERFACE_MINOR_VERSION 10
+#define GC_INTERFACE_MINOR_VERSION 11
 
 // The major version of the IGCToCLR interface. Breaking changes to this interface
 // require bumps in the major version number.
@@ -1076,6 +1076,12 @@ public:
     virtual void NullBridgeObjectsWeakRefs(size_t length, void* unreachableObjectHandles) PURE_VIRTUAL;
 
     virtual uintptr_t* GetPendingBridgeHandles(size_t* count) PURE_VIRTUAL;
+
+    // Arena scope prototype. These are appended at the end of the interface so
+    // that existing vtable slots do not move.
+    virtual bool EnterArenaScope(gc_alloc_context* acontext) PURE_VIRTUAL
+    virtual void ExitArenaScope(gc_alloc_context* acontext) PURE_VIRTUAL
+    virtual int64_t GetArenaCounter(gc_alloc_context* acontext, int id) PURE_VIRTUAL
 };
 
 #ifdef WRITE_BARRIER_CHECK

@@ -2729,4 +2729,73 @@ int GCHeap::RefreshMemoryLimit()
     return gc_heap::refresh_memory_limit();
 }
 
+// Arena scope prototype state. A scope is recorded as open on an allocation
+// context by storing a non-null sentinel in gc_reserved_1. In workstation GC
+// that field is otherwise unused.
+#ifndef MULTIPLE_HEAPS
+static uint8_t s_arenaScopeMarker;
+#endif // MULTIPLE_HEAPS
+static int64_t volatile s_arenaScopesOpened = 0;
+static int64_t volatile s_arenaScopesClosed = 0;
+static int64_t volatile s_arenaInertEnters = 0;
+
+bool GCHeap::EnterArenaScope(gc_alloc_context* acontext)
+{
+#ifdef MULTIPLE_HEAPS
+    // Server GC uses gc_reserved_1 as the allocation heap pointer, so arena
+    // scopes are always inert here.
+    (void)acontext;
+    Interlocked::ExchangeAdd64(&s_arenaInertEnters, (int64_t)1);
+    return false;
+#else
+    if ((acontext == nullptr) ||
+        !GCConfig::GetGCArenaUnsafeNoBarrier() ||
+        GCConfig::GetGCArenaForceGen0() ||
+        (acontext->gc_reserved_1 != nullptr))
+    {
+        Interlocked::ExchangeAdd64(&s_arenaInertEnters, (int64_t)1);
+        return false;
+    }
+
+    acontext->gc_reserved_1 = &s_arenaScopeMarker;
+    Interlocked::ExchangeAdd64(&s_arenaScopesOpened, (int64_t)1);
+    return true;
+#endif // MULTIPLE_HEAPS
+}
+
+void GCHeap::ExitArenaScope(gc_alloc_context* acontext)
+{
+#ifndef MULTIPLE_HEAPS
+    if ((acontext != nullptr) && (acontext->gc_reserved_1 == &s_arenaScopeMarker))
+    {
+        acontext->gc_reserved_1 = nullptr;
+        Interlocked::ExchangeAdd64(&s_arenaScopesClosed, (int64_t)1);
+    }
+#else
+    (void)acontext;
+#endif // MULTIPLE_HEAPS
+}
+
+int64_t GCHeap::GetArenaCounter(gc_alloc_context* acontext, int id)
+{
+    switch (id)
+    {
+    case 0:
+#ifndef MULTIPLE_HEAPS
+        return ((acontext != nullptr) && (acontext->gc_reserved_1 == &s_arenaScopeMarker)) ? 1 : 0;
+#else
+        (void)acontext;
+        return 0;
+#endif // MULTIPLE_HEAPS
+    case 1:
+        return Interlocked::ExchangeAdd64(&s_arenaScopesOpened, (int64_t)0);
+    case 2:
+        return Interlocked::ExchangeAdd64(&s_arenaScopesClosed, (int64_t)0);
+    case 3:
+        return Interlocked::ExchangeAdd64(&s_arenaInertEnters, (int64_t)0);
+    default:
+        return 0;
+    }
+}
+
 } // namespace SVR/WKS
