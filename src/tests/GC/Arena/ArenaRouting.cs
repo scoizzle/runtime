@@ -71,6 +71,8 @@ internal static class Program
     private const int RegionsFoldedExit = 6;
     private const int RegionsFoldedCap = 7;
     private const int RegionsFoldedGc = 8;
+    private const int EphemeralGcsInPlace = 9;
+    private const int BytesWalked = 10;
     private const int FinalizableDiverted = 11;
 
     private const long MB = 1024 * 1024;
@@ -140,6 +142,8 @@ internal static class Program
             ("cap", TestCap),
             ("nesting-and-exceptions", TestNestingAndExceptions),
             ("thread-death", TestThreadDeath),
+            ("gc-in-scope-ephemeral", TestGcInScopeEphemeral),
+            ("stress", TestStress),
         };
 
         int run = 0;
@@ -354,6 +358,15 @@ internal static class Program
         Thread t = new Thread(() => DyingThreadBody(false));
         t.Start();
         t.Join();
+
+        Node x = MakeYoungChain(51);
+        EphemeralResult r = default;
+        EphemeralInScope(ref x, ref r);
+        r.WeakA.Free();
+        Thread.Yield();
+        _ = DateTime.UtcNow;
+        Node[] pres = new Node[] { BuildGraph(901, 16, null) };
+        Check(StressIteration(1, 64, pres[0]), "warmup stress iteration");
 
         GC.Collect(0);
         GC.Collect(1);
@@ -749,5 +762,202 @@ internal static class Program
         GC.Collect();
         Check(Checksum((Node)h.Target) == expected, "checksum after full GC");
         h.Free();
+    }
+
+    // ---- 0c: sub-test 9 ----
+
+    private struct EphemeralResult
+    {
+        public nint AddressBefore;
+        public nint AddressAfter;
+        public int GenA;
+        public int GenXBefore;
+        public int GenXAfter;
+        public long SumX;
+        public bool PreIsX;
+        public long C4Before;
+        public long C4After;
+        public long C8;
+        public long C9;
+        public long C10;
+        public long SumMore;
+        public GCHandle WeakA;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Node MakeYoungChain(int seed) => BuildGraph(seed, 64, null);
+
+    // Runs inside the scope. x is the only strong reference to X when this
+    // is called; it is cleared so that X is referenced only from A (and X
+    // itself references its young chain).
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void EphemeralInScope(ref Node x, ref EphemeralResult r)
+    {
+        Node a = new Node();
+        a.Value = 77;
+        a.Pre = x;
+        x = null;
+        r.AddressBefore = AddressOf(a);
+        r.GenXBefore = GC.GetGeneration(a.Pre);
+        GC.Collect(0);
+        GC.Collect(1);
+        r.AddressAfter = AddressOf(a);
+        r.GenA = GC.GetGeneration(a);
+        r.GenXAfter = GC.GetGeneration(a.Pre);
+        r.C8 = C(RegionsFoldedGc);
+        r.C9 = C(EphemeralGcsInPlace);
+        r.C10 = C(BytesWalked);
+        r.SumX = Checksum((Node)a.Pre);
+        r.C4Before = C(BytesAllocated);
+        Node more = BuildGraph(52, 512, a);
+        r.C4After = C(BytesAllocated);
+        r.SumMore = Checksum(more);
+        r.PreIsX = AllPreAre(more, a);
+        r.WeakA = GCHandle.Alloc(a, GCHandleType.Weak);
+    }
+
+    private static void TestGcInScopeEphemeral()
+    {
+        GC.Collect();
+        Node x = MakeYoungChain(50);
+        int genX0 = GC.GetGeneration(x);
+        long c8 = C(RegionsFoldedGc), c9 = C(EphemeralGcsInPlace), c10 = C(BytesWalked);
+        EphemeralResult r = default;
+
+        bool entered = s_enter();
+        EphemeralInScope(ref x, ref r);
+        s_exit();
+
+        Check(entered == s_active, $"enter returned {entered}, expected {s_active}");
+        Check(r.SumX == Expected(50, 64), "X or its young chain corrupted");
+        Check(r.SumMore == Expected(52, 512) && r.PreIsX, "data allocated after the GCs corrupted");
+        if (s_active)
+        {
+            Check(genX0 == 0, $"X started in generation {genX0}");
+            Check(r.C9 == c9 + 2, $"counter 9 grew by {r.C9 - c9}, expected 2");
+            Check(r.C8 == c8, $"counter 8 grew by {r.C8 - c8}");
+            Check(r.C10 > c10, "counter 10 did not grow");
+            Check(r.AddressBefore == r.AddressAfter, $"A moved from {r.AddressBefore:x} to {r.AddressAfter:x}");
+            Check(r.GenA == 0, $"generation of A was {r.GenA}");
+            Check(r.GenXAfter > r.GenXBefore, $"generation of X went from {r.GenXBefore} to {r.GenXAfter}");
+            Check(r.C4After > r.C4Before, "counter 4 did not grow after the ephemeral GCs");
+        }
+
+        GC.Collect(0);
+        if (s_active)
+        {
+            Check(r.WeakA.Target == null, "weak handle to A survived exit and a gen0 GC");
+        }
+        r.WeakA.Free();
+    }
+
+    // ---- 0c: sub-test 10 ----
+
+    private static Node[] s_shared;
+    private static int s_stressFailures;
+    private static long s_stressIterations;
+    private static volatile bool s_stressStop;
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static bool StressIteration(int seed, int count, Node pre)
+    {
+        bool entered = s_enter();
+        Node root = BuildGraph(seed, count, pre);
+        bool ok = (Checksum(root) == Expected(seed, count)) && AllPreAre(root, pre);
+        Thread.Yield();
+        ok &= (Checksum(root) == Expected(seed, count)) && AllPreAre(root, pre);
+        if (entered)
+        {
+            s_exit();
+        }
+        ok &= (Checksum(root) == Expected(seed, count)) && AllPreAre(root, pre);
+        ok &= C(OpenOnContext) == 0;
+        return ok;
+    }
+
+    private static void StressWorker(int index, DateTime deadline)
+    {
+        int seed = 1000 + (index * 100_000);
+        long iterations = 0;
+        while (!s_stressStop && (DateTime.UtcNow < deadline))
+        {
+            Node pre = s_shared[(int)(iterations % s_shared.Length)];
+            if (!StressIteration(seed + (int)(iterations % 50_000), 800, pre))
+            {
+                Interlocked.Increment(ref s_stressFailures);
+            }
+            iterations++;
+        }
+        Interlocked.Add(ref s_stressIterations, iterations);
+    }
+
+    private static void StressCollector(DateTime deadline)
+    {
+        object[] survivors = new object[256];
+        int round = 0;
+        while (!s_stressStop && (DateTime.UtcNow < deadline))
+        {
+            for (int i = 0; i < 64; i++)
+            {
+                survivors[(round * 64 + i) & 255] = new byte[100 + (i * 13)];
+            }
+            survivors[round & 255] = BuildGraph(7, 32, null);
+            round++;
+            if ((round % 100) == 0)
+            {
+                GC.Collect();
+            }
+            else
+            {
+                GC.Collect(round & 1);
+            }
+            Thread.Sleep(2);
+        }
+        GC.KeepAlive(survivors);
+    }
+
+    private static void TestStress()
+    {
+        GC.Collect();
+        s_shared = new Node[16];
+        for (int i = 0; i < s_shared.Length; i++)
+        {
+            s_shared[i] = BuildGraph(900 + i, 16, null);
+        }
+        GC.Collect();
+        GC.Collect();
+        long c9 = C(EphemeralGcsInPlace);
+        s_stressFailures = 0;
+        s_stressIterations = 0;
+        s_stressStop = false;
+
+        DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        Thread[] threads = new Thread[9];
+        for (int i = 0; i < 8; i++)
+        {
+            int index = i;
+            threads[i] = new Thread(() => StressWorker(index, deadline));
+        }
+        threads[8] = new Thread(() => StressCollector(deadline));
+        foreach (Thread t in threads)
+        {
+            t.Start();
+        }
+        foreach (Thread t in threads)
+        {
+            t.Join();
+        }
+
+        Check(s_stressFailures == 0, $"{s_stressFailures} of {s_stressIterations} iterations saw corrupted data");
+        Check(s_stressIterations > 0, "no iterations ran");
+        for (int i = 0; i < s_shared.Length; i++)
+        {
+            Check(Checksum(s_shared[i]) == Expected(900 + i, 16), "shared pre-scope graph corrupted");
+        }
+        if (s_active)
+        {
+            Check(C(EphemeralGcsInPlace) > c9, "counter 9 did not grow during the stress run");
+        }
+        GC.Collect();
     }
 }

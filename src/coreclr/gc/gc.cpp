@@ -1382,6 +1382,7 @@ bool         gc_heap::arena_enabled_p = false;
 size_t       gc_heap::arena_max_size = 0;
 arena_state* gc_heap::arena_open_list = nullptr;
 int64_t      gc_heap::arena_counters[arena_cnt_count];
+bool         gc_heap::arena_left_in_place_p = false;
 #endif //ARENA_SCOPES
 
 BOOL        gc_heap::gen0_bricks_cleared = FALSE;

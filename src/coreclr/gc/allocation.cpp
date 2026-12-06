@@ -6429,8 +6429,17 @@ void gc_heap::arena_end_divert (alloc_context* acontext, arena_state* arena)
 // Called with the EE suspended once the condemned generation is final, after
 // fix_allocation_contexts has retired every thread's context and every parked
 // quantum, and before the GC proper looks at any region list.
+//
+// A blocking gen2 GC folds every open arena into gen0 and spills its scope.
+// An ephemeral GC leaves open arenas where they are: their regions are encoded
+// gen2, so nothing in them is marked, moved, promoted or freed, and
+// arena_walk_objects treats their objects as roots for references into the
+// condemned generations.
 void gc_heap::arena_on_gc_start()
 {
+    bool full_gc_p = (settings.condemned_generation == max_generation);
+    arena_left_in_place_p = false;
+
     for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
     {
         if (arena->state != arena_active)
@@ -6440,10 +6449,97 @@ void gc_heap::arena_on_gc_start()
 
         assert (arena->saved_alloc_ptr == 0);
 
-        // Step 0b: every GC folds every open arena and spills its scope.
-        size_t folded = arena_fold (arena, true);
-        arena_count (arena_cnt_regions_folded_gc, (int64_t)folded);
-        arena->state = arena_spilled;
+        if (full_gc_p)
+        {
+            size_t folded = arena_fold (arena, true);
+            arena_count (arena_cnt_regions_folded_gc, (int64_t)folded);
+            arena->state = arena_spilled;
+        }
+        else if (arena->head != nullptr)
+        {
+            arena_left_in_place_p = true;
+        }
+    }
+
+    if (arena_left_in_place_p)
+    {
+        arena_count (arena_cnt_ephemeral_gcs_in_place, 1);
+    }
+}
+
+// True when this GC left arenas in place. Handle ages must then be recomputed
+// from the objects' generations (GcDemote) instead of being aged: handles to
+// arena objects have to keep being scanned by gen0 GCs, because the objects
+// become gen0 when their scope closes.
+bool gc_heap::arena_rejuvenate_handles_p()
+{
+    return ((arena_open_list != nullptr) && arena_left_in_place_p);
+}
+
+// Visits every reference held by objects in open arenas that were left in
+// place by this ephemeral GC, with the same filtering as card marking: fn is
+// called only for references into the condemned generations. Used with the
+// mark function in the mark phase and with relocate_address in the relocate
+// phase. The arena objects themselves are not condemned.
+void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
+{
+    assert (arena_rejuvenate_handles_p());
+    int condemned_gen = settings.condemned_generation;
+    assert (condemned_gen < max_generation);
+
+    size_t n_gen = 0;
+    size_t cg_pointers_found = 0;
+    size_t walked = 0;
+
+    for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
+    {
+        if (arena->state != arena_active)
+        {
+            continue;
+        }
+
+        for (heap_segment* region = arena->head; region != nullptr; region = heap_segment_next (region))
+        {
+            assert ((region->flags & heap_segment_flags_arena) != 0);
+            uint8_t* o = heap_segment_mem (region);
+            uint8_t* end = heap_segment_allocated (region);
+
+            while (o < end)
+            {
+                size_t s = size (o);
+                assert (s >= Align (min_obj_size));
+
+#ifdef COLLECTIBLE_CLASS
+                if (!relocating && header(o)->Collectible())
+                {
+                    uint8_t* class_obj = get_class_object (o);
+                    mark_through_cards_helper (&class_obj, n_gen, cg_pointers_found, fn,
+                                               0, 0, condemned_gen, max_generation);
+                }
+#endif //COLLECTIBLE_CLASS
+
+                if (contain_pointers (o))
+                {
+                    go_through_object_nostart (method_table (o), o, s, poo,
+                    {
+                        mark_through_cards_helper (poo, n_gen, cg_pointers_found, fn,
+                                                   0, 0, condemned_gen, max_generation);
+                    });
+                }
+
+                size_t aligned_size = Align (s);
+                o += aligned_size;
+                walked += aligned_size;
+            }
+        }
+    }
+
+    dprintf (3, ("arena walk (%s): %zd bytes, %zd refs into condemned gens",
+        (relocating ? "relocate" : "mark"), walked, n_gen));
+
+    if (!relocating)
+    {
+        arena_count (arena_cnt_bytes_walked, (int64_t)walked);
     }
 }
 

@@ -5033,14 +5033,18 @@ void gc_heap::plan_phase (int condemned_gen_number)
             sc.thread_count = n_heaps;
             sc.promotion = FALSE;
             sc.concurrent = FALSE;
+            bool rejuvenate_handles_p = false;
+#ifdef ARENA_SCOPES
+            rejuvenate_handles_p = arena_rejuvenate_handles_p();
+#endif //ARENA_SCOPES
             // new generations bounds are set can call this guy
-            if (settings.promotion && !settings.demotion)
+            if (settings.promotion && !settings.demotion && !rejuvenate_handles_p)
             {
                 dprintf (2, ("Promoting EE roots for gen %d",
                              condemned_gen_number));
                 GCScan::GcPromotionsGranted(condemned_gen_number, max_generation, &sc);
             }
-            else if (settings.demotion)
+            else if (settings.demotion || rejuvenate_handles_p)
             {
                 dprintf (2, ("Demoting EE roots for gen %d",
                              condemned_gen_number));
@@ -5231,8 +5235,17 @@ void gc_heap::plan_phase (int condemned_gen_number)
             if (!special_sweep_p)
 #endif //USE_REGIONS
             {
-                GCScan::GcPromotionsGranted(condemned_gen_number,
-                                                max_generation, &sc);
+#ifdef ARENA_SCOPES
+                if (arena_rejuvenate_handles_p())
+                {
+                    GCScan::GcDemote (condemned_gen_number, max_generation, &sc);
+                }
+                else
+#endif //ARENA_SCOPES
+                {
+                    GCScan::GcPromotionsGranted(condemned_gen_number,
+                                                    max_generation, &sc);
+                }
             }
 
 #ifndef USE_REGIONS

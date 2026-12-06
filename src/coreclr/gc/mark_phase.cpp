@@ -3133,6 +3133,15 @@ void gc_heap::mark_phase (int condemned_gen_number)
 #endif // MULTIPLE_HEAPS && FEATURE_CARD_MARKING_STEALING
             }
 
+#ifdef ARENA_SCOPES
+            // Open arenas left in place by this ephemeral GC are roots for
+            // their references into the condemned generations.
+            if (arena_rejuvenate_handles_p())
+            {
+                arena_walk_objects (mark_object_fn, false);
+            }
+#endif //ARENA_SCOPES
+
 #if defined(MULTIPLE_HEAPS) && defined(FEATURE_CARD_MARKING_STEALING)
             // check the other heaps cyclically and try to help out where the marking isn't done
             for (int i = 0; i < gc_heap::n_heaps; i++)

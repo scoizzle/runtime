@@ -2525,6 +2525,8 @@ private:
     PER_HEAP_ISOLATED_METHOD arena_state* arena_begin_divert (alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_end_divert (alloc_context* acontext, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_on_gc_start ();
+    PER_HEAP_ISOLATED_METHOD void arena_walk_objects (card_fn fn, bool relocating);
+    PER_HEAP_ISOLATED_METHOD bool arena_rejuvenate_handles_p ();
     PER_HEAP_ISOLATED_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
 
     // True if arena scopes can be opened (GCArenaUnsafeNoBarrier and not GCArenaForceGen0).
@@ -2533,6 +2535,10 @@ private:
     // Open (active or spilled) scopes. See arena_state for the locking rules.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_state* arena_open_list;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_counters[arena_cnt_count];
+    // Set by arena_on_gc_start for the current GC: it is ephemeral and at
+    // least one open arena with objects was left in place. Only meaningful
+    // while arena_open_list is not empty.
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC bool arena_left_in_place_p;
 #endif //ARENA_SCOPES
     PER_HEAP_METHOD void fix_older_allocation_area (generation* older_gen);
     PER_HEAP_METHOD void set_allocation_heap_segment (generation* gen);
