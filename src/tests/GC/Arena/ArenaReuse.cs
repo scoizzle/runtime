@@ -24,8 +24,10 @@
 // after the scope is closed. '--violate <kind>' breaks the contract on purpose
 // (needs DOTNET_GCArenaVerifyClose=1, which aborts the process). The
 // count-mode sub-test breaks it on purpose too, and runs only under
-// DOTNET_GCArenaVerifyClose=2 (with reuse), which counts violations and folds
-// the offending scope instead of aborting.
+// DOTNET_GCArenaVerifyClose=2 or 3 (with reuse), which counts violations and
+// folds the offending scope instead of aborting (3 also prints each reference
+// as an ARENA ESCAPE line). Under 3, '--violate <kind>' prints FOLDED and
+// exits 100 once the violation was counted and folded.
 //
 // Every sub-test runs whether or not arena scopes are active; when they are
 // inactive the scopes are inert and only the data checks apply.
@@ -148,8 +150,8 @@ internal static class Program
             !GCSettings.IsServerGC;
         s_reuse = s_active && Environment.GetEnvironmentVariable("DOTNET_GCArenaReuseAtClose") == "1";
         string verifyText = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose");
-        s_verify = s_active && (verifyText == "1" || verifyText == "2");
-        s_countMode = s_active && verifyText == "2";
+        s_verify = s_active && (verifyText == "1" || verifyText == "2" || verifyText == "3");
+        s_countMode = s_active && (verifyText == "2" || verifyText == "3");
 
         s_cap = 0x4000000;
         string capText = Environment.GetEnvironmentVariable("DOTNET_GCArenaMaxSize");
@@ -1053,7 +1055,7 @@ internal static class Program
     {
         if (!(s_countMode && s_reuse))
         {
-            Console.WriteLine("SKIP count-mode (needs DOTNET_GCArenaVerifyClose=2 and DOTNET_GCArenaReuseAtClose=1)");
+            Console.WriteLine("SKIP count-mode (needs DOTNET_GCArenaVerifyClose=2 or 3 and DOTNET_GCArenaReuseAtClose=1)");
             return;
         }
 
@@ -1291,11 +1293,22 @@ internal static class Program
         GC.Collect();
         GC.Collect();
 
+        long violationsBefore = C(ViolatingCloses);
         int r = RunViolation(kind);
         if (r == -2)
         {
             Console.WriteLine("FAIL: violate: unknown kind " + kind);
             return 1;
+        }
+        if (s_countMode && s_reuse && Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose") == "3")
+        {
+            // Attribution mode folds the violating scope instead of aborting.
+            long d37 = C(ViolatingCloses) - violationsBefore;
+            if (d37 > 0)
+            {
+                Console.WriteLine("FOLDED violate " + kind + " violations=" + d37);
+                return 100;
+            }
         }
         Console.WriteLine("FAIL: violate " + kind + ": no violation reported (entered=" + r + ", reuse=" + s_reuse + ", verify=" + s_verify + ")");
         return 1;

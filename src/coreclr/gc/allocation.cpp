@@ -5867,7 +5867,10 @@ void gc_heap::arena_initialize()
     arena_quantum = (quantum > 0) ? (size_t)quantum : 0;
     int64_t verify_close = GCConfig::GetGCArenaVerifyClose();
     arena_verify_close_p = arena_enabled_p && (verify_close != 0);
-    arena_verify_count_p = arena_verify_close_p && (verify_close == 2);
+    arena_verify_count_p = arena_verify_close_p && ((verify_close == 2) || (verify_close == 3));
+    arena_verify_attrib_p = arena_verify_close_p && (verify_close == 3);
+    arena_verify_seq = 0;
+    arena_verify_recorded = 0;
     arena_verify_found = arena_violation_none;
     arena_busy_count = 0;
     arena_block_alloc_pending = 0;
@@ -7123,6 +7126,7 @@ bool gc_heap::arena_check_region_objects (heap_segment* region, int align_const,
                     {
                         set_card (card_of ((uint8_t*)poo));
                         found_p = true;
+                        arena_record_escape (arena, arena_violation_heap, child, o, (void*)poo, nullptr, 0);
                     }
                     else
                     {
@@ -7149,6 +7153,12 @@ bool gc_heap::arena_check_region_objects (heap_segment* region, int align_const,
 // GC heap's arenas.
 void gc_heap::arena_check_contract (arena_state* arena)
 {
+    if (arena_verify_attrib_p)
+    {
+        arena_verify_seq++;
+        arena_verify_recorded = 0;
+    }
+
     for (int gen_number = 0; gen_number < total_generation_count; gen_number++)
     {
         int align_const = get_alignment_constant (gen_number <= max_generation);
@@ -7211,7 +7221,8 @@ bool gc_heap::arena_verify_suspended (arena_state* arena, bool closing_p)
     {
         fix_allocation_contexts (FALSE);
         arena_check_contract (arena);
-        if (closing_p && arena_reuse_p && (arena_verify_found == arena_violation_none))
+        // Attribution mode runs every check to find every reference.
+        if (closing_p && arena_reuse_p && ((arena_verify_found == arena_violation_none) || arena_verify_attrib_p))
         {
             arena_check_strict (arena);
         }
@@ -7236,6 +7247,106 @@ bool gc_heap::arena_note_violation (int kind)
         arena_verify_found = kind;
     }
     return true;
+}
+
+// Attribution mode (GCArenaVerifyClose=3): records one reference into the
+// checked arena for the EE to report after the scope exit (see
+// gc_arena_escape). The EE is suspended. holder: the referring object (heap)
+// or the thread being scanned (stack). Keeps up to GC_ARENA_ESCAPES_MAX per
+// check; the log is the owning thread's and is emptied by arena_take_escapes.
+void gc_heap::arena_record_escape (arena_state* arena, int kind, uint8_t* obj, uint8_t* holder,
+                                   void* slot, void* method, uint32_t flags)
+{
+    if (!arena_verify_attrib_p || (arena == nullptr))
+    {
+        return;
+    }
+
+    if (arena->escape_log == nullptr)
+    {
+        arena->escape_log = new (nothrow) arena_escape_log();
+        if (arena->escape_log == nullptr)
+        {
+            return;
+        }
+    }
+
+    arena_escape_log* log = arena->escape_log;
+    if ((arena_verify_recorded >= GC_ARENA_ESCAPES_MAX) || (log->count >= GC_ARENA_ESCAPES_MAX))
+    {
+        log->dropped++;
+        return;
+    }
+    arena_verify_recorded++;
+
+    // Stack roots may be interior; heap, handle and sync block references
+    // are to the start of an object.
+    if (kind == arena_violation_stack)
+    {
+        obj = arena_object_start (obj);
+    }
+
+    gc_arena_escape* e = &log->records[log->count++];
+    e->close = arena_verify_seq;
+    e->kind = kind;
+    e->flags = flags;
+    e->obj = obj;
+    e->obj_mt = ((obj == nullptr) || ((CObjectHeader*)obj)->IsFree()) ? nullptr : (void*)method_table (obj);
+    e->holder = holder;
+    e->holder_mt = nullptr;
+    e->slot = slot;
+    e->method = method;
+    if (kind == arena_violation_heap)
+    {
+        e->holder_mt = (void*)method_table (holder);
+        e->flags = arena_region_p (holder) ? GC_ARENA_ESCAPE_GEN_ARENA : (uint32_t)heap_segment_gen_num (region_of (holder));
+    }
+}
+
+// The start of the object in an arena region that contains addr (or ends at
+// it). The region is walkable: the EE is suspended and the contexts fixed.
+uint8_t* gc_heap::arena_object_start (uint8_t* addr)
+{
+    heap_segment* region = region_of (addr);
+    uint8_t* o = heap_segment_mem (region);
+    uint8_t* end = heap_segment_allocated (region);
+    uint8_t* prev = nullptr;
+    while (o < end)
+    {
+        uint8_t* next = o + Align (size (o));
+        if (addr < next)
+        {
+            return o;
+        }
+        prev = o;
+        o = next;
+    }
+    return prev;
+}
+
+// Called by the owning thread in cooperative mode (so no check can run
+// meanwhile). Returns -1 when attribution mode is off.
+int gc_heap::arena_take_escapes (gc_alloc_context* acontext, gc_arena_escape* escapes, int max_count, int* dropped)
+{
+    *dropped = 0;
+    if (!arena_verify_attrib_p)
+    {
+        return -1;
+    }
+
+    arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+    if ((arena == nullptr) || (arena->escape_log == nullptr))
+    {
+        return 0;
+    }
+
+    arena_escape_log* log = arena->escape_log;
+    int n = min (log->count, max_count);
+    memcpy (escapes, log->records, n * sizeof (gc_arena_escape));
+    *dropped = log->dropped + (log->count - n);
+    log->count = 0;
+    log->dropped = 0;
+    return n;
 }
 
 // After a check: counts the violation it found, if any (counters 37 to 41),
@@ -7273,6 +7384,8 @@ void gc_heap::arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32
     {
         if (arena_note_violation (arena_violation_stack))
         {
+            arena_record_escape (arena_verify_target, arena_violation_stack, o, (uint8_t*)sc->thread_under_crawl,
+                                 (void*)ppObject, sc->pMD, flags);
             return;
         }
         fprintf (stderr, "ARENA CONTRACT VIOLATION: stack root of thread %p (flags 0x%x%s%s)\n",
@@ -7291,18 +7404,29 @@ void gc_heap::arena_check_handle (Object** pRef, Object* pSec, uint32_t flags, S
                        ((flags & kEtwGCRootFlagsPinning) ? "pinned handle" :
                         ((flags & kEtwGCRootFlagsRefCounted) ? "ref-counted handle" :
                          ((flags & kEtwGCRootFlagsWeakRef) ? "weak handle" : "strong handle")));
+    uint32_t record_flags = flags | (isDependent ? GC_ARENA_ESCAPE_DEPENDENT : 0);
     if (arena_owns_p (arena_verify_target, (uint8_t*)*pRef))
     {
         if (arena_note_violation (arena_violation_handle))
         {
-            return;
+            if (!arena_verify_attrib_p)
+            {
+                return;
+            }
+            arena_record_escape (arena_verify_target, arena_violation_handle, (uint8_t*)*pRef, nullptr,
+                                 (void*)pRef, nullptr, record_flags);
         }
-        arena_violation (kind, (void*)pRef, (uint8_t*)*pRef);
+        else
+        {
+            arena_violation (kind, (void*)pRef, (uint8_t*)*pRef);
+        }
     }
     if (isDependent && arena_owns_p (arena_verify_target, (uint8_t*)pSec))
     {
         if (arena_note_violation (arena_violation_handle))
         {
+            arena_record_escape (arena_verify_target, arena_violation_handle, (uint8_t*)pSec, nullptr,
+                                 (void*)pRef, nullptr, record_flags | GC_ARENA_ESCAPE_SECONDARY);
             return;
         }
         arena_violation ("dependent handle (secondary)", (void*)pRef, (uint8_t*)pSec);
@@ -7346,12 +7470,13 @@ void gc_heap::arena_check_strict (arena_state* arena)
                 {
                     arena_violation ("sync block entry of object", (void*)o, o);
                 }
+                arena_record_escape (arena, arena_violation_syncblock, o, nullptr, nullptr, nullptr, 0);
             }
             o += Align (s);
         }
     }
 
-    if (arena_verify_found != arena_violation_none)
+    if ((arena_verify_found != arena_violation_none) && !arena_verify_attrib_p)
     {
         // Counting mode: the first kind is found.
         arena_verify_target = nullptr;

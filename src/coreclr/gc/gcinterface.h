@@ -11,7 +11,7 @@
 // The minor version of the IGCHeap interface. Non-breaking changes are required
 // to bump the minor version number. GCs and EEs with minor version number
 // mismatches can still interoperate correctly, with some care.
-#define GC_INTERFACE_MINOR_VERSION 12
+#define GC_INTERFACE_MINOR_VERSION 13
 
 // The major version of the IGCToCLR interface. Breaking changes to this interface
 // require bumps in the major version number.
@@ -19,6 +19,7 @@
 
 struct ScanContext;
 struct gc_alloc_context;
+struct gc_arena_escape;
 class CrawlFrame;
 
 // Callback passed to GcScanRoots.
@@ -1087,9 +1088,36 @@ public:
     // block is charged only when it is retired, by the bytes used). Valid
     // with the EE suspended; GetTotalAllocatedBytesPrecise adds it per context.
     virtual int64_t GetArenaCounter(gc_alloc_context* acontext, int id) PURE_VIRTUAL
+    // GCArenaVerifyClose=3: copies (up to max) and clears the escapes the
+    // oracle recorded for this context's scopes since the last call, and sets
+    // *dropped to the escapes it could not keep. Returns -1 when attribution
+    // is off (the caller need not call again).
+    virtual int TakeArenaEscapes(gc_alloc_context* acontext, gc_arena_escape* escapes, int max_count, int* dropped) PURE_VIRTUAL
 };
 
 #define GC_ARENA_UNCHARGED_BYTES (-1)
+
+// One reference into an arena scope that broke the contract, recorded by the
+// oracle in attribution mode (GCArenaVerifyClose=3) while the EE is
+// suspended. The GC cannot name types, so the record holds raw pointers:
+// method tables and method descs stay valid, object addresses only until the
+// next GC (the EE compares them, it never dereferences them).
+#define GC_ARENA_ESCAPES_MAX 64
+#define GC_ARENA_ESCAPE_GEN_ARENA 0xff      // heap holder in another open scope
+#define GC_ARENA_ESCAPE_DEPENDENT 0x80000000 // handle: a dependent handle
+#define GC_ARENA_ESCAPE_SECONDARY 0x40000000 // handle: its secondary object
+struct gc_arena_escape
+{
+    uint64_t close;     // sequence number of the check that found it
+    int32_t kind;       // 1 heap, 2 stack, 3 handle, 4 sync block
+    uint32_t flags;     // heap: holder generation; stack: GC_CALL_* flags; handle: ETW root flags
+    void* obj_mt;       // method table of the scope object (null for a free object)
+    void* obj;          // the scope object (start of the object for interior roots)
+    void* holder_mt;    // heap: method table of the referring object
+    void* holder;       // heap: the referring object; stack: the Thread being scanned
+    void* slot;         // heap, stack, handle: address of the referring slot
+    void* method;       // stack: MethodDesc of the frame (stale or null for roots outside frames)
+};
 
 #ifdef WRITE_BARRIER_CHECK
 void updateGCShadow(Object** ptr, Object* val);
