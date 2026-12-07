@@ -6,7 +6,7 @@ relative to the repo root. ASP.NET Core sources are not in this repo, so Kestrel
 behaviour is stated from the shipped assemblies and their known design; it is marked
 **(aspnetcore, not verified here)**. Three kinds of number appear and are kept apart: **measured
 here** (this branch: `src/tests/GC/Arena/aspnet/results/`), **measured earlier** (existing
-artifacts, path given), **estimate**.
+artifacts under `$MAIN/artifacts/arena/`, where `$MAIN` is the arena-spike checkout), **estimate**.
 
 ## 1. Hook point: where a request's EC lands on a thread
 
@@ -89,9 +89,10 @@ many GCs: with the survivors hidden in arenas the gen0 budget no longer grows, a
 parked bytes again. Net: 2.8× the total pause.
 
 **256 parked arenas of 10–150 KB** = 2.5–38 MB walked per gen0 GC, about 1.5–23 ms at 0.6 ms/MB
-(**estimate** scaled from the row above). The `/work` request allocates about 6.5 KB
-(`flow-measure` results), so 256 parked arenas hold about 1.7 MB: about 1 ms of walk per gen0 GC,
-against the promotion cost it avoids (§6).
+(**estimate** scaled from the row above). The `/work` request allocates about 7.5 KB
+(**measured here**, configuration F), so 256 parked arenas hold about 1.9 MB: about 1 ms of walk per
+gen0 GC, against the promotion it avoids (F at 256: 0.84 MB promoted per ephemeral GC, 3.1 ms p50
+pause; §6). Yes: S3 sleeps inside the scope, so all 256 scopes are open at every GC (c9 = every GC).
 
 ## 3. Escapes across `await` for one `/work` request
 
@@ -178,4 +179,77 @@ cards the escape barrier sets (`vm/amd64/jithelpers_fastwritebarriers.S:372-383`
 
 ## 6. Verdict
 
-VERDICT_PLACEHOLDER
+**Measured here** (`aspnet/results/matrix.md`; workstation non-concurrent, server on 8 cores,
+client on 4; median of 3 runs). This is the best case for any arena: synchronous handlers, a scope
+closed on the opening thread, 100% of scopes reset, no escapes, and V2 counters 52/53 = 0:
+
+| | /json 64 | /json 256 | /sync 64 | /sync 256 |
+|---|---|---|---|---|
+| req/s, B → C | +0.6% | −1.9% | +3.6% | −1.9% |
+| client p99, B → C | +0.1% | −3.4% | −6.2% | −2.1% |
+| GC pause share of wall, B → C | 9.1 → 2.2% | 16.3 → 3.9% | 10.8 → 2.9% | 20.2 → 4.7% |
+| server CPU per request, B → C | +7.6% | +13.1% | +7.4% | +15.1% |
+| close check per close (counter 54) | 4.6 µs | 4.5 µs | 5.0 µs | 5.0 µs |
+
+Scopes cut gen0 collections and pause share by 4×, and p99 by a third at concurrency 8, but
+throughput and p99 at 64/256 do not move: the time saved in GC is spent again in the close check
+and the enter/exit QCalls (+7–15% CPU per request), and neither server (5–5.6 of 8 cores) nor client
+is saturated. Server GC (E, stock, no contract) already reaches the same 4–5% pause share and the
+same throughput. Unsafe reuse (D) crashes in every cell on framework caches (`ArrayPool<char>`
+return in `DefaultInterpolatedStringHandler`, corrupted strings in `String.Concat`).
+
+**Baseline for `/work`, configuration F** (arena build, switches off): 64 → 15,804 req/s, p99
+6.63 ms, pause share 2.8%, 209 gen1 GCs in 20 s; 256 → 46,656 req/s, p99 12.11 ms, pause share
+8.2%, 433 gen1 GCs, 0.84 MB promoted per ephemeral GC, about 7.5 KB allocated and 88% thread hops
+per request.
+
+**Cost components of a flow arena on `/work` at 256**
+
+| component | value | kind |
+|---|---|---|
+| GC work it can remove | ≤ 8.2% of wall (F pause share), mostly gen1 promotion of in-flight state | measured here |
+| close-time check on a synchronous scope | 4.5–5 µs per close, +7–15% CPU per request | measured here |
+| walk of parked arenas per gen0 GC | 0.6 ms/MB; 142–256 in flight × 7.5 KB = 1.1–1.9 MB → 0.6–1.2 ms per GC (F's p50 pause is 3.1 ms) | rate measured earlier (ArenaBench S3), size estimate |
+| GC count when survivors are hidden in arenas | 9× more gen0 GCs in ArenaBench S3, 2.8× the total pause | measured earlier |
+| EC swap | 10–20 ns × 4–8 per request | estimate |
+| references left at close by completed async building blocks | 0 | measured here (probe) |
+| references left while pending, incl. other threads' stacks | 1–2 per timer, box or queued item | measured here (probe) |
+| deferred reclaim at the next GC (§4) | new GC phase; pending bytes held until the next GC | estimate, not built |
+
+**Verdict: no-go for a spike on `/work` now.** The synchronous measurement is the upper bound
+for what an arena buys on these requests, and it buys nothing in throughput or p99 at 64/256
+because the safe-reset machinery costs as much CPU as the GC it saves. A flow arena adds to that
+cost (EC hook on every install, parked-arena walk at every gen0 GC, deferred reclaim) to win back
+at most the 8% pause share F shows, and only on workstation GC, while deployments run server GC
+(E), which gets most of that pause share back with no contract. The escape picture is better than
+expected (completed flows leave nothing), so the blocker is cost, not correctness.
+
+**Reopen when** (both): the close check is under 1 µs and C beats B by ≥ 5% req/s or ≥ 10% p99 at
+64 or 256 on a server-saturated setup (more client cores or a second machine); and server GC
+support for arenas is planned.
+
+**Spike plan if reopened**
+
+- Allowed files: `src/libraries/System.Private.CoreLib/src/System/Threading/{ExecutionContext.cs,Thread.cs,ThreadPoolWorkQueue.cs}`,
+  `src/coreclr/System.Private.CoreLib/src/System/Runtime/CompilerServices/AsyncHelpers.CoreCLR.cs`,
+  `src/coreclr/System.Private.CoreLib/src/System/GC.CoreCLR.cs`, `src/coreclr/vm/{comutilnative.cpp,comutilnative.h,ecalllist.h}`,
+  `src/coreclr/gc/{allocation.cpp,gcpriv.h,gcinterface.h,gc.cpp,gcconfig.h,collect.cpp,mark_phase.cpp}`,
+  `src/tests/GC/Arena/aspnet/**` (a flow-arena middleware outermost in the pipeline and a `/work-flow`
+  endpoint), `src/tests/GC/Arena/ArenaFlow.cs`.
+- Shape: an `ExecutionContext` field for the arena handle; one helper for every
+  `Thread._executionContext` write (§1 table) that swaps through an FCall; arena states that can be
+  parked (owner = null) and closed-pending; reclaim of pending regions at the next GC from mark bits
+  (§4); fold after 4 parked GCs and above a total parked-bytes cap; second thread on the same flow
+  allocates in gen0. The middleware creates the request's top-level `Task` outside the arena (§3,
+  item 9).
+- Switches: `DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1
+  DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaSafeReset=1` (barrier and cards) plus a new
+  `DOTNET_GCArenaFlow=1`; `DOTNET_GCArenaVerifyClose=2` for the safety run.
+- Acceptance against F (same pinning, 10 s warm-up, 20 s, 3 reps, concurrency 64 and 256):
+  1. switch off: req/s and p99 within ±3% of F;
+  2. safety run with V2 at 64: counters 52 and 53 are 0, no crash;
+  3. at least 80% of flow arenas reclaimed without fold;
+  4. at 256: gen1 GCs ≤ 216 (half of F's 433), pause share ≤ 4%, p99 ≤ 12.11 ms, server CPU per
+     request ≤ F's 92 µs, peak RSS ≤ F's 194 MB + 25%; at 64: p99 ≤ 6.63 ms;
+  5. req/s at 256 ≥ 48,990 (F + 5%), reported with server and client core use so a client limit
+     is visible.
