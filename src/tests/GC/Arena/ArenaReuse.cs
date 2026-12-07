@@ -22,7 +22,10 @@
 // the scope; bodies are JIT-compiled outside any scope first, do not format
 // strings, throw, lock, hash or touch statics of reference type, and checks run
 // after the scope is closed. '--violate <kind>' breaks the contract on purpose
-// (needs DOTNET_GCArenaVerifyClose=1, which aborts the process).
+// (needs DOTNET_GCArenaVerifyClose=1, which aborts the process). The
+// count-mode sub-test breaks it on purpose too, and runs only under
+// DOTNET_GCArenaVerifyClose=2 (with reuse), which counts violations and folds
+// the offending scope instead of aborting.
 //
 // Every sub-test runs whether or not arena scopes are active; when they are
 // inactive the scopes are inert and only the data checks apply.
@@ -91,6 +94,8 @@ internal static class Program
     private const int SlowPathAllocs = 34;
     private const int BytesClearedAtEnter = 35;
     private const int CachedOnContext = 36;
+    private const int ViolatingCloses = 37;
+    private const int ViolationsHeap = 38;
 
     private const long MB = 1024 * 1024;
     // Graph(seed, GraphCount) allocates about 100 KB.
@@ -99,6 +104,7 @@ internal static class Program
     private static bool s_active;
     private static bool s_reuse;
     private static bool s_verify;
+    private static bool s_countMode;
     private static long s_cap;
     private static string s_test = "";
     // Set by Scoped: whether the last enter returned true. A primitive, so
@@ -141,7 +147,9 @@ internal static class Program
             Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1" &&
             !GCSettings.IsServerGC;
         s_reuse = s_active && Environment.GetEnvironmentVariable("DOTNET_GCArenaReuseAtClose") == "1";
-        s_verify = s_active && Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose") == "1";
+        string verifyText = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose");
+        s_verify = s_active && (verifyText == "1" || verifyText == "2");
+        s_countMode = s_active && verifyText == "2";
 
         s_cap = 0x4000000;
         string capText = Environment.GetEnvironmentVariable("DOTNET_GCArenaMaxSize");
@@ -168,6 +176,7 @@ internal static class Program
             ("accounting", TestAccounting),
             ("enter-clear", TestEnterClear),
             ("idle-release", TestIdleRelease),
+            ("count-mode", TestCountMode),
         };
 
         if (violate != null)
@@ -202,7 +211,7 @@ internal static class Program
             if (s_verify)
             {
                 s_test = "verify-close";
-                Check(C(VerifyChecks) > verifyChecksBefore, "counter 13 did not grow with GCArenaVerifyClose=1");
+                Check(C(VerifyChecks) > verifyChecksBefore, "counter 13 did not grow with GCArenaVerifyClose=" + verifyText);
             }
         }
         catch (TestFailure failure)
@@ -227,6 +236,7 @@ internal static class Program
         Chain,
         GcMid,
         Account,
+        Escape,
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
@@ -256,6 +266,7 @@ internal static class Program
             case Body.Chain: return Chain(seed, count);
             case Body.GcMid: return GcMid(seed, count, pres);
             case Body.Account: return Account(count);
+            case Body.Escape: return Escape(seed, count);
             default: return long.MinValue;
         }
     }
@@ -468,6 +479,24 @@ internal static class Program
         s_inTotalMemory = GC.GetTotalMemory(false);
         GC.KeepAlive(keep);
         return keep.Length;
+    }
+
+    // Slots that count-mode scopes store into on purpose (allocated outside
+    // any scope).
+    private static Node[] s_escaped = new Node[64];
+
+    // A small graph, then a node stored into a static array that outlives the
+    // scope: a heap reference into the scope at close (a violation).
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static long Escape(int seed, int slot)
+    {
+        long sum = Graph(seed, 40);
+        Node n = new Node();
+        n.Value = seed;
+        n.Data = new byte[32];
+        n.Data[seed % 32] = (byte)seed;
+        s_escaped[slot] = n;
+        return sum;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
@@ -1018,6 +1047,67 @@ internal static class Program
         Check(C(CachedOnContext) == 1, "gen 2: no cached region after a reset");
         GC.Collect();
         Check(C(CachedOnContext) == 0, "gen 2: a blocking gen2 GC kept the cached region");
+    }
+
+    private static void TestCountMode()
+    {
+        if (!(s_countMode && s_reuse))
+        {
+            Console.WriteLine("SKIP count-mode (needs DOTNET_GCArenaVerifyClose=2 and DOTNET_GCArenaReuseAtClose=1)");
+            return;
+        }
+
+        const int Scopes = 200;
+        const int Escapes = 50;
+        long expected = Graph(51, 85);
+        Array.Clear(s_escaped);
+        GC.Collect();
+
+        long c32 = C(RegionsResetAtClose), c37 = C(ViolatingCloses), c38 = C(ViolationsHeap);
+        long bad = 0;
+        int slot = 0;
+        for (int i = 0; i < Scopes; i++)
+        {
+            if ((i % 4) == 3)
+            {
+                // Leaves a reference to the scope's node in a static array.
+                Scoped(64 * 1024, Body.Escape, 1000 + slot, slot, null);
+                slot++;
+            }
+            else
+            {
+                if (Scoped(64 * 1024, Body.Graph, 51, 85, null) != expected) bad++;
+            }
+        }
+        long d32 = C(RegionsResetAtClose) - c32, d37 = C(ViolatingCloses) - c37, d38 = C(ViolationsHeap) - c38;
+
+        Check(slot == Escapes, $"{slot} escaping scopes ran");
+        Check(bad == 0, $"{bad} clean scopes had a wrong checksum");
+        Check(d37 == Escapes, $"counter 37 grew by {d37}, expected {Escapes}");
+        Check(d38 == Escapes, $"counter 38 (heap) grew by {d38}, expected {Escapes}");
+        Check(d32 == Scopes - Escapes, $"counter 32 grew by {d32}, expected {Scopes - Escapes}");
+
+        // The escaped objects were folded, not reset: they survive later
+        // scopes on the thread and GCs of every generation.
+        for (int round = 0; round < 3; round++)
+        {
+            for (int i = 0; i < 50; i++)
+            {
+                if (Scoped(64 * 1024, Body.Graph, 51, 85, null) != expected) bad++;
+                if (Scoped(0, Body.Fill, 7, 50, null) == 0) bad++;
+            }
+            GC.Collect(round, GCCollectionMode.Forced, blocking: true);
+            Check(bad == 0, $"round {round}: a later scope had a wrong checksum");
+            for (int j = 0; j < Escapes; j++)
+            {
+                Node n = s_escaped[j];
+                int seed = 1000 + j;
+                Check(n != null && n.Value == seed && n.Data != null && n.Data.Length == 32 && n.Data[seed % 32] == (byte)seed,
+                    $"round {round}: escaped object {j} is not intact");
+            }
+        }
+        Array.Clear(s_escaped);
+        Console.WriteLine($"RUN count-mode violations={d37} heap={d38} resets={d32}");
     }
 
     // ---------------------------------------------------------------------

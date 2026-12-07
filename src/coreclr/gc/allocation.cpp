@@ -5865,7 +5865,10 @@ void gc_heap::arena_initialize()
     // arena_try_allocate).
     int64_t quantum = GCConfig::GetGCArenaQuantum();
     arena_quantum = (quantum > 0) ? (size_t)quantum : 0;
-    arena_verify_close_p = arena_enabled_p && GCConfig::GetGCArenaVerifyClose();
+    int64_t verify_close = GCConfig::GetGCArenaVerifyClose();
+    arena_verify_close_p = arena_enabled_p && (verify_close != 0);
+    arena_verify_count_p = arena_verify_close_p && (verify_close == 2);
+    arena_verify_found = arena_violation_none;
     arena_busy_count = 0;
     arena_block_alloc_pending = 0;
     arena_block_etw_running = 0;
@@ -6265,8 +6268,10 @@ void gc_heap::arena_exit (alloc_context* acontext)
         // The check and the fold (or reset) happen under one suspension, so no
         // reference can be stored between them.
         arena_verify_suspend();
-        arena_verify_suspended (arena, true);
-        folded_p = arena_exit_locked (arena, acontext, arena_reuse_p);
+        // In counting mode a scope that broke the contract is folded instead
+        // of reset, so that its objects stay valid.
+        bool violated_p = arena_verify_suspended (arena, true);
+        folded_p = arena_exit_locked (arena, acontext, arena_reuse_p && !violated_p);
         arena_verify_restart();
     }
     else
@@ -6958,6 +6963,7 @@ void gc_heap::arena_on_gc_start()
             if (arena_verify_close_p)
             {
                 arena_check_contract (arena);
+                arena_count_violation();
             }
 
             size_t folded = arena_fold (arena, true);
@@ -7090,8 +7096,13 @@ bool gc_heap::arena_owns_p (arena_state* arena, uint8_t* o)
     return false;
 }
 
-void gc_heap::arena_check_region_objects (heap_segment* region, int align_const, arena_state* arena)
+// Counting mode (GCArenaVerifyClose=2) checks every slot, sets the card of
+// each one that refers into the arena (the arena is folded, so such a slot is
+// an older-to-gen0 reference the write barrier did not record), and records
+// the violation; mode 1 terminates at the first one.
+bool gc_heap::arena_check_region_objects (heap_segment* region, int align_const, arena_state* arena)
 {
+    bool found_p = false;
     uint8_t* o = heap_segment_mem (region);
     uint8_t* end = heap_segment_allocated (region);
 
@@ -7107,17 +7118,28 @@ void gc_heap::arena_check_region_objects (heap_segment* region, int align_const,
                 uint8_t* child = *poo;
                 if (arena_owns_p (arena, child))
                 {
-                    fprintf (stderr,
-                        "ARENA CONTRACT VIOLATION: object %p (method table %p) slot %p refers to %p in an arena scope that is being folded (closed or spilled)\n",
-                        (void*)o, (void*)method_table (o), (void*)poo, (void*)child);
-                    fflush (stderr);
-                    FATAL_GC_ERROR();
+                    // No 'continue' here: the macro advances poo after this body.
+                    if (arena_note_violation (arena_violation_heap))
+                    {
+                        set_card (card_of ((uint8_t*)poo));
+                        found_p = true;
+                    }
+                    else
+                    {
+                        fprintf (stderr,
+                            "ARENA CONTRACT VIOLATION: object %p (method table %p) slot %p refers to %p in an arena scope that is being folded (closed or spilled)\n",
+                            (void*)o, (void*)method_table (o), (void*)poo, (void*)child);
+                        fflush (stderr);
+                        FATAL_GC_ERROR();
+                    }
                 }
             });
         }
 
         o += Align (s, align_const);
     }
+
+    return found_p;
 }
 
 // Walks every heap object that is not in the arena (gen0, gen1, gen2, LOH and
@@ -7179,19 +7201,57 @@ void gc_heap::arena_verify_suspend()
 // Checks the contract for a scope that is about to be folded, or reset
 // (closing_p in reuse mode). The EE is suspended by arena_verify_suspend. A GC
 // that ran while this thread waited for the lock may have folded the arena
-// already (and checked it then).
-void gc_heap::arena_verify_suspended (arena_state* arena, bool closing_p)
+// already (and checked it then). Returns true when counting mode found a
+// violation (the caller then folds instead of resetting); mode 1 never
+// returns after one.
+bool gc_heap::arena_verify_suspended (arena_state* arena, bool closing_p)
 {
+    bool violated_p = false;
     if (arena->state == arena_active)
     {
         fix_allocation_contexts (FALSE);
         arena_check_contract (arena);
-        if (closing_p && arena_reuse_p)
+        if (closing_p && arena_reuse_p && (arena_verify_found == arena_violation_none))
         {
             arena_check_strict (arena);
         }
         repair_allocation_contexts (TRUE);
+        violated_p = arena_count_violation();
     }
+    return violated_p;
+}
+
+// Called by a check that found a violation of the given arena_violation_kind.
+// Returns true in counting mode (the first kind found is kept and the caller
+// carries on); in mode 1 returns false and the caller terminates the process.
+bool gc_heap::arena_note_violation (int kind)
+{
+    if (!arena_verify_count_p)
+    {
+        return false;
+    }
+
+    if (arena_verify_found == arena_violation_none)
+    {
+        arena_verify_found = kind;
+    }
+    return true;
+}
+
+// After a check: counts the violation it found, if any (counters 37 to 41),
+// and clears it. Returns true when there was one.
+bool gc_heap::arena_count_violation()
+{
+    int kind = arena_verify_found;
+    if (kind == arena_violation_none)
+    {
+        return false;
+    }
+
+    arena_verify_found = arena_violation_none;
+    arena_count (arena_cnt_violating_closes, 1);
+    arena_count ((arena_counter_id)(arena_cnt_violations_heap + (kind - arena_violation_heap)), 1);
+    return true;
 }
 
 // Reports a violation of the reuse contract and terminates the process.
@@ -7211,6 +7271,10 @@ void gc_heap::arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32
     uint8_t* o = (uint8_t*)*ppObject;
     if (arena_owns_p (arena_verify_target, o))
     {
+        if (arena_note_violation (arena_violation_stack))
+        {
+            return;
+        }
         fprintf (stderr, "ARENA CONTRACT VIOLATION: stack root of thread %p (flags 0x%x%s%s)\n",
             (void*)sc->thread_under_crawl, flags,
             ((flags & GC_CALL_INTERIOR) ? " interior" : ""), ((flags & GC_CALL_PINNED) ? " pinned" : ""));
@@ -7229,10 +7293,18 @@ void gc_heap::arena_check_handle (Object** pRef, Object* pSec, uint32_t flags, S
                          ((flags & kEtwGCRootFlagsWeakRef) ? "weak handle" : "strong handle")));
     if (arena_owns_p (arena_verify_target, (uint8_t*)*pRef))
     {
+        if (arena_note_violation (arena_violation_handle))
+        {
+            return;
+        }
         arena_violation (kind, (void*)pRef, (uint8_t*)*pRef);
     }
     if (isDependent && arena_owns_p (arena_verify_target, (uint8_t*)pSec))
     {
+        if (arena_note_violation (arena_violation_handle))
+        {
+            return;
+        }
         arena_violation ("dependent handle (secondary)", (void*)pRef, (uint8_t*)pSec);
     }
 }
@@ -7270,10 +7342,20 @@ void gc_heap::arena_check_strict (arena_state* arena)
             if (!((CObjectHeader*)o)->IsFree() &&
                 ((bits & (is_hash_or_syncblkindex | is_hashcode)) == is_hash_or_syncblkindex))
             {
-                arena_violation ("sync block entry of object", (void*)o, o);
+                if (!arena_note_violation (arena_violation_syncblock))
+                {
+                    arena_violation ("sync block entry of object", (void*)o, o);
+                }
             }
             o += Align (s);
         }
+    }
+
+    if (arena_verify_found != arena_violation_none)
+    {
+        // Counting mode: the first kind is found.
+        arena_verify_target = nullptr;
+        return;
     }
 
     // Handles of every type, including weak, pinned and dependent ones.

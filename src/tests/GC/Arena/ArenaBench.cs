@@ -651,8 +651,8 @@ internal sealed class Run
     }
 
     // Arena counter ids reported as deltas over the measured phase.
-    private const int CounterSlots = 35;
-    private static readonly int[] s_reportedCounters = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 30, 31, 32, 33, 34 };
+    private const int CounterSlots = 42;
+    private static readonly int[] s_reportedCounters = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41 };
 
     private static readonly string[] s_counterNames = BuildCounterNames();
 
@@ -672,6 +672,12 @@ internal sealed class Run
         names[32] = "regionsResetAtClose";
         names[33] = "bytesReclaimedAtClose";
         names[34] = "slowPathAllocs";
+        names[35] = "bytesClearedAtEnter";
+        names[37] = "violatingCloses";
+        names[38] = "violationsHeap";
+        names[39] = "violationsStack";
+        names[40] = "violationsHandle";
+        names[41] = "violationsSyncBlock";
         return names;
     }
 

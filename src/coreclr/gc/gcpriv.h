@@ -1586,6 +1586,10 @@ float median_of_3 (float a, float b, float c);
 // the reset any such reference dangles. GCArenaVerifyClose checks the heap,
 // every thread's stack roots (interior ones included), every handle, and the
 // sync block index of every object in the scope (see arena_check_strict).
+// GCArenaVerifyClose=2 runs the same checks but does not terminate: a scope
+// that broke the contract is counted (counters 37 to 41) and folded instead of
+// reset, and the cards of heap slots that refer into it are set, so its
+// objects stay valid.
 //
 // This state is owned by the GC and hangs off gc_alloc_context::gc_reserved_1
 // (unused in workstation GC). It stays attached to the allocation context
@@ -1666,7 +1670,24 @@ enum arena_counter_id
     // Like counter 0, per allocation context: 1 if the context's arena state
     // holds an idle cached region.
     arena_cnt_cached_on_context = 36,
-    arena_cnt_count = 37
+    // Counting oracle (GCArenaVerifyClose=2): checked folds or closes that
+    // found a violation, and the kind found first.
+    arena_cnt_violating_closes = 37,
+    arena_cnt_violations_heap = 38,
+    arena_cnt_violations_stack = 39,
+    arena_cnt_violations_handle = 40,
+    arena_cnt_violations_syncblock = 41,
+    arena_cnt_count = 42
+};
+
+// Kinds of violation the counting oracle records (counters 38 to 41).
+enum arena_violation_kind
+{
+    arena_violation_none = 0,
+    arena_violation_heap = 1,
+    arena_violation_stack = 2,
+    arena_violation_handle = 3,
+    arena_violation_syncblock = 4
 };
 #endif //ARENA_SCOPES
 
@@ -2610,10 +2631,12 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_walk_objects (card_fn fn, bool relocating);
     PER_HEAP_ISOLATED_METHOD bool arena_rejuvenate_handles_p ();
     PER_HEAP_ISOLATED_METHOD bool arena_owns_p (arena_state* arena, uint8_t* o);
-    PER_HEAP_ISOLATED_METHOD void arena_check_region_objects (heap_segment* region, int align_const, arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD bool arena_check_region_objects (heap_segment* region, int align_const, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_check_contract (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD bool arena_note_violation (int kind);
+    PER_HEAP_ISOLATED_METHOD bool arena_count_violation ();
     PER_HEAP_ISOLATED_METHOD void arena_verify_suspend ();
-    PER_HEAP_ISOLATED_METHOD void arena_verify_suspended (arena_state* arena, bool closing_p);
+    PER_HEAP_ISOLATED_METHOD bool arena_verify_suspended (arena_state* arena, bool closing_p);
     PER_HEAP_ISOLATED_METHOD void arena_check_strict (arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_violation (const char* kind, void* where, uint8_t* target);
     static void arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32_t flags);
@@ -2632,6 +2655,12 @@ private:
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_quantum;
     // GCArenaVerifyClose: check the scope contract when each scope closes or spills.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_close_p;
+    // GCArenaVerifyClose=2: count violations and fold the scope instead of
+    // terminating the process.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_count_p;
+    // The kind of the first violation the current check found (counting mode;
+    // an arena_violation_kind), 0 = none.
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC int arena_verify_found;
     // Arena states on arena_open_list that are not idle (a scope open, or an
     // idle cached region). With none, the per-GC arena loops are skipped.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_busy_count;
