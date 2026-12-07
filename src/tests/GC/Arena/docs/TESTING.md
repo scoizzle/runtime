@@ -1,0 +1,232 @@
+# Arena scopes: test and measurement record
+
+This is the record of every test, suite and measurement run against the arena scope prototype, kept so it can be quoted in an issue and a pull request. It is updated each time a result lands.
+
+**Status of each entry**
+
+- **Verified**: the integrator rebuilt the reported commit from clean and re-ran the commands. Only these should be quoted as results.
+- **Reported**: a worker's own run, not yet re-run. Quote as preliminary.
+- **Running**: started, no result yet.
+
+Raw logs for every verified run are under `artifacts/arena/evidence/<date>-<what>-<commit>/` in the integrator's checkout (git-ignored; each folder holds the script that ran and its output).
+
+## 1. Environment
+
+| | |
+|---|---|
+| Base | `dotnet/runtime` `6d574553e55` (2026-12-03) |
+| Branch | `arena-spike`, currently `80d3d5383c1`, not pushed |
+| Machine | AMD Ryzen 5 2600X, 6 cores / 12 threads, 23 GB, WSL2 (Linux 6.6.87.2) |
+| SDK | 12.0.100-alpha.1.26557.102 |
+| Builds | `./build.sh clr.runtime+clr.corelib -c Release\|Checked -arch x64 -ninja`; first full `clr` build 716 s, `libs` 368 s |
+| GC mode | Workstation, non-concurrent, regions. Reuse mode is inert under concurrent GC and unsupported under server GC |
+| Timing rule | One timed run on the machine at a time (`artifacts/arena/with-build-lock.sh`); builds may overlap each other but never a timed run |
+| Size of change | `src/coreclr`: 37 files, +5,406 / −9. `src/tests`: 29 files, +16,105 |
+
+"12 threads" in every table means 12 threads on 6 physical cores.
+
+## 2. Switches
+
+All are off by default. With none set, no arena code path is taken.
+
+| `DOTNET_` switch | Meaning |
+|---|---|
+| `GCArenaUnsafeNoBarrier=1` | Enables scopes: allocation routed to private regions, folded into gen0 at close |
+| `GCArenaReuseAtClose=1` | Reuse mode: a closing scope's region is reset and reused (unsafe on its own) |
+| `GCArenaSafeReset=1` | Safe reset: reset only when no escape was detected, fold otherwise |
+| `GCArenaCheckSiteCache` (default 1) | Per-call-site cache in the close check |
+| `GCArenaVerifyClose=1\|2\|3` | Oracle at close: 1 abort on a violation, 2 count it, 3 count and print what refers into the scope |
+| `GCArenaEscapeTrace=1\|2\|4` | Print or count escaping stores |
+| `GCArenaForceGen0=1` | Every scope inert (all allocation stays in gen0) |
+| `GCArenaMaxSize`, `GCArenaQuantum`, `GCArenaPaceAtClose` | Cap, allocation quantum, gen0 pacing at close |
+
+Shorthand used below: **U X** = `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1` (unsafe reuse); **U X S** adds `GCArenaSafeReset=1` (safe reset); **V1/V2/V3** = `GCArenaVerifyClose`.
+
+## 3. Test programs
+
+All live in `src/tests/GC/Arena/`, are run with `corerun`, and exit 100 on success.
+
+| Program | What it checks | Sub-tests |
+|---|---|---|
+| `ArenaPlumbing` | The enter/exit entry points exist and are inert with switches off | 1 |
+| `ArenaRouting` | Scope allocation goes to arena regions; objects survive the fold; accounting; GCs inside a scope; cap; nesting; exceptions; thread death; pacing | 11: `alive-after-exit accounting gc-in-scope-gen2 handles finalizable-and-large cap nesting-and-exceptions thread-death gc-in-scope-ephemeral stress pacing` |
+| `ArenaReuse` | Size hint and reuse at close; memory is zeroed on reuse; spills; idle release; counting oracle | 12: `sized-fastpath overflow reuse zeroed gc-mid-scope threads spill zeroed-multi accounting enter-clear idle-release count-mode` |
+| `ArenaReuse --violate <kind>` | A deliberate escape of each kind. Under U X V1 it must abort (exit 134) naming the reference; under U X S it must fold and keep the object intact | 9 kinds: `stack handle static syncblock threadstatic cctor lock exception arraypool` (plus `older`, `cap` under the fold contract) |
+| `ArenaEscape` | Barrier half of safe reset: each store path folds the scope and the escaped object stays intact | 13: `static gen0-object same-scope array-copy interlocked list-growth gchandle-normal gchandle-weak weakreference cwt lock threads` and a clean scope |
+| `ArenaCloseCheck` | Close-check half: the closing thread's own roots | 12: `clean keepalive out-param threadstatic exception opener-noopt opener-aggopt backoff threads site-cache site-threads site-tier` |
+
+Every test above also runs with scopes inactive, where only its data checks apply.
+
+## 4. Detectors
+
+| Detector | How it works | What it cannot see |
+|---|---|---|
+| Oracle, `GCArenaVerifyClose` | At each close, suspends the runtime and looks for references into the scope in the heap, stacks, handles and sync blocks | Anything the GC would not report; anything after the close; code that was not run |
+| Data checks in tests | Escaped objects carry known contents, re-read after later scopes and GCs | Corruption of objects the test does not re-read |
+| `DOTNET_HeapVerify=1` (Checked) | The GC's own heap verification | A stale reference that lands on a valid object |
+| Benchmark checksum | Every measured iteration's result is checked against a scopes-off run | — |
+| Poison and quarantine mode | **Running** (section 8) | |
+| Generative fuzzer with a shadow model | **Running** (section 8) | |
+
+Evidence that the oracle catches real misses: it aborted on a build with the thread-static check deliberately removed (worker's report), and it counted 173 misses on the rejected slot-log design (section 7).
+
+## 5. Measurement harnesses
+
+| Harness | What it measures |
+|---|---|
+| `ArenaBench` + `run-bench.sh` | Synthetic loop, 100 KB allocated per iteration. Shapes: 1 thread, 12 threads, 256 threads with 10 ms think time. GC counts, promoted bytes, pauses, peak memory, arena counters |
+| `ArenaWork` + `run-work.sh` | Bodies `alloc json text compute framework leaky` (about 100 KB per iteration), optional background allocating threads, GC baselines (workstation, server, concurrent, 256 MB gen0). Throughput, p99/p99.9, share of iterations with a GC inside. `--fw-parts` runs parts of the framework body; `--cold --fresh-seeds` puts first use inside scopes |
+| `run-escape-survey.sh` | Share of scopes that escape, by phase (iteration 1, 2–10, 11–100, 101–1,000, 1,000+) and by holder, using V3 |
+| `aspnet/` (`run_matrix.py`) | A real Kestrel app on the arena runtime. Server pinned to 8 threads, client to 4. Requests/s, client latency, share of requests with a gen0 GC inside, pause share, peak RSS, reset/fold counts, close cost. `--safety` runs with V2 |
+| Repo GC tests (`artifacts/arena/smoke/run-smoke.sh`) | The `src/tests/GC` tree, priority 0, 112 tests |
+
+## 6. Verified results
+
+### 6.1 Correctness, by commit
+
+| Commit | What | Commands | Result |
+|---|---|---:|---|
+| early routing build (`Core_Root_f`; commit not recorded) | Repo GC tests: unmodified base ×3, arena build switch off, arena build with `GCArenaUnsafeNoBarrier=1` | 6 suite runs | 112 of 112 pass in every run, no differences from base. **Not yet repeated on the safe-reset tree** |
+| `73194a54fa5` | Integration of routing, pacing, size hint, reuse, counting oracle | 50 | All pass. All 12 deliberate violations abort with exit 134 naming the right kind of reference |
+| `124dce2688c` | Attribution oracle and escape survey | 20 | All as expected. Unsafe reuse crashes the framework body (`Destination is too short` in Regex) |
+| `cb763c02c6e` | Barrier half alone | 44 | Passes. Folds heap, static, handle, sync-block, lock, ArrayPool escapes; stack, thread-static and exception escapes are left to the other half, as designed |
+| `092c161e8e0` | Close-check half alone | 44 | Passes. Folds stack, thread-static and exception escapes; the rest is left to the barrier half, as designed |
+| `6b2c339f089` | Both halves merged | about 90 | All pass. Nine escape kinds fold; V2 finds 0 misses on six bodies (4 threads × 2,000) and on json/framework/leaky cold at 12 threads × 1,000; unsafe reuse still crashes the framework body, safe reset runs it 10 of 10 |
+| `a08b02334ba` | Close-check false-fold fix | 115 | All pass. `ArenaReuse` 30 of 30 with 0 check folds (23 of 30 before the fix); `enter-clear` and `idle-release` 20 of 20 each with original expectations; `HeapVerify=1` clean on Checked |
+| `4a24fffe327` | Fold diagnosis (`--fw-parts`, escape trace) | 26 | All pass; part table reproduces exactly |
+| `6b9ea4e7add` | Merge of the two above | 35 | All pass |
+| `80d3d5383c1` | Per-site close-check cache | 47 + ASP.NET matrix | All pass, cache on and off. V2: 0 misses on six bodies and framework cold at 12 threads. ASP.NET safety run: 0 misses, 0 folds |
+
+### 6.2 Performance
+
+Median of 3 unless stated. Workstation non-concurrent GC.
+
+**Synthetic loop (`ArenaBench`), `6b2c339f089`**
+
+| Shape | No scopes | Unsafe reuse | Safe reset |
+|---|--:|--:|--:|
+| 1 thread, iterations/s | 58,086 | 99,184 | 93,639 |
+| 12 threads | 59,281 | 787,120 | 660,903 |
+| 256 threads, 10 ms think | 11,174 | 25,150 | 25,145 |
+| GCs in the 12-thread run | 123 gen0, 8,776 gen1, 70 gen2 | 0 | 0 |
+
+**Realistic bodies, 12 threads, unsafe reuse against GC configurations, `e0602ae9345`** (iterations/s; peak memory)
+
+| Body | Workstation | Server GC | 256 MB gen0 | Reuse at close |
+|---|--:|--:|--:|--:|
+| JSON | 20,876; 69 MB | 35,347; 92 MB | 43,235; 318 MB | 49,469; 70 MB |
+| Text | 28,986; 68 MB | 49,753; 92 MB | 67,986; 321 MB | 81,626; 69 MB |
+| Compute | 30,943; 70 MB | 43,978; 91 MB | 59,263; 315 MB | 70,298; 79 MB |
+
+Mixed load (12 scoped threads plus ordinary allocating threads): the share of scoped iterations with a GC inside fell from 12.0% to 0.00% (alloc) and 18.3% to 0.02% (JSON) at 100 MB/s of background allocation.
+
+**Cost of safety, 12 threads**
+
+| Measurement | Result |
+|---|---|
+| Barrier half against unsafe reuse | −10.5% (733,948 → 656,900 iterations/s) |
+| Close-check half against unsafe reuse | −11% (628,895 → 559,892) |
+| Both, synthetic loop | −16% |
+| Both, alloc body | −15% (647,699 → 550,849) |
+| Close check per close, `ArenaWork` (`80d3d5383c1`), cache off → on | alloc 1,128 → 494 ns; json 684 → 697 ns |
+
+**Framework body (Regex, LINQ, reflection, caches), 12 threads**
+
+| | No scopes | Safe reset | Scopes reset |
+|---|--:|--:|--:|
+| Whole body (`6b2c339f089`, 1 run) | 16,576 | 16,986 | 0% |
+| Without the two Regex parts (`4a24fffe327`, 1 run) | 33,977 | 55,415 | 99% |
+
+Fold share by part, 1 thread, 4,000 closes: all parts 4,000; Regex parts alone 4,000 each; without Regex 42; no parts 0.
+
+**Escape survey (`124dce2688c`), share of scopes that escape with first use inside scopes**
+
+| Body | 1 thread | 12 threads |
+|---|--:|--:|
+| alloc, text, compute | 0% | 0% |
+| json | 2.1% | 1.1% |
+| framework | 0.2% | 14.7% |
+| leaky (escapes every 10th iteration by design) | 11.9% | 11.0% |
+
+**Real ASP.NET requests, light (5–6 KB per request), 256 in flight**
+
+Runtime `6b9ea4e7add`, app `1e690ead30b`:
+
+| | Requests/s | p99 | p99.9 | Pause share | gen0 GCs | Peak RSS |
+|---|--:|--:|--:|--:|--:|--:|
+| Stock runtime, workstation | 72,239 | 7.26 ms | 10.41 ms | 16.8% | 1,848 | 185 MB |
+| Arena runtime, switches off | 73,184 | 7.37 ms | 9.84 ms | 17.0% | 1,873 | 189 MB |
+| Arena, safe reset | 74,278 | 6.83 ms | 10.00 ms | 3.9% | 444 | 187 MB |
+| Stock runtime, server GC | 72,515 | 7.40 ms | 11.20 ms | 5.5% | 513 | 178 MB |
+
+Runtime `80d3d5383c1` (close-check cache), safe reset against switches off:
+
+| Endpoint, in flight | Requests/s | p99 | Close cost |
+|---|--:|--:|--:|
+| `/json`, 64 | 69,124 vs 66,038 (+4.7%) | 2.49 vs 2.69 ms | 865 ns |
+| `/json`, 256 | 76,048 vs 72,854 (+4.4%) | 6.52 vs 7.26 ms | 915 ns |
+| `/sync`, 64 | 63,031 vs 59,042 (+6.8%) | 2.75 vs 3.04 ms | 953 ns |
+| `/sync`, 256 | 68,343 vs 67,032 (+2.0%) | 7.44 vs 8.04 ms | 953 ns |
+
+100% of scopes reset in every safe-reset cell. Before the cache the close cost was 3.9–4.3 µs. The server was not saturated in this setup (client and server share one machine), so throughput differences are understated or masked. Unsafe reuse crashed in all 24 runs of the worker's matrix.
+
+## 7. Negative results and things not merged
+
+| What | Result | Status |
+|---|---|---|
+| Unsafe reuse on framework code | Crashes: Regex (`Destination is too short`), and segfaults or stack overflows on plain ASP.NET JSON requests | Verified. Unsafe reuse is a measurement baseline only |
+| Safe reset on the Regex-heavy framework body | Every scope folds; throughput level with no scopes; p99 10–30% worse | Verified |
+| Slot log (re-check escaping slots at close), `t3/arena-escape-slot-log` `1cedc4f24be` | Only sound with a stop-the-world confirm at close. Framework body at 12 threads: 15,878 iterations/s with a 2% confirm budget (0.6% reset), 2,370 with no budget (81% reset), against 17,350 without the log. 173 misses before the confirm was added | Reported. **Not merged** |
+| Request-wide arena across `await` | Design study verdict: no-go on cost. Study in `t3/arena-flow-aspnet-study` `1e690ead30b`, `docs/flow-arena-design.md` | Reported |
+| Counting oracle on the 256-thread shape | Exceeded 900 s per run (a heap walk at each of 179,200 closes) | Cell dropped; the oracle is a diagnostic, not a timed configuration |
+| Light ASP.NET requests before the close-check cache | Pause share fell 4x but throughput and p99 were level | Verified; superseded by the cache numbers above |
+
+## 8. Running or reported, not yet verified
+
+| Work | Branch | State |
+|---|---|---|
+| Heavy requests (145 KB held per request) against workstation, concurrent, server GC, 256 MB gen0 and the arena | `t3/arena-heavy-premise` | Running, third repetition. Preliminary at 256 in flight, `/heavy-sync`: server GC 25,336 requests/s, 21% paused, 235 MB; 256 MB gen0 31,906, 5%, 430 MB; arena 39,447, 2.6%, 192 MB |
+| Back off at enter for sites that keep folding | `t3/arena-enter-backoff` | Running. Preliminary: an inert scope matches no scopes (17,918 vs 17,958 iterations/s) |
+| Regex creates its runner in the scope | `t3/arena-regex-scope-runner` | Running |
+| Poison and quarantine mode; GC stress, JIT stress and tiering matrix; misuse tests; repo GC tests on the current tree | `t3/arena-poison-stress` | Running |
+| Generative fuzzer with a shadow model; campaign of at least 2,500 seeds | `t3/arena-fuzz` | Running |
+
+## 9. Not tested
+
+- Server GC and concurrent GC with scopes active (unsupported).
+- arm64 and Windows.
+- Precompiled (ReadyToRun) framework code: every run used an IL-only CoreLib.
+- GC stress, JIT stress, unoptimised code and forced on-stack replacement (in progress, section 8).
+- Misuse of the API: wrong-thread exit, exceptions through an open scope, a thread ending with a scope open (in progress).
+- The repo GC tests on any commit that contains safe reset (in progress).
+- Library test suites run inside scopes.
+- An independent review of write-barrier coverage in the VM.
+- A saturated server with a separate load-generating machine.
+- Debugger, profiler and EventPipe interactions.
+
+## 10. Reproducing
+
+```bash
+# build and lay out a runnable root
+./build.sh clr.runtime+clr.corelib -c Release -arch x64 -ninja
+mkdir -p artifacts/arena/Core_Root_Release
+cp -a <a libs-complete Core_Root>/. artifacts/arena/Core_Root_Release/
+B=artifacts/bin/coreclr/linux.x64.Release
+cp $B/libcoreclr.so $B/libclrjit.so $B/corerun $B/IL/System.Private.CoreLib.dll artifacts/arena/Core_Root_Release/
+
+# compile a test
+CRR=artifacts/arena/Core_Root_Release
+.dotnet/dotnet $(ls .dotnet/sdk/*/Roslyn/bincore/csc.dll | head -1) -nologo -nostdlib -noconfig -o+ -unsafe \
+  $(for f in $CRR/System.Private.CoreLib.dll $CRR/System.Runtime.dll $CRR/System.*.dll; do echo -r:$f; done | sort -u) \
+  -out:artifacts/arena/out/ArenaEscape.dll src/tests/GC/Arena/ArenaEscape.cs
+
+# run under safe reset with the oracle
+DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 \
+DOTNET_GCArenaSafeReset=1 DOTNET_GCArenaVerifyClose=1 $CRR/corerun artifacts/arena/out/ArenaEscape.dll   # exit 100
+```
+
+Benchmarks: `src/tests/GC/Arena/run-bench.sh`, `run-work.sh`, `run-escape-survey.sh`; ASP.NET: `src/tests/GC/Arena/aspnet/README.md`.
+
+## 11. Keeping this current
+
+Each result is added here when it lands: first as **Reported** in section 8, then moved to section 6 or 7 once the integrator has re-run it, with its evidence folder copied out of temporary storage. A result that contradicts an earlier row replaces that row and is noted in section 7.
