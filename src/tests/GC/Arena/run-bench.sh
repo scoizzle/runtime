@@ -123,7 +123,9 @@ declare -A shape_args=(
 # no GC). reuse-scope-nosize: reuse without a size hint. reuse-scope-count:
 # reuse-scope under the counting oracle (DOTNET_GCArenaVerifyClose=2: every
 # close is checked, a violation is counted in counter 37 and the scope folded).
-all_configs=(off-plain off-scope on-scope on-scope-nopace on-scope-q8k forcegen0-scope biggen0-plain wb3-plain wb3-scope sized-scope reuse-scope reuse-scope-nosize reuse-scope-count)
+# reuse-scope-safe: reuse-scope with DOTNET_GCArenaSafeReset=1 (escapes are
+# recorded; a scope with a recorded escape is folded, the rest are reset).
+all_configs=(off-plain off-scope on-scope on-scope-nopace on-scope-q8k forcegen0-scope biggen0-plain wb3-plain wb3-scope sized-scope reuse-scope reuse-scope-nosize reuse-scope-count reuse-scope-safe)
 declare -A config_env=(
     [off-plain]=""
     [off-scope]=""
@@ -138,6 +140,7 @@ declare -A config_env=(
     [reuse-scope]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1"
     [reuse-scope-nosize]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1"
     [reuse-scope-count]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaVerifyClose=2"
+    [reuse-scope-safe]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaSafeReset=1"
 )
 declare -A config_mode=(
     [off-plain]=plain
@@ -153,12 +156,14 @@ declare -A config_mode=(
     [reuse-scope]=scope
     [reuse-scope-nosize]=scope
     [reuse-scope-count]=scope
+    [reuse-scope-safe]=scope
 )
 # Extra benchmark arguments per configuration.
 declare -A config_args=(
     [sized-scope]="--scope-size 131072"
     [reuse-scope]="--scope-size 131072"
     [reuse-scope-count]="--scope-size 131072"
+    [reuse-scope-safe]="--scope-size 131072"
 )
 
 # Comma-separated selection, validated and kept in the canonical order.
@@ -364,8 +369,9 @@ out.append("max committed = largest GCMemoryInfo.TotalCommittedBytes, read once 
            "scope-mode rows only. c31/c32/c34 = counters 31 (enters served from the thread's cached region without "
            "a lock), 32 (regions reset at close) and 34 (in-scope allocations that took the slow path). "
            "c37 = counter 37 (closes the counting oracle found a contract violation at, reuse-scope-count).")
-out.append("sized-scope, reuse-scope and reuse-scope-count enter every scope with a 131072-byte size hint; reuse-* set "
-           "DOTNET_GCArenaReuseAtClose=1; reuse-scope-count also sets DOTNET_GCArenaVerifyClose=2.")
+out.append("sized-scope, reuse-scope, reuse-scope-count and reuse-scope-safe enter every scope with a 131072-byte size "
+           "hint; reuse-* set DOTNET_GCArenaReuseAtClose=1; reuse-scope-count also sets DOTNET_GCArenaVerifyClose=2; "
+           "reuse-scope-safe also sets DOTNET_GCArenaSafeReset=1.")
 out.append("gcCountMismatch (CollectionCount(0) delta minus listener GC records): " +
            ("0 in every run." if not mismatch_runs else "; ".join(mismatch_runs)))
 if failed:
