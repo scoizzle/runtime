@@ -13,6 +13,7 @@
 #include "excep.h"
 #include "vars.hpp"
 #include "comutilnative.h"
+#include "arenaclosecheck.h"
 #include "callhelpers.h"
 
 #include "utilcode.h"
@@ -753,7 +754,12 @@ extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcall
     ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
     if (GCHeapUtilities::IsArenaScopeSupported())
     {
-        GCHeapUtilities::GetGCHeap()->ExitArenaScope(&pEEAllocContext->m_GCAllocContext);
+        // Safe reset: check this thread's roots and close (see arenaclosecheck.cpp).
+        gc_alloc_context* pGCAllocContext = &pEEAllocContext->m_GCAllocContext;
+        if (!ArenaCloseCheck::IsEnabled(pGCAllocContext) || !ArenaCloseCheck::CheckAndExit(pGCAllocContext))
+        {
+            GCHeapUtilities::GetGCHeap()->ExitArenaScope(pGCAllocContext);
+        }
     }
     pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
 

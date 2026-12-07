@@ -2859,4 +2859,27 @@ int64_t GCHeap::GetArenaCounter(gc_alloc_context* acontext, int id)
 #endif //ARENA_SCOPES
 }
 
+size_t GCHeap::GetArenaScopeRanges(gc_alloc_context* acontext, uint8_t** ranges, size_t maxRanges)
+{
+#ifdef ARENA_SCOPES
+    return gc_heap::arena_get_close_ranges (static_cast<alloc_context*>(acontext), ranges, maxRanges);
+#else
+    (void)acontext;
+    (void)ranges;
+    (void)maxRanges;
+    return 0;
+#endif //ARENA_SCOPES
+}
+
+void GCHeap::ExitArenaScopeChecked(gc_alloc_context* acontext, uint32_t flags, uint64_t checkNanos)
+{
+#ifdef ARENA_SCOPES
+    gc_heap::arena_exit_checked (static_cast<alloc_context*>(acontext), flags, checkNanos);
+#else
+    (void)acontext;
+    (void)flags;
+    (void)checkNanos;
+#endif //ARENA_SCOPES
+}
+
 } // namespace SVR/WKS

@@ -155,7 +155,8 @@ public:
     INT_CONFIG   (GCArenaVerifyClose,        "GCArenaVerifyClose",        NULL,                                0,                  "Checks the arena scope contract when each scope closes or spills (slow): 1 = terminate on a violation, 2 = count it and fold the scope")  \
     BOOL_CONFIG  (GCArenaPaceAtClose,        "GCArenaPaceAtClose",        NULL,                                true,               "Starts a gen0 GC when an arena fold at scope close or spill exhausts the gen0 budget")  \
     INT_CONFIG   (GCArenaQuantum,            "GCArenaQuantum",            NULL,                                0x8000,             "Minimum allocation quantum, in bytes, an arena hands to a thread's allocation context") \
-    BOOL_CONFIG  (GCArenaReuseAtClose,       "GCArenaReuseAtClose",       NULL,                                false,              "Resets a closing arena scope's region and reuses it for the thread's next scope (unsafe; needs GCArenaUnsafeNoBarrier)")
+    BOOL_CONFIG  (GCArenaReuseAtClose,       "GCArenaReuseAtClose",       NULL,                                false,              "Resets a closing arena scope's region and reuses it for the thread's next scope (unsafe; needs GCArenaUnsafeNoBarrier)") \
+    BOOL_CONFIG  (GCArenaSafeReset,          "GCArenaSafeReset",          NULL,                                false,              "Resets a closing reuse-mode scope only when no escape was detected, folds it otherwise (needs GCArenaReuseAtClose)")
 
 // This class is responsible for retreiving configuration information
 // for how the GC should operate.

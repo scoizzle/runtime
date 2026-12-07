@@ -35,6 +35,7 @@ extern bool g_gcHeapHardLimitInfoSpecified;
 
 #include <generatedumpflags.h>
 #include "gcrefmap.h"
+#include "arenaclosecheck.h"
 
 void GCToEEInterface::SuspendEE(SUSPEND_REASON reason)
 {
@@ -347,6 +348,46 @@ void GCToEEInterface::GcScanRoots(promote_func* fn, int condemned, int max_gen, 
         sc->thread_under_crawl = nullptr;
         ExternalMemoryHandle::GCScanRoots(fn, sc);
     }
+}
+
+// Arena close check (arenaclosecheck.cpp): the roots GcScanRoots reports for
+// pThread outside its stack frames, on that thread itself in cooperative
+// mode. The ExternalMemoryHandle list is not tied to a thread; it is only
+// tested for being empty (it is changed only by the debugger's func-eval and
+// result holders, so a racy read that sees it empty is as good as a locked one
+// for references made by this thread).
+bool ArenaCloseCheckScanThreadRoots(Thread* pThread, promote_func* fn, ScanContext* sc)
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_NOTRIGGER;
+        MODE_COOPERATIVE;
+    }
+    CONTRACTL_END;
+
+    _ASSERTE(pThread == GetThread());
+
+    GCFrame* pGCFrame = pThread->GetGCFrame();
+    while (pGCFrame != NULL)
+    {
+        pGCFrame->GcScanRoots(fn, sc);
+        pGCFrame = pGCFrame->PtrNextFrame();
+    }
+
+    PTR_ExInfo pExInfo = pThread->GetExceptionState()->GetCurrentExceptionTracker();
+    while (pExInfo != NULL)
+    {
+        fn(dac_cast<PTR_PTR_Object>(&pExInfo->m_exception), sc, 0);
+        pExInfo = pExInfo->GetPreviousExceptionTracker();
+    }
+
+    ScanTailCallArgBufferRoots(pThread, fn, sc);
+#ifdef FEATURE_MULTITHREADING
+    ScanThreadStaticRoots(pThread, fn, sc);
+#endif // FEATURE_MULTITHREADING
+
+    return VolatileLoadWithoutBarrier(cdac_data<ExternalMemoryHandle>::HandlesHead) != NULL;
 }
 
 void GCToEEInterface::GcStartWork (int condemned, int max_gen)

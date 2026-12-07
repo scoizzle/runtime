@@ -202,6 +202,8 @@ public:
     bool EnterArenaScope(gc_alloc_context* acontext, size_t sizeHint);
     void ExitArenaScope(gc_alloc_context* acontext);
     int64_t GetArenaCounter(gc_alloc_context* acontext, int id);
+    size_t GetArenaScopeRanges(gc_alloc_context* acontext, uint8_t** ranges, size_t maxRanges);
+    void ExitArenaScopeChecked(gc_alloc_context* acontext, uint32_t flags, uint64_t checkNanos);
     enable_no_gc_region_callback_status EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callback_threshold);
     FinalizerWorkItem* GetExtraWorkForFinalization();
     uint64_t GetGenerationBudget(int generation);

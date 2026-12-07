@@ -5874,6 +5874,9 @@ void gc_heap::arena_initialize()
     arena_block_etw_running = 0;
     arena_pace_at_close_p = arena_enabled_p && GCConfig::GetGCArenaPaceAtClose();
     arena_reuse_p = arena_enabled_p && GCConfig::GetGCArenaReuseAtClose();
+    arena_safe_reset_p = arena_reuse_p && GCConfig::GetGCArenaSafeReset();
+    arena_verify_check_thread = nullptr;
+    arena_verify_miss_p = false;
     arena_unlocked_alloc_bytes = 0;
     arena_verify_target = nullptr;
     arena_open_list = nullptr;
@@ -5920,6 +5923,11 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
             return (int64_t)(arena->saved_alloc_ptr - arena->block_start);
         }
         return 0;
+    }
+
+    if (id == GC_ARENA_SAFE_RESET_ENABLED)
+    {
+        return arena_safe_reset_p ? 1 : 0;
     }
 
     if (id == arena_cnt_cached_on_context)
@@ -6238,8 +6246,10 @@ void gc_heap::arena_update_busy (arena_state* arena)
     }
 }
 
-// Called on the owning thread in cooperative mode.
-void gc_heap::arena_exit (alloc_context* acontext)
+// Called on the owning thread in cooperative mode. fold_p: the EE's close
+// check (GCArenaSafeReset) found a reference into the scope, so a reuse-mode
+// close folds it instead of resetting it.
+void gc_heap::arena_exit (alloc_context* acontext, bool fold_p)
 {
     arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
     if ((arena == nullptr) || (arena->state == arena_closed))
@@ -6247,9 +6257,11 @@ void gc_heap::arena_exit (alloc_context* acontext)
         return;
     }
 
+    bool reuse_p = arena_reuse_p && !fold_p;
+
     // Reuse mode, one region, no oracle: reset without any lock (the region
     // and the context belong to this thread; a GC cannot run meanwhile).
-    if (arena_reuse_p && !arena_verify_close_p && (arena->state == arena_active) &&
+    if (reuse_p && !arena_verify_close_p && (arena->state == arena_active) &&
         ((arena->head == nullptr) || (heap_segment_next (arena->head) == nullptr)))
     {
         assert (!arena->diverting);
@@ -6269,14 +6281,16 @@ void gc_heap::arena_exit (alloc_context* acontext)
         // reference can be stored between them.
         arena_verify_suspend();
         // In counting mode a scope that broke the contract is folded instead
-        // of reset, so that its objects stay valid.
-        bool violated_p = arena_verify_suspended (arena, true);
-        folded_p = arena_exit_locked (arena, acontext, arena_reuse_p && !violated_p);
+        // of reset, so that its objects stay valid. A scope the close check
+        // folds gets the fold check only. With safe reset, a reset the check
+        // decided is checked for references of the closing thread it missed.
+        bool violated_p = arena_verify_suspended (arena, !fold_p, arena_safe_reset_p && !fold_p);
+        folded_p = arena_exit_locked (arena, acontext, reuse_p && !violated_p);
         arena_verify_restart();
     }
     else
     {
-        folded_p = arena_exit_locked (arena, acontext, arena_reuse_p);
+        folded_p = arena_exit_locked (arena, acontext, reuse_p);
     }
     arena_update_busy (arena);
 
@@ -6289,6 +6303,77 @@ void gc_heap::arena_exit (alloc_context* acontext)
     leave_spin_lock (&more_space_lock_soh);
 
     arena_count (arena_cnt_scopes_closed, 1);
+}
+
+// Safe reset at close (GCArenaSafeReset): the address ranges that hold every
+// object of the context's open scope, for the EE's check of the closing
+// thread's roots. Called on the owning thread in cooperative mode right before
+// arena_exit_checked; no GC can run in between (the thread stays in
+// cooperative mode and reaches no GC-safe point). The context's quantum ends
+// the objects of the region it is in; other regions end at their allocated
+// mark. Empty regions are left out. Returns 0 when the close cannot reset
+// the scope (no check is needed).
+size_t gc_heap::arena_get_close_ranges (alloc_context* acontext, uint8_t** ranges, size_t max_ranges)
+{
+    arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+    if (!arena_safe_reset_p || (arena == nullptr) || (arena->state != arena_active))
+    {
+        return 0;
+    }
+
+    assert (!arena->diverting);
+    uint8_t* point = acontext->alloc_ptr;
+    size_t count = 0;
+    for (heap_segment* region = arena->head; region != nullptr; region = heap_segment_next (region))
+    {
+        uint8_t* start = heap_segment_mem (region);
+        uint8_t* end = heap_segment_allocated (region);
+        if ((point != nullptr) && (point >= start) && (point <= end))
+        {
+            end = point;
+        }
+        if (end <= start)
+        {
+            continue;
+        }
+        if (count < max_ranges)
+        {
+            ranges[2 * count] = start;
+            ranges[2 * count + 1] = end;
+        }
+        count++;
+    }
+    return count;
+}
+
+// Closes the scope with the outcome of the EE's close check (flags are
+// GC_ARENA_CLOSE_* bits) and records it in counters 47 to 51 and 54.
+void gc_heap::arena_exit_checked (alloc_context* acontext, uint32_t flags, uint64_t check_nanos)
+{
+    bool fold_p = ((flags & GC_ARENA_CLOSE_FOLD) != 0);
+    if (fold_p)
+    {
+        arena_count (arena_cnt_check_folds, 1);
+    }
+    if ((flags & GC_ARENA_CLOSE_STACK_HIT) != 0)
+    {
+        arena_count (arena_cnt_check_stack_hits, 1);
+    }
+    if ((flags & GC_ARENA_CLOSE_STACK_CLEARED) != 0)
+    {
+        arena_count (arena_cnt_check_stack_cleared, 1);
+    }
+    if ((flags & GC_ARENA_CLOSE_ROOT_HIT) != 0)
+    {
+        arena_count (arena_cnt_check_root_folds, 1);
+    }
+    if ((flags & GC_ARENA_CLOSE_SKIPPED) != 0)
+    {
+        arena_count (arena_cnt_check_skipped, 1);
+    }
+    arena_count (arena_cnt_check_nanos, (int64_t)check_nanos);
+
+    arena_exit (acontext, fold_p);
 }
 
 // more_space_lock_soh is held. reuse_p: reset the arena for reuse instead of
@@ -7204,7 +7289,13 @@ void gc_heap::arena_verify_suspend()
 // already (and checked it then). Returns true when counting mode found a
 // violation (the caller then folds instead of resetting); mode 1 never
 // returns after one.
-bool gc_heap::arena_verify_suspended (arena_state* arena, bool closing_p)
+//
+// checked_reset_p (safe reset): the EE's close check decided to reset this
+// scope. A root of the closing thread that the strict check finds referring
+// into the scope is then a miss of the close check: mode 1 terminates with
+// ARENA SAFE RESET MISS, counting mode counts it in counter 52 (not 37 to 41)
+// and returns true so the scope is folded. Other kinds are reported as usual.
+bool gc_heap::arena_verify_suspended (arena_state* arena, bool closing_p, bool checked_reset_p)
 {
     bool violated_p = false;
     if (arena->state == arena_active)
@@ -7213,10 +7304,19 @@ bool gc_heap::arena_verify_suspended (arena_state* arena, bool closing_p)
         arena_check_contract (arena);
         if (closing_p && arena_reuse_p && (arena_verify_found == arena_violation_none))
         {
+            arena_verify_check_thread = checked_reset_p ? GCToEEInterface::GetThread() : nullptr;
+            arena_verify_miss_p = false;
             arena_check_strict (arena);
+            arena_verify_check_thread = nullptr;
         }
         repair_allocation_contexts (TRUE);
         violated_p = arena_count_violation();
+        if (arena_verify_miss_p)
+        {
+            arena_verify_miss_p = false;
+            arena_count (arena_cnt_check_misses, 1);
+            violated_p = true;
+        }
     }
     return violated_p;
 }
@@ -7271,6 +7371,23 @@ void gc_heap::arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32
     uint8_t* o = (uint8_t*)*ppObject;
     if (arena_owns_p (arena_verify_target, o))
     {
+        if ((arena_verify_check_thread != nullptr) && (sc->thread_under_crawl == arena_verify_check_thread))
+        {
+            // A root of the closing thread (a stack slot or register, an
+            // explicit frame, an exception in flight, the tail call buffer or
+            // thread statics: GcScanRoots reports them all as this thread's)
+            // that the close check did not see.
+            if (arena_verify_count_p)
+            {
+                arena_verify_miss_p = true;
+                return;
+            }
+            fprintf (stderr, "ARENA SAFE RESET MISS stack: root %p of the closing thread %p (flags 0x%x%s%s) refers to %p in a scope the close check reset\n",
+                (void*)ppObject, (void*)sc->thread_under_crawl, flags,
+                ((flags & GC_CALL_INTERIOR) ? " interior" : ""), ((flags & GC_CALL_PINNED) ? " pinned" : ""), (void*)o);
+            fflush (stderr);
+            FATAL_GC_ERROR();
+        }
         if (arena_note_violation (arena_violation_stack))
         {
             return;

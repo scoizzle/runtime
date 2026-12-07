@@ -123,7 +123,9 @@ declare -A shape_args=(
 # no GC). reuse-scope-nosize: reuse without a size hint. reuse-scope-count:
 # reuse-scope under the counting oracle (DOTNET_GCArenaVerifyClose=2: every
 # close is checked, a violation is counted in counter 37 and the scope folded).
-all_configs=(off-plain off-scope on-scope on-scope-nopace on-scope-q8k forcegen0-scope biggen0-plain wb3-plain wb3-scope sized-scope reuse-scope reuse-scope-nosize reuse-scope-count)
+# reuse-scope-closecheck: reuse-scope with DOTNET_GCArenaSafeReset=1 (each close
+# checks the closing thread's roots and folds instead of resetting on a hit).
+all_configs=(off-plain off-scope on-scope on-scope-nopace on-scope-q8k forcegen0-scope biggen0-plain wb3-plain wb3-scope sized-scope reuse-scope reuse-scope-nosize reuse-scope-count reuse-scope-closecheck)
 declare -A config_env=(
     [off-plain]=""
     [off-scope]=""
@@ -138,6 +140,7 @@ declare -A config_env=(
     [reuse-scope]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1"
     [reuse-scope-nosize]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1"
     [reuse-scope-count]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaVerifyClose=2"
+    [reuse-scope-closecheck]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaSafeReset=1"
 )
 declare -A config_mode=(
     [off-plain]=plain
@@ -153,12 +156,14 @@ declare -A config_mode=(
     [reuse-scope]=scope
     [reuse-scope-nosize]=scope
     [reuse-scope-count]=scope
+    [reuse-scope-closecheck]=scope
 )
 # Extra benchmark arguments per configuration.
 declare -A config_args=(
     [sized-scope]="--scope-size 131072"
     [reuse-scope]="--scope-size 131072"
     [reuse-scope-count]="--scope-size 131072"
+    [reuse-scope-closecheck]="--scope-size 131072"
 )
 
 # Comma-separated selection, validated and kept in the canonical order.
