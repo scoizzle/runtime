@@ -156,6 +156,7 @@ public:
     BOOL_CONFIG  (GCArenaPaceAtClose,        "GCArenaPaceAtClose",        NULL,                                true,               "Starts a gen0 GC when an arena fold at scope close or spill exhausts the gen0 budget")  \
     INT_CONFIG   (GCArenaQuantum,            "GCArenaQuantum",            NULL,                                0x8000,             "Minimum allocation quantum, in bytes, an arena hands to a thread's allocation context") \
     BOOL_CONFIG  (GCArenaReuseAtClose,       "GCArenaReuseAtClose",       NULL,                                false,              "Resets a closing arena scope's region and reuses it for the thread's next scope (unsafe; needs GCArenaUnsafeNoBarrier)") \
+    INT_CONFIG   (GCArenaEscapeTrace,        "GCArenaEscapeTrace",        NULL,                                0,                  "Arena safe reset diagnostics: any nonzero value counts the regions of closing scopes (counters 55 to 57); with 1 the EE also prints the first escaping store of each region, with 2 every escaping store (ARENA STORE-ESCAPE lines)") \
     BOOL_CONFIG  (GCArenaSafeReset,          "GCArenaSafeReset",          NULL,                                false,              "Resets a closing reuse-mode scope only when no escape was detected, folds it otherwise (needs GCArenaReuseAtClose)")
 
 // This class is responsible for retreiving configuration information

@@ -35,7 +35,7 @@
 // true for such a store, whose slot then needs a card whatever generation the
 // destination is in: an arena reads as gen2 to the ordinary card logic, and the
 // scope's objects become gen0 when it is folded.
-FORCEINLINE bool ArenaNoteStore(void* dst, Object* ref, uint8_t escapeValue)
+FORCEINLINE bool ArenaNoteStore(void* dst, Object* ref, uint8_t escapeValue, uint32_t tracePath)
 {
     uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
     if (table == nullptr)
@@ -59,6 +59,10 @@ FORCEINLINE bool ArenaNoteStore(void* dst, Object* ref, uint8_t escapeValue)
     if (value == GC_ARENA_ESC_CLEAN)
     {
         *escapeByte = escapeValue;
+    }
+    if (g_arena_escape_trace != 0)
+    {
+        ArenaEscapeTraceRecord((Object**)dst, ref, __builtin_return_address(0), value | (tracePath << 8));
     }
     return true;
 }
@@ -143,7 +147,7 @@ FORCEINLINE void InlinedSetCardsAfterBulkCopyHelper(Object **start, size_t len)
     {
         for (size_t i = 0; i < len / sizeof(Object*); i++)
         {
-            ArenaNoteStore(&start[i], VolatileLoadWithoutBarrier(&start[i]), GC_ARENA_ESC_STORE);
+            ArenaNoteStore(&start[i], VolatileLoadWithoutBarrier(&start[i]), GC_ARENA_ESC_STORE, ARENA_TRACE_PATH_BULK);
         }
     }
 #endif // FEATURE_ARENA_ESCAPE_BARRIER

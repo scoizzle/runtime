@@ -288,8 +288,9 @@ WRITE_BARRIER_ENTRY JIT_WriteBarrier
 #endif
 
         // Room for JIT_WriteBarrier_Arena_Region64 (arena scope prototype,
-        // GCArenaSafeReset), the largest flavour. Never executed.
-        .skip 48, 0xCC
+        // GCArenaSafeReset), the largest flavour, with its GCArenaEscapeTrace
+        // diagnostic path. Never executed.
+        .skip 192, 0xCC
 
     // make sure this is bigger than any of the others
     .balign 16

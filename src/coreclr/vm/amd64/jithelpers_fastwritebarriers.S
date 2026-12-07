@@ -489,8 +489,48 @@ PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionShrSame
         ret
     LOCAL_LABEL(Escape_Arena_Region64):
         cmp     ecx, 1 // GC_ARENA_ESC_CLEAN
-        jne     LOCAL_LABEL(IsOldToYoung_Arena_Region64)
+        jne     LOCAL_LABEL(Trace_Arena_Region64)
         mov     byte ptr [rdx + rax], 3 // GC_ARENA_ESC_STORE
+    LOCAL_LABEL(Trace_Arena_Region64):
+        // Diagnostics (GCArenaEscapeTrace): EscapeTrace is patched to the
+        // address of ArenaEscapeTraceRecord only when it is set, 0 otherwise.
+        // The call saves every register the barrier must preserve (general
+        // purpose and, with fxsave, x87/SSE state). ecx = the old escape byte.
+        .balign 8
+        NOP_6_BYTE
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_EscapeTrace
+        movabs  r9, 0
+        test    r9, r9
+        jz      LOCAL_LABEL(IsOldToYoung_Arena_Region64)
+        push    rbp
+        mov     rbp, rsp
+        push    rax
+        push    rcx
+        push    rdx
+        push    rsi
+        push    rdi
+        push    r8
+        push    r9
+        push    r10
+        push    r11
+        sub     rsp, 512
+        and     rsp, -16
+        fxsave64 [rsp]
+        mov     rdx, [rbp + 8] // the barrier's return address
+        // rdi = dst, rsi = ref, ecx = old escape byte (path 0: JIT barrier)
+        call    r9
+        fxrstor64 [rsp]
+        lea     rsp, [rbp - 72]
+        pop     r11
+        pop     r10
+        pop     r9
+        pop     r8
+        pop     rdi
+        pop     rsi
+        pop     rdx
+        pop     rcx
+        pop     rax
+        pop     rbp
         jmp     LOCAL_LABEL(IsOldToYoung_Arena_Region64)
 LEAF_END_MARKED JIT_WriteBarrier_Arena_Region64, _TEXT
 

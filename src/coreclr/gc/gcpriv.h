@@ -1744,7 +1744,13 @@ enum arena_counter_id
     // heap, handle, sync block, or a root of another thread).
     arena_cnt_safe_misses = 53,
     arena_cnt_check_nanos = 54,
-    arena_cnt_count = 55
+    // Diagnostics (GCArenaEscapeTrace): regions of the scopes closed while
+    // active, closes of a scope with more than one region, and of those the
+    // ones with a recorded escape.
+    arena_cnt_trace_close_regions = 55,
+    arena_cnt_trace_multi_region_closes = 56,
+    arena_cnt_trace_multi_region_escaped = 57,
+    arena_cnt_count = 58
 };
 
 // Kinds of violation the counting oracle records (counters 38 to 41).
@@ -2760,6 +2766,8 @@ private:
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_pace_at_close_p;
     // GCArenaReuseAtClose: reset and cache a closing scope's region instead of folding it.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_reuse_p;
+    // GCArenaEscapeTrace (diagnostics): counters 55 to 57.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_trace_p;
     // GCArenaSafeReset (with reuse): a scope is reset only when no escape
     // was recorded and the EE's check of the closing thread's roots found no
     // reference into it; it is folded otherwise.

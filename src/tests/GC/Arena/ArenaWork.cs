@@ -38,7 +38,8 @@
 // 'ARENA ITER thread=<managed id> iter=<n> violations=<d>' to stderr after its
 // scope closed (so the ARENA ESCAPE lines a thread printed before it belong
 // to that iteration). With DOTNET_GCArenaSafeReset=1 the JSON line also
-// carries the safe reset counters (42 to 54).
+// carries the safe reset counters (42 to 54). --fw-parts <list> runs only
+// some feature groups of the 'framework' body (see FwParts; diagnostics).
 
 using System;
 using System.Buffers;
@@ -77,6 +78,8 @@ internal sealed class Options
     public bool Cold;
     public bool FreshSeeds;
     public bool EscapeStats;
+    // --fw-parts: the framework body's feature groups to run (FwParts.All when absent).
+    public FwParts FwParts = FwParts.All;
     // Measured iterations repeat warm-up seeds and compare checksums.
     public bool Verify => !Cold && !FreshSeeds;
 }
@@ -453,6 +456,28 @@ internal static class Bodies
 // internal caches (~100 KB/iteration). Its statics are initialised on first
 // use (by the first call, which under --cold is inside a scope). ----
 
+// Feature groups of the framework body (--fw-parts, diagnostics). A group that
+// is off is replaced by plain code over the same data where later groups need
+// it: records by a hand-written formatter, report by a plain dictionary of the
+// kind names, so each group can run alone.
+[Flags]
+public enum FwParts
+{
+    None = 0,
+    Records = 1 << 0,
+    RegexInstance = 1 << 1,
+    RegexStatic = 1 << 2,
+    Linq = 1 << 3,
+    Report = 1 << 4,
+    Encoding = 1 << 5,
+    Cache = 1 << 6,
+    Reflection = 1 << 7,
+    Json = 1 << 8,
+    Exception = 1 << 9,
+    Lazy = 1 << 10,
+    All = (1 << 11) - 1,
+}
+
 public enum FwKind { Books, Garden, Tools, Toys, Food, Music, Sports, Office }
 
 public sealed class FwItem
@@ -500,9 +525,51 @@ internal static class FrameworkBody
     [ThreadStatic] private static int t_calls;
     [ThreadStatic] private static int t_caught;
 
+    public static FwParts Parts = FwParts.All;
+
+    private static readonly (string Name, FwParts Part)[] s_partNames =
+    {
+        ("records", FwParts.Records), ("regex-instance", FwParts.RegexInstance), ("regex-static", FwParts.RegexStatic),
+        ("linq", FwParts.Linq), ("report", FwParts.Report), ("encoding", FwParts.Encoding), ("cache", FwParts.Cache),
+        ("reflection", FwParts.Reflection), ("json", FwParts.Json), ("exception", FwParts.Exception), ("lazy", FwParts.Lazy),
+    };
+
+    // "all", "none", a comma list of group names, or "all-<name>[-<name>...]" (every group but those).
+    public static FwParts ParseParts(string v)
+    {
+        if (v == "all") return FwParts.All;
+        if (v == "none") return FwParts.None;
+        FwParts parts = FwParts.None;
+        bool except = v.StartsWith("all-", StringComparison.Ordinal);
+        foreach (string name in (except ? v.Substring(4) : v).Split(',', StringSplitOptions.RemoveEmptyEntries))
+        {
+            FwParts p = FwParts.None;
+            foreach ((string n, FwParts f) in s_partNames) if (n == name) p = f;
+            if (p == FwParts.None) throw new ArgumentException("--fw-parts: unknown group " + name);
+            parts |= p;
+        }
+        return except ? FwParts.All & ~parts : parts;
+    }
+
+    private static readonly string[] s_kindNames = Enum.GetNames<FwKind>();
+    private static readonly FwConfig s_plainConfig = new FwConfig();
+
+    // Records without the framework's formatting: digits by hand into a char buffer.
+    private static void AppendDigits(char[] buf, ref int n, long v, int minDigits)
+    {
+        int start = n;
+        do { buf[n++] = (char)('0' + (int)(v % 10)); v /= 10; minDigits--; } while (v > 0 || minDigits > 0);
+        Array.Reverse(buf, start, n - start);
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     public static long Run(ulong seed)
     {
+        if (Parts != FwParts.All)
+        {
+            return RunParts(seed, Parts);
+        }
+
         ulong s = seed;
         long sum = 0;
         FwConfig config = s_config.Value;
@@ -618,6 +685,209 @@ internal static class FrameworkBody
         // An exception thrown and caught inside the body every 100th call
         // (not part of the checksum: the call count differs between runs).
         if (++t_calls % 100 == 0)
+        {
+            try
+            {
+                Throw(seed);
+            }
+            catch (InvalidOperationException ex)
+            {
+                t_caught += ex.Message.Length > 0 ? 1 : 0;
+            }
+        }
+
+        return sum;
+    }
+
+    // Run with only some feature groups (--fw-parts). Each group is the same
+    // code as in Run; a group that is off is skipped or, where later groups
+    // need its output, replaced by plain code (see FwParts).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long RunParts(ulong seed, FwParts parts)
+    {
+        ulong s = seed;
+        long sum = 0;
+        FwConfig config = (parts & FwParts.Lazy) != 0 ? s_config.Value : s_plainConfig;
+
+        var items = new List<FwItem>(Items);
+        string text;
+        if ((parts & FwParts.Records) != 0)
+        {
+            var lines = new StringBuilder(Items * 40);
+            for (int i = 0; i < Items; i++)
+            {
+                ulong r = Bodies.Next(ref s);
+                FwKind kind = (FwKind)(int)(r % 8);
+                int qty = 1 + (int)((r >> 8) % 50);
+                double price = (r >> 16) % 100000 / 100.0;
+                string name = string.Create(CultureInfo.InvariantCulture, $"{s_words[(r >> 40) % 8]}-{(r >> 44) % 1000}");
+                lines.Append(name).Append(';').Append(kind.ToString()).Append(';')
+                     .Append(qty.ToString(CultureInfo.InvariantCulture)).Append(';')
+                     .Append(price.ToString("F2", CultureInfo.InvariantCulture)).Append('\n');
+                var when = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMinutes((double)((r >> 24) % 1000000));
+                string stamp = when.ToString("O", CultureInfo.InvariantCulture);
+                items.Add(new FwItem
+                {
+                    Name = name,
+                    Kind = kind,
+                    Qty = qty,
+                    Price = price,
+                    When = DateTime.ParseExact(stamp, "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+                });
+            }
+            text = lines.ToString();
+        }
+        else
+        {
+            char[] buf = new char[Items * 40];
+            int n = 0;
+            for (int i = 0; i < Items; i++)
+            {
+                ulong r = Bodies.Next(ref s);
+                FwKind kind = (FwKind)(int)(r % 8);
+                int qty = 1 + (int)((r >> 8) % 50);
+                long cents = (long)((r >> 16) % 100000);
+                int nameStart = n;
+                string word = s_words[(r >> 40) % 8];
+                word.CopyTo(0, buf, n, word.Length);
+                n += word.Length;
+                buf[n++] = '-';
+                AppendDigits(buf, ref n, (long)((r >> 44) % 1000), 1);
+                string name = new string(buf, nameStart, n - nameStart);
+                buf[n++] = ';';
+                string kindName = s_kindNames[(int)kind];
+                kindName.CopyTo(0, buf, n, kindName.Length);
+                n += kindName.Length;
+                buf[n++] = ';';
+                AppendDigits(buf, ref n, qty, 1);
+                buf[n++] = ';';
+                AppendDigits(buf, ref n, cents / 100, 1);
+                buf[n++] = '.';
+                AppendDigits(buf, ref n, cents % 100, 2);
+                buf[n++] = '\n';
+                items.Add(new FwItem
+                {
+                    Name = name,
+                    Kind = kind,
+                    Qty = qty,
+                    Price = cents / 100.0,
+                    When = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMinutes((double)((r >> 24) % 1000000)),
+                });
+            }
+            text = new string(buf, 0, n);
+        }
+
+        if ((parts & FwParts.RegexInstance) != 0)
+        {
+            foreach (string line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                Match m = s_line.Match(line);
+                if (m.Success)
+                {
+                    FwKind k = Enum.Parse<FwKind>(m.Groups["kind"].Value);
+                    int q = int.Parse(m.Groups["qty"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                    double p = double.Parse(m.Groups["price"].Value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                    sum = sum * 31 + (int)k + q + (long)(p * 100);
+                }
+            }
+        }
+        if ((parts & FwParts.RegexStatic) != 0)
+        {
+            sum = sum * 31 + (Regex.IsMatch(text, @"alpha-\d{3}") ? 1 : 0);
+            sum = sum * 31 + Regex.Replace(text.Substring(0, 400), @"\d", "#").GetHashCode() % 2 + 1;
+        }
+
+        if ((parts & FwParts.Linq) != 0)
+        {
+            List<(FwKind Kind, int Count, double Total)> groups = items
+                .Where(it => it.Price > config.Threshold)
+                .Select(it => (it.Kind, Value: it.Qty * it.Price))
+                .GroupBy(x => x.Kind)
+                .OrderBy(g => g.Key)
+                .Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)))
+                .ToList();
+            foreach ((FwKind kind, int count, double total) in groups)
+            {
+                sum = sum * 31 + (int)kind * 1000 + count + (long)total;
+            }
+        }
+
+        var byKind = new Dictionary<string, int>();
+        string reportText;
+        if ((parts & FwParts.Report) != 0)
+        {
+            var report = new StringBuilder(4096);
+            foreach (FwItem it in items)
+            {
+                string kindName = it.Kind.ToString();
+                byKind.TryGetValue(kindName, out int c);
+                byKind[kindName] = c + it.Qty;
+                report.Append(string.Format(CultureInfo.InvariantCulture, "{0}|{1}|{2:F2}|{3:yyyy-MM-dd}", it.Name, kindName, it.Price, it.When));
+                report.Append(string.Format(CultureInfo.CurrentCulture, "|{0:N0}", it.Qty * 1000)).Append('\n');
+            }
+            reportText = report.ToString();
+            sum = sum * 31 + reportText.Length;
+        }
+        else
+        {
+            foreach (FwItem it in items)
+            {
+                string kindName = s_kindNames[(int)it.Kind];
+                byKind.TryGetValue(kindName, out int c);
+                byKind[kindName] = c + it.Qty;
+            }
+            reportText = text;
+        }
+
+        if ((parts & FwParts.Encoding) != 0)
+        {
+            byte[] utf8 = Encoding.UTF8.GetBytes(reportText);
+            byte[] pooled = ArrayPool<byte>.Shared.Rent(utf8.Length);
+            Buffer.BlockCopy(utf8, 0, pooled, 0, utf8.Length);
+            string decoded = Encoding.UTF8.GetString(pooled, 0, utf8.Length);
+            ArrayPool<byte>.Shared.Return(pooled);
+            char[] chars = ArrayPool<char>.Shared.Rent(256);
+            int written = 0;
+            for (int i = 0; i < decoded.Length && written < 256; i += 17) chars[written++] = decoded[i];
+            sum = sum * 31 + new string(chars, 0, written).GetHashCode() % 2 + decoded.Length;
+            ArrayPool<char>.Shared.Return(chars);
+        }
+
+        if ((parts & FwParts.Cache) != 0)
+        {
+            foreach (KeyValuePair<string, int> kv in byKind)
+            {
+                FwCacheEntry e = s_cache.GetOrAdd(config.Prefix + ":" + kv.Key, static key => new FwCacheEntry(key));
+                sum = sum * 31 + e.Weight + kv.Value;
+            }
+        }
+
+        if ((parts & FwParts.Reflection) != 0)
+        {
+            PropertyInfo priceProp = typeof(FwItem).GetProperty(nameof(FwItem.Price));
+            PropertyInfo nameProp = typeof(FwItem).GetProperty("Name");
+            for (int i = 0; i < 10; i++)
+            {
+                sum = sum * 31 + (long)((double)priceProp.GetValue(items[i]) * 100) + ((string)nameProp.GetValue(items[i])).Length;
+            }
+        }
+
+        if ((parts & FwParts.Json) != 0)
+        {
+            var summary = new FwSummary
+            {
+                Title = $"report {seed % 1000}",
+                Count = items.Count,
+                Total = Math.Round(items.Sum(it => it.Qty * it.Price), 2),
+                Top = items.OrderByDescending(it => it.Price).ThenBy(it => it.Name, StringComparer.Ordinal).Take(8).ToList(),
+                ByKind = byKind,
+            };
+            byte[] json = JsonSerializer.SerializeToUtf8Bytes(summary, s_json);
+            FwSummary back = JsonSerializer.Deserialize<FwSummary>(json, s_json);
+            sum = sum * 31 + json.Length + back.Count + back.Top.Count + back.ByKind.Count + (long)(back.Total * 100);
+        }
+
+        if ((parts & FwParts.Exception) != 0 && ++t_calls % 100 == 0)
         {
             try
             {
@@ -1217,6 +1487,7 @@ internal sealed class Run
         foreach (int id in s_reportedCounters) arenaBefore[id] = ArenaApi.Counter(id);
         foreach (int id in s_oracleCounters) arenaBefore[id] = ArenaApi.Counter(id);
         if (s_safeReset) foreach (int id in s_safeCounters) arenaBefore[id] = ArenaApi.Counter(id);
+        if (s_trace) foreach (int id in s_traceCounters) arenaBefore[id] = ArenaApi.Counter(id);
         int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
         long allocBefore = GC.GetTotalAllocatedBytes(true);
         TimeSpan pauseBefore = GC.GetTotalPauseDuration();
@@ -1244,6 +1515,7 @@ internal sealed class Run
         foreach (int id in s_reportedCounters) arenaAfter[id] = ArenaApi.Counter(id);
         foreach (int id in s_oracleCounters) arenaAfter[id] = ArenaApi.Counter(id);
         if (s_safeReset) foreach (int id in s_safeCounters) arenaAfter[id] = ArenaApi.Counter(id);
+        if (s_trace) foreach (int id in s_traceCounters) arenaAfter[id] = ArenaApi.Counter(id);
         bg?.Stop();
 
         bool listenerCaughtUp = WaitForListener(h0);
@@ -1318,6 +1590,7 @@ internal sealed class Run
         var j = new Json();
         j.Str("label", o.Label);
         j.Str("body", BodyName(o.Body));
+        if (o.FwParts != FwParts.All) j.Str("fwParts", o.FwParts.ToString());
         j.Str("variant", o.Variant);
         j.Str("mode", o.Scope ? "scope" : "plain");
         j.Num("scopeSize", o.ScopeSize);
@@ -1376,6 +1649,10 @@ internal sealed class Run
             j.Bool("safeReset", true);
             foreach (int id in s_safeCounters) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
         }
+        if (s_trace)
+        {
+            foreach (int id in s_traceCounters) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
+        }
         if (o.EscapeStats || !o.Verify)
         {
             j.Bool("cold", o.Cold);
@@ -1407,13 +1684,16 @@ internal sealed class Run
         _ => "compute-hashonly",
     };
 
-    private const int CounterSlots = 55;
+    private const int CounterSlots = 58;
     private static readonly int[] s_reportedCounters = { 1, 2, 3, 9, 10, 13, 31, 32, 34 };
     // Oracle counters (GCArenaVerifyClose=2 or 3), reported with the survey options.
     private static readonly int[] s_oracleCounters = { 37, 38, 39, 40, 41 };
     // Safe reset counters (DOTNET_GCArenaSafeReset=1), always reported with it.
     private static readonly bool s_safeReset = Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1";
     private static readonly int[] s_safeCounters = { 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54 };
+    // Diagnostic counters (DOTNET_GCArenaEscapeTrace set), reported with it.
+    private static readonly bool s_trace = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTNET_GCArenaEscapeTrace"));
+    private static readonly int[] s_traceCounters = { 55, 56, 57 };
     private static readonly string[] s_counterNames = BuildCounterNames();
 
     private static string[] BuildCounterNames()
@@ -1446,6 +1726,9 @@ internal sealed class Run
         names[52] = "checkMisses";
         names[53] = "safeMisses";
         names[54] = "checkNanos";
+        names[55] = "traceCloseRegions";
+        names[56] = "traceMultiRegionCloses";
+        names[57] = "traceMultiRegionEscaped";
         return names;
     }
 
@@ -1546,6 +1829,7 @@ internal static class Program
         using var listener = new GcListener();
         ArenaApi.Bind();
         Bodies.Init();
+        FrameworkBody.Parts = o.FwParts;
 
         try
         {
@@ -1599,6 +1883,7 @@ internal static class Program
                 case "--bg-retain-mb": o.BgRetainMb = NonNegativeDouble(a, v); break;
                 case "--variant": o.Variant = v; break;
                 case "--label": o.Label = v; break;
+                case "--fw-parts": o.FwParts = FrameworkBody.ParseParts(v); break;
                 default: throw new ArgumentException("unknown option " + a);
             }
         }

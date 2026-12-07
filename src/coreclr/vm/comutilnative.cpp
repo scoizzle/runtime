@@ -33,6 +33,9 @@
 #include "array.h"
 #include "eepolicy.h"
 #include <minipal/cpuid.h>
+#ifdef HOST_UNIX
+#include <dlfcn.h> // dladdr: GCArenaEscapeTrace diagnostics
+#endif
 
 #ifdef FEATURE_COMINTEROP
     #include "comcallablewrapper.h"
@@ -1133,6 +1136,78 @@ namespace
     }
 }
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+namespace
+{
+    // Diagnostics (GCArenaEscapeTrace): one "ARENA STORE-ESCAPE" line per
+    // recorded escaping store of the scope that just closed. Preemptive mode.
+    void ArenaReportStoreEscapes(ArenaEscapeTraceEntry* entries, MethodDesc** methods, DWORD* offsets, int count, int dropped)
+    {
+        static const char* const paths[] = { "jit", "erect", "bulk", "syncblock" };
+        DWORD threadId = GetThread()->GetThreadId();
+        for (int i = 0; i < count; i++)
+        {
+            ArenaEscapeTraceEntry* e = &entries[i];
+            SString where;
+            if (methods[i] != NULL)
+            {
+                TypeString::AppendMethodInternal(where, methods[i], TypeString::FormatNamespace);
+                SString off;
+                off.Printf("+0x%x", (unsigned)offsets[i]);
+                where.Append(off);
+            }
+            else
+            {
+                Dl_info info;
+                SString nat;
+                if ((e->ret != NULL) && (dladdr(e->ret, &info) != 0) && (info.dli_fname != NULL))
+                {
+                    const char* name = strrchr(info.dli_fname, '/');
+                    nat.Printf("native:%s+0x%llx", (name != NULL) ? name + 1 : info.dli_fname,
+                        (unsigned long long)((BYTE*)e->ret - (BYTE*)info.dli_fbase));
+                }
+                else
+                {
+                    nat.Printf("native:%p", e->ret);
+                }
+                where.Append(nat);
+            }
+            SString stored;
+            ArenaAppendType(stored, e->refMT);
+            const char* dst;
+            char genName[16];
+            if (e->dstGen == 0xFF)
+            {
+                dst = (e->path == ARENA_TRACE_PATH_SYNCBLOCK) ? "syncblock" : "nonheap";
+            }
+            else if (e->dstEscape != GC_ARENA_ESC_NONE)
+            {
+                dst = "arena";
+            }
+            else
+            {
+                sprintf_s(genName, sizeof(genName), "gen%d", e->dstGen & 3);
+                dst = genName;
+            }
+            SString line;
+            line.Printf("ARENA STORE-ESCAPE thread=%u path=%s first=%d method=%s stored=%s dst=%s\n",
+                (unsigned)threadId, paths[e->path & 3], (e->oldEscape == GC_ARENA_ESC_CLEAN) ? 1 : 0,
+                where.GetUTF8(), stored.GetUTF8(), dst);
+            const UTF8* text = line.GetUTF8();
+            fwrite(text, 1, strlen(text), stderr);
+        }
+        if (dropped > 0)
+        {
+            SString line;
+            line.Printf("ARENA STORE-ESCAPE-DROPPED thread=%u count=%d\n", (unsigned)threadId, dropped);
+            const UTF8* text = line.GetUTF8();
+            fwrite(text, 1, strlen(text), stderr);
+        }
+        fflush(stderr);
+    }
+}
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
 extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcallError)
 {
     QCALL_CONTRACT;
@@ -1143,6 +1218,13 @@ extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcall
     ArenaEscapeExtra extra[GC_ARENA_ESCAPES_MAX];
     int escapeCount = 0;
     int dropped = 0;
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    ArenaEscapeTraceEntry trace[ARENA_ESCAPE_TRACE_MAX];
+    MethodDesc* traceMethods[ARENA_ESCAPE_TRACE_MAX];
+    DWORD traceOffsets[ARENA_ESCAPE_TRACE_MAX];
+    int traceCount = 0;
+    int traceDropped = 0;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
 
     {
         GCX_COOP();
@@ -1170,6 +1252,26 @@ extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcall
                     ArenaResolveEscapesCoop(escapes, extra, escapeCount);
                 }
             }
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+            if (g_arena_escape_trace != 0)
+            {
+                traceCount = ArenaEscapeTraceTake(trace, ARENA_ESCAPE_TRACE_MAX, &traceDropped);
+                for (int i = 0; i < traceCount; i++)
+                {
+                    traceMethods[i] = NULL;
+                    traceOffsets[i] = 0;
+                    if (trace[i].path == ARENA_TRACE_PATH_JIT)
+                    {
+                        EECodeInfo codeInfo((PCODE)trace[i].ret);
+                        if (codeInfo.IsValid())
+                        {
+                            traceMethods[i] = codeInfo.GetMethodDesc();
+                            traceOffsets[i] = codeInfo.GetRelOffset();
+                        }
+                    }
+                }
+            }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
         }
         pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
     }
@@ -1178,6 +1280,12 @@ extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcall
     {
         ArenaReportEscapes(escapes, extra, escapeCount, dropped);
     }
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    if ((traceCount > 0) || (traceDropped > 0))
+    {
+        ArenaReportStoreEscapes(trace, traceMethods, traceOffsets, traceCount, traceDropped);
+    }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
 
     END_QCALL;
 }

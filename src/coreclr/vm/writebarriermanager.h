@@ -93,6 +93,7 @@ private:
     PBYTE   m_pArenaHeapHighImmediate;      // ARENA
     PBYTE   m_pArenaEscapeTableImmediate;   // ARENA
     PBYTE   m_pArenaRegionShrSame;          // ARENA
+    PBYTE   m_pArenaEscapeTraceImmediate;   // ARENA (diagnostics, GCArenaEscapeTrace)
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
 
 #if defined(TARGET_ARM64)
