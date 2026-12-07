@@ -5874,6 +5874,10 @@ void gc_heap::arena_initialize()
     arena_block_etw_running = 0;
     arena_pace_at_close_p = arena_enabled_p && GCConfig::GetGCArenaPaceAtClose();
     arena_reuse_p = arena_enabled_p && GCConfig::GetGCArenaReuseAtClose();
+    // Set by arena_initialize_escape_table and arena_note_escape_barrier.
+    arena_safe_p = false;
+    arena_safe_reset_covered_p = false;
+    arena_safe_check_p = false;
     arena_unlocked_alloc_bytes = 0;
     arena_verify_target = nullptr;
     arena_open_list = nullptr;
@@ -5891,6 +5895,103 @@ bool gc_heap::arena_region_p (uint8_t* o)
 void gc_heap::arena_count (arena_counter_id id, int64_t value)
 {
     Interlocked::ExchangeAdd64 (&arena_counters[id], value);
+}
+
+// Safe reset (GCArenaSafeReset, see arena_state in gcpriv.h). Called once at
+// GC initialization, before the write barrier is initialized: the EE installs
+// the escape-recording barrier when the table exists. x64 Unix only; elsewhere
+// the switch does nothing. Returns false only when the table cannot be
+// allocated.
+bool gc_heap::arena_initialize_escape_table()
+{
+#if defined(TARGET_AMD64) && defined(TARGET_UNIX)
+    if (!arena_reuse_p || !GCConfig::GetGCArenaSafeReset())
+    {
+        return true;
+    }
+
+    // One byte per basic region of the reserved range (fixed with regions).
+    size_t lowest_index = (size_t)g_gc_lowest_address >> min_segment_size_shr;
+    size_t highest_index = ((size_t)g_gc_highest_address - 1) >> min_segment_size_shr;
+    size_t count = highest_index - lowest_index + 1;
+    uint8_t* table = new (nothrow) uint8_t[count];
+    if (table == nullptr)
+    {
+        return false;
+    }
+    memset (table, GC_ARENA_ESC_NONE, count);
+
+    g_gc_arena_region_shr = (uint8_t)min_segment_size_shr;
+    g_gc_arena_escape_table = table - lowest_index;
+    arena_safe_p = true;
+#endif //TARGET_AMD64 && TARGET_UNIX
+    return true;
+}
+
+// The EE's answer when the write barrier was initialized with an escape table:
+// whether every store path records escapes. If one does not, no scope is ever
+// reset (every close folds), and the path is named once on stderr.
+void gc_heap::arena_note_escape_barrier (bool installed_p, const char* uncovered)
+{
+    assert (arena_safe_p);
+    arena_safe_reset_covered_p = installed_p;
+    if (!installed_p)
+    {
+        fprintf (stderr, "ARENA SAFE RESET OFF: %s does not record arena escapes; every scope is folded at close\n",
+            ((uncovered != nullptr) ? uncovered : "a store path"));
+        fflush (stderr);
+    }
+}
+
+// Arena regions are basic regions, so one table entry covers the region.
+void gc_heap::arena_set_escape_byte (heap_segment* region, uint8_t value)
+{
+    assert (arena_safe_p);
+    VolatileStore (&g_gc_arena_escape_table[(size_t)get_region_start (region) >> min_segment_size_shr], value);
+}
+
+uint8_t gc_heap::arena_escape_byte (heap_segment* region)
+{
+    assert (arena_safe_p);
+    return VolatileLoad (&g_gc_arena_escape_table[(size_t)get_region_start (region) >> min_segment_size_shr]);
+}
+
+// True when a store recorded an escape from one of the scope's regions.
+bool gc_heap::arena_escaped_p (arena_state* arena)
+{
+    if (!arena_safe_p)
+    {
+        return false;
+    }
+
+    for (heap_segment* region = arena->head; region != nullptr; region = heap_segment_next (region))
+    {
+        if (arena_escape_byte (region) > GC_ARENA_ESC_CLEAN)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Counts the escape recorded for a region being folded (counters 43 to 45, by
+// the path that recorded the first escape).
+void gc_heap::arena_count_escape (heap_segment* region)
+{
+    switch (arena_escape_byte (region))
+    {
+    case GC_ARENA_ESC_STORE:
+        arena_count (arena_cnt_safe_escapes_store, 1);
+        break;
+    case GC_ARENA_ESC_HANDLE:
+        arena_count (arena_cnt_safe_escapes_handle, 1);
+        break;
+    case GC_ARENA_ESC_SYNCBLOCK:
+        arena_count (arena_cnt_safe_escapes_syncblock, 1);
+        break;
+    default:
+        break;
+    }
 }
 
 int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
@@ -6003,6 +6104,10 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
         {
             arena_start_scope (arena, acontext);
             arena->cached = nullptr;
+            if (arena_safe_p)
+            {
+                arena_set_escape_byte (cached, GC_ARENA_ESC_CLEAN);
+            }
             arena->head = cached;
             arena->tail = cached;
             if (limit != 0)
@@ -6032,6 +6137,10 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
     if (region != nullptr)
     {
         arena->cached = nullptr;
+        if (arena_safe_p)
+        {
+            arena_set_escape_byte (region, GC_ARENA_ESC_CLEAN);
+        }
         arena->head = region;
         arena->tail = region;
     }
@@ -6247,9 +6356,24 @@ void gc_heap::arena_exit (alloc_context* acontext)
         return;
     }
 
+    // Reuse mode: reset the scope instead of folding it. Safe reset resets
+    // only a scope with no recorded escape, and only when every store path
+    // records escapes; an escaped scope is folded (no oracle: the barrier set
+    // the cards of every outside heap slot that refers into it).
+    bool reuse_p = arena_reuse_p;
+    bool escaped_p = false;
+    if (arena_safe_p && (arena->state == arena_active))
+    {
+        // Escape bytes only go from clean to escaped while the scope is open,
+        // and a scope with no recorded escape cannot gain one while its own
+        // thread closes it: nothing outside that thread refers to it.
+        escaped_p = arena_escaped_p (arena);
+        reuse_p = reuse_p && arena_safe_reset_covered_p && !escaped_p;
+    }
+
     // Reuse mode, one region, no oracle: reset without any lock (the region
     // and the context belong to this thread; a GC cannot run meanwhile).
-    if (arena_reuse_p && !arena_verify_close_p && (arena->state == arena_active) &&
+    if (reuse_p && !arena_verify_close_p && (arena->state == arena_active) &&
         ((arena->head == nullptr) || (heap_segment_next (arena->head) == nullptr)))
     {
         assert (!arena->diverting);
@@ -6262,21 +6386,31 @@ void gc_heap::arena_exit (alloc_context* acontext)
 
     enter_spin_lock_msl (&more_space_lock_soh);
 
+    // A GC while this thread waited for the lock folds an escaped scope itself
+    // (counted there, counter 46).
+    if (escaped_p && (arena->state == arena_active))
+    {
+        arena_count (arena_cnt_safe_escaped_closes, 1);
+    }
+
     bool folded_p;
-    if (arena_verify_close_p && (arena->state == arena_active))
+    // Under safe reset the oracle checks only the closes it decided to reset.
+    if (arena_verify_close_p && (arena->state == arena_active) && (!arena_safe_p || reuse_p))
     {
         // The check and the fold (or reset) happen under one suspension, so no
         // reference can be stored between them.
         arena_verify_suspend();
         // In counting mode a scope that broke the contract is folded instead
         // of reset, so that its objects stay valid.
+        arena_safe_check_p = arena_safe_p;
         bool violated_p = arena_verify_suspended (arena, true);
-        folded_p = arena_exit_locked (arena, acontext, arena_reuse_p && !violated_p);
+        arena_safe_check_p = false;
+        folded_p = arena_exit_locked (arena, acontext, reuse_p && !violated_p);
         arena_verify_restart();
     }
     else
     {
-        folded_p = arena_exit_locked (arena, acontext, arena_reuse_p);
+        folded_p = arena_exit_locked (arena, acontext, reuse_p);
     }
     arena_update_busy (arena);
 
@@ -6409,6 +6543,13 @@ void gc_heap::arena_reset_scope (arena_state* arena, alloc_context* acontext)
         heap_segment_used (head) = max (objects_end, heap_segment_mem (head));
         heap_segment_allocated (head) = heap_segment_mem (head);
 
+        if (arena_safe_p)
+        {
+            // Safe reset resets only a scope with no recorded escape.
+            assert (arena_escape_byte (head) == GC_ARENA_ESC_CLEAN);
+            arena_set_escape_byte (head, GC_ARENA_ESC_CLEAN);
+        }
+
         arena->cached = head;
         arena_count (arena_cnt_regions_reset_close, 1);
         arena_count (arena_cnt_bytes_reclaimed_close, (int64_t)reclaimed);
@@ -6429,6 +6570,10 @@ void gc_heap::arena_release_region (heap_segment* region)
 {
     assert ((region->flags & heap_segment_flags_arena) != 0);
     region->flags &= ~(heap_segment_flags_arena | heap_segment_flags_demoted);
+    if (arena_safe_p)
+    {
+        arena_set_escape_byte (region, GC_ARENA_ESC_NONE);
+    }
     heap_segment_next (region) = nullptr;
     return_free_region (region);
 }
@@ -6665,6 +6810,11 @@ heap_segment* gc_heap::arena_get_new_region (arena_state* arena)
 
     region->flags |= heap_segment_flags_arena;
     heap_segment_next (region) = nullptr;
+    if (arena_safe_p)
+    {
+        // Before any object in the region exists.
+        arena_set_escape_byte (region, GC_ARENA_ESC_CLEAN);
+    }
 
     // Arena allocation does not maintain bricks. Keep them all at -1 so that a
     // find_object on this region (before or after it is folded into gen0)
@@ -6775,7 +6925,8 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
     // with no cards, so the contract must hold here as it does at close.
     arena_fix_context (arena, acontext, TRUE, FALSE);
 
-    bool verifying_p = arena_verify_close_p;
+    // Under safe reset a fold needs no contract (see arena_state).
+    bool verifying_p = arena_verify_close_p && !arena_safe_p;
     if (verifying_p)
     {
         // Waiting for the gc lock lets a GC run, which may fold the arena
@@ -6845,6 +6996,15 @@ size_t gc_heap::arena_fold (arena_state* arena, bool during_gc_p)
         heap_segment_plan_gen_num (region) = 0;
         VOLATILE_MEMORY_BARRIER();
         region->flags &= ~(heap_segment_flags_arena | heap_segment_flags_demoted);
+        if (arena_safe_p)
+        {
+            // After the region table says gen0: a write barrier on another
+            // thread that reads the cleared byte then reads gen0 for the
+            // region (x64 does not reorder loads), so a reference stored into
+            // an older object still gets its card.
+            arena_count_escape (region);
+            arena_set_escape_byte (region, GC_ARENA_ESC_NONE);
+        }
 
         folded_bytes += heap_segment_allocated (region) - heap_segment_mem (region);
 
@@ -6957,13 +7117,24 @@ void gc_heap::arena_on_gc_start()
 
         assert (arena->saved_alloc_ptr == 0);
 
-        if (full_gc_p)
+        // Safe reset: a scope that escaped is folded before marking, whatever
+        // the condemned generation. Its objects become gen0 while the cards
+        // the write barrier set for outside slots that refer to them are still
+        // there; left in place, it would read as gen2 to this GC, which would
+        // clear those cards.
+        bool escaped_p = arena_escaped_p (arena);
+        if (full_gc_p || escaped_p)
         {
             // The scope spills here; this is the last chance to check it.
-            if (arena_verify_close_p)
+            if (arena_verify_close_p && !arena_safe_p)
             {
                 arena_check_contract (arena);
                 arena_count_violation();
+            }
+
+            if (escaped_p)
+            {
+                arena_count (arena_cnt_safe_escaped_gc_folds, 1);
             }
 
             size_t folded = arena_fold (arena, true);
@@ -7124,6 +7295,14 @@ bool gc_heap::arena_check_region_objects (heap_segment* region, int align_const,
                         set_card (card_of ((uint8_t*)poo));
                         found_p = true;
                     }
+                    else if (arena_safe_check_p)
+                    {
+                        fprintf (stderr,
+                            "ARENA SAFE RESET MISS heap: object %p (method table %p) slot %p refers to %p in an arena scope with no recorded escape that is being reset\n",
+                            (void*)o, (void*)method_table (o), (void*)poo, (void*)child);
+                        fflush (stderr);
+                        FATAL_GC_ERROR();
+                    }
                     else
                     {
                         fprintf (stderr,
@@ -7251,15 +7430,33 @@ bool gc_heap::arena_count_violation()
     arena_verify_found = arena_violation_none;
     arena_count (arena_cnt_violating_closes, 1);
     arena_count ((arena_counter_id)(arena_cnt_violations_heap + (kind - arena_violation_heap)), 1);
+    if (arena_safe_check_p)
+    {
+        // Safe reset decided to reset this scope: an escape was missed.
+        arena_count (arena_cnt_safe_misses, 1);
+    }
     return true;
 }
 
-// Reports a violation of the reuse contract and terminates the process.
-void gc_heap::arena_violation (const char* kind, void* where, uint8_t* target)
+// Reports a violation of the reuse contract and terminates the process. Under
+// safe reset (a scope it decided to reset) it is a missed escape, reported by
+// the violation's arena_violation_kind.
+void gc_heap::arena_violation (int violation_kind, const char* kind, void* where, uint8_t* target)
 {
-    fprintf (stderr,
-        "ARENA CONTRACT VIOLATION: %s %p refers to %p in an arena scope that is being reset at close (reuse mode)\n",
-        kind, where, (void*)target);
+    if (arena_safe_check_p)
+    {
+        static const char* const kind_names[] = { "none", "heap", "stack", "handle", "syncblock" };
+        assert ((violation_kind > arena_violation_none) && (violation_kind <= arena_violation_syncblock));
+        fprintf (stderr,
+            "ARENA SAFE RESET MISS %s: %s %p refers to %p in an arena scope with no recorded escape that is being reset\n",
+            kind_names[violation_kind], kind, where, (void*)target);
+    }
+    else
+    {
+        fprintf (stderr,
+            "ARENA CONTRACT VIOLATION: %s %p refers to %p in an arena scope that is being reset at close (reuse mode)\n",
+            kind, where, (void*)target);
+    }
     fflush (stderr);
     FATAL_GC_ERROR();
 }
@@ -7275,10 +7472,11 @@ void gc_heap::arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32
         {
             return;
         }
-        fprintf (stderr, "ARENA CONTRACT VIOLATION: stack root of thread %p (flags 0x%x%s%s)\n",
+        fprintf (stderr, "%s: stack root of thread %p (flags 0x%x%s%s)\n",
+            (arena_safe_check_p ? "ARENA SAFE RESET MISS stack" : "ARENA CONTRACT VIOLATION"),
             (void*)sc->thread_under_crawl, flags,
             ((flags & GC_CALL_INTERIOR) ? " interior" : ""), ((flags & GC_CALL_PINNED) ? " pinned" : ""));
-        arena_violation ("stack slot", (void*)ppObject, o);
+        arena_violation (arena_violation_stack, "stack slot", (void*)ppObject, o);
     }
 }
 
@@ -7297,7 +7495,7 @@ void gc_heap::arena_check_handle (Object** pRef, Object* pSec, uint32_t flags, S
         {
             return;
         }
-        arena_violation (kind, (void*)pRef, (uint8_t*)*pRef);
+        arena_violation (arena_violation_handle, kind, (void*)pRef, (uint8_t*)*pRef);
     }
     if (isDependent && arena_owns_p (arena_verify_target, (uint8_t*)pSec))
     {
@@ -7305,7 +7503,7 @@ void gc_heap::arena_check_handle (Object** pRef, Object* pSec, uint32_t flags, S
         {
             return;
         }
-        arena_violation ("dependent handle (secondary)", (void*)pRef, (uint8_t*)pSec);
+        arena_violation (arena_violation_handle, "dependent handle (secondary)", (void*)pRef, (uint8_t*)pSec);
     }
 }
 
@@ -7344,7 +7542,7 @@ void gc_heap::arena_check_strict (arena_state* arena)
             {
                 if (!arena_note_violation (arena_violation_syncblock))
                 {
-                    arena_violation ("sync block entry of object", (void*)o, o);
+                    arena_violation (arena_violation_syncblock, "sync block entry of object", (void*)o, o);
                 }
             }
             o += Align (s);

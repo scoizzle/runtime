@@ -1591,6 +1591,25 @@ float median_of_3 (float a, float b, float c);
 // reset, and the cards of heap slots that refer into it are set, so its
 // objects stay valid.
 //
+// Safe reset (GCArenaSafeReset, with reuse, x64 Unix only) replaces the heap,
+// handle and sync block parts of the reuse contract with detection. Every arena
+// region has a byte in the escape table (g_gc_arena_escape_table, indexed like
+// the region table): GC_ARENA_ESC_CLEAN while it belongs to a scope (or is an
+// idle cached region), 0 otherwise. Every store of a reference to an object in
+// an arena region into a location outside that region sets the byte to an
+// escaped value: the write barrier (a flavour installed at startup, which also
+// sets the destination's card unconditionally, because the arena reads as gen2
+// to the ordinary card logic), the C++ store paths (ErectWriteBarrier, the bulk
+// copy card setter), every non-null handle store (HndWriteBarrierWorker) and
+// sync table entry creation. A scope with an escaped region is never reset: it
+// is folded at close, or at the start of the next GC (any generation, before
+// marking) if one comes first, so the cards the barrier set are still there
+// when its objects become gen0. Such a fold needs no contract at all. Only the
+// closing thread's own roots (stack, registers, thread statics, exceptions in
+// flight) are not covered here. With GCArenaVerifyClose the oracle runs only on
+// closes that safe reset decided to reset; a violation it finds there is a
+// missed escape (ARENA SAFE RESET MISS, or counter 53 in counting mode).
+//
 // This state is owned by the GC and hangs off gc_alloc_context::gc_reserved_1
 // (unused in workstation GC). It stays attached to the allocation context
 // across scopes and is freed when the thread's allocation context is torn down.
@@ -1677,7 +1696,19 @@ enum arena_counter_id
     arena_cnt_violations_stack = 39,
     arena_cnt_violations_handle = 40,
     arena_cnt_violations_syncblock = 41,
-    arena_cnt_count = 42
+    // Safe reset (GCArenaSafeReset): closes folded because an escape was
+    // recorded, escaped regions by the path that recorded the first escape
+    // (counted when the region is folded), scopes folded at the start of a
+    // GC because they had escaped, and closes the oracle found a missed
+    // escape at (resets only).
+    arena_cnt_safe_escaped_closes = 42,
+    arena_cnt_safe_escapes_store = 43,
+    arena_cnt_safe_escapes_handle = 44,
+    arena_cnt_safe_escapes_syncblock = 45,
+    arena_cnt_safe_escaped_gc_folds = 46,
+    // 47 to 52 are reserved for the close-time root checks.
+    arena_cnt_safe_misses = 53,
+    arena_cnt_count = 54
 };
 
 // Kinds of violation the counting oracle records (counters 38 to 41).
@@ -2638,7 +2669,7 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_verify_suspend ();
     PER_HEAP_ISOLATED_METHOD bool arena_verify_suspended (arena_state* arena, bool closing_p);
     PER_HEAP_ISOLATED_METHOD void arena_check_strict (arena_state* arena);
-    PER_HEAP_ISOLATED_METHOD void arena_violation (const char* kind, void* where, uint8_t* target);
+    PER_HEAP_ISOLATED_METHOD void arena_violation (int violation_kind, const char* kind, void* where, uint8_t* target);
     static void arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32_t flags);
     static void arena_check_handle (Object** pRef, Object* pSec, uint32_t flags, ScanContext* sc, bool isDependent);
     PER_HEAP_ISOLATED_METHOD void arena_verify_restart ();
@@ -2647,6 +2678,13 @@ private:
     // True when some arena state is not idle (see arena_busy_count).
     PER_HEAP_ISOLATED_METHOD bool arena_any_busy_p () { return (arena_busy_count != 0); }
     PER_HEAP_ISOLATED_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
+    // Safe reset (GCArenaSafeReset, see arena_state).
+    PER_HEAP_ISOLATED_METHOD bool arena_initialize_escape_table ();
+    PER_HEAP_ISOLATED_METHOD void arena_note_escape_barrier (bool installed_p, const char* uncovered);
+    PER_HEAP_ISOLATED_METHOD void arena_set_escape_byte (heap_segment* region, uint8_t value);
+    PER_HEAP_ISOLATED_METHOD uint8_t arena_escape_byte (heap_segment* region);
+    PER_HEAP_ISOLATED_METHOD bool arena_escaped_p (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_count_escape (heap_segment* region);
 
     // True if arena scopes can be opened (GCArenaUnsafeNoBarrier and not GCArenaForceGen0).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_enabled_p;
@@ -2673,6 +2711,17 @@ private:
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_pace_at_close_p;
     // GCArenaReuseAtClose: reset and cache a closing scope's region instead of folding it.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_reuse_p;
+    // GCArenaSafeReset with reuse: escapes are recorded in the escape table
+    // (g_gc_arena_escape_table) and an escaped scope is folded, at close or at
+    // the start of the next GC.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_safe_p;
+    // Safe reset only: every store path records escapes, so a scope with no
+    // recorded escape may be reset. False when the EE could not install the
+    // escape-recording write barrier; every close then folds.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_safe_reset_covered_p;
+    // Set while the oracle checks a close that safe reset decided to reset: a
+    // violation found then is an escape the barriers missed.
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC bool arena_safe_check_p;
     // Allocated bytes handed out (or retired) by arena code that may run
     // without more_space_lock_soh. total_alloc_bytes_soh is only changed under
     // that lock, so these are kept apart and added to GetTotalAllocatedBytes.
