@@ -487,6 +487,10 @@ void gc_heap::get_total_allocated_since_last_gc (size_t* oh_allocated)
             hp->allocated_since_last_gc[oh_idx] = 0;
         }
     }
+#ifdef ARENA_SCOPES
+    // Bytes used from hinted arena blocks, charged without the allocation lock.
+    oh_allocated[soh] += (size_t)Interlocked::Exchange (&arena_block_alloc_pending, (int64_t)0);
+#endif //ARENA_SCOPES
 }
 
 // Gets what's allocated on both SOH, LOH, etc that hasn't been collected.

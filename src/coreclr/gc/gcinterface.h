@@ -11,7 +11,7 @@
 // The minor version of the IGCHeap interface. Non-breaking changes are required
 // to bump the minor version number. GCs and EEs with minor version number
 // mismatches can still interoperate correctly, with some care.
-#define GC_INTERFACE_MINOR_VERSION 11
+#define GC_INTERFACE_MINOR_VERSION 12
 
 // The major version of the IGCToCLR interface. Breaking changes to this interface
 // require bumps in the major version number.
@@ -1082,8 +1082,14 @@ public:
     // sizeHint: bytes the scope is expected to allocate, reserved at entry (0 = no hint).
     virtual bool EnterArenaScope(gc_alloc_context* acontext, size_t sizeHint) PURE_VIRTUAL
     virtual void ExitArenaScope(gc_alloc_context* acontext) PURE_VIRTUAL
+    // id GC_ARENA_UNCHARGED_BYTES (not a counter): bytes this context's arena
+    // handed out that GetTotalAllocatedBytes does not include yet (a size-hint
+    // block is charged only when it is retired, by the bytes used). Valid
+    // with the EE suspended; GetTotalAllocatedBytesPrecise adds it per context.
     virtual int64_t GetArenaCounter(gc_alloc_context* acontext, int id) PURE_VIRTUAL
 };
+
+#define GC_ARENA_UNCHARGED_BYTES (-1)
 
 #ifdef WRITE_BARRIER_CHECK
 void updateGCShadow(Object** ptr, Object* val);

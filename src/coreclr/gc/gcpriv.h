@@ -1571,8 +1571,10 @@ float median_of_3 (float a, float b, float c);
 // starts in the cached region without taking any lock. An idle cached region is
 // still flagged heap_segment_flags_arena and encoded gen2, on no generation
 // list, and empty: ephemeral GCs do not walk it, committed-bytes accounting
-// counts it, and a blocking gen2 GC or thread detach returns it to the free
-// list. A scope that spilled (cap or blocking gen2 GC) has nothing to reset.
+// counts it, and a blocking gen2 GC, any GC that starts when the thread has not
+// entered a scope since the previous GC, or thread detach returns it to the
+// free list. A scope that spilled (cap or blocking gen2 GC) has nothing to
+// reset.
 //
 // The contract in reuse mode is stricter, because the scope's memory is
 // overwritten by the thread's next scope: at close, no reference of any kind to
@@ -1619,10 +1621,21 @@ struct arena_state
     // quantum while a finalizable allocation is diverted to gen0.
     uint8_t* saved_alloc_ptr;
     uint8_t* saved_alloc_limit;
+    // The block a size hint handed out (see arena_hand_out_block) while it is
+    // still in a context: its start and the context limit it was handed out
+    // with. It is charged to the allocated-bytes totals, counter 4 and the
+    // allocation tick only when it is retired, by the bytes actually used.
+    uint8_t* block_start;
+    uint8_t* block_limit;
     // Bytes handed out from the arena during this scope.
     size_t bytes;
     uint8_t state;
     bool diverting;
+    // Counted in arena_busy_count (see arena_update_busy).
+    bool busy;
+    // The owning thread entered a scope since the last GC started. An idle
+    // cached region of a thread that did not is released at GC start.
+    bool entered_since_gc;
 };
 
 // Ids of the arena counters (a contract with the benchmark; do not renumber).
@@ -1649,7 +1662,11 @@ enum arena_counter_id
     arena_cnt_regions_reset_close = 32,
     arena_cnt_bytes_reclaimed_close = 33,
     arena_cnt_slow_path_allocs = 34,
-    arena_cnt_count = 35
+    arena_cnt_bytes_cleared_enter = 35,
+    // Like counter 0, per allocation context: 1 if the context's arena state
+    // holds an idle cached region.
+    arena_cnt_cached_on_context = 36,
+    arena_cnt_count = 37
 };
 #endif //ARENA_SCOPES
 
@@ -2575,10 +2592,13 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_reset_scope (arena_state* arena, alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_release_region (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD void arena_thread_detach (alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_update_busy (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD bool arena_retire_block (arena_state* arena, alloc_context* acontext, bool detach_p);
+    PER_HEAP_ISOLATED_METHOD void arena_account_block (size_t charged, size_t used, uint8_t* block);
     PER_HEAP_ISOLATED_METHOD bool arena_try_allocate (arena_state* arena, alloc_context* acontext, size_t size,
                                                       uint32_t flags, int align_const);
     PER_HEAP_ISOLATED_METHOD heap_segment* arena_get_new_region (arena_state* arena);
-    PER_HEAP_ISOLATED_METHOD void arena_fix_context (alloc_context* acontext, BOOL for_gc_p, BOOL record_ac_p);
+    PER_HEAP_ISOLATED_METHOD void arena_fix_context (arena_state* arena, alloc_context* acontext, BOOL for_gc_p, BOOL record_ac_p);
     PER_HEAP_ISOLATED_METHOD bool arena_fix_thread_context (alloc_context* acontext, BOOL for_gc_p);
     PER_HEAP_ISOLATED_METHOD void arena_trim_quantum (uint8_t* point, uint8_t* limit);
     PER_HEAP_ISOLATED_METHOD void arena_repair_saved_contexts (BOOL repair_p);
@@ -2601,6 +2621,8 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_verify_restart ();
     PER_HEAP_ISOLATED_METHOD void arena_pace_gen0 ();
     PER_HEAP_ISOLATED_METHOD size_t arena_open_used_bytes ();
+    // True when some arena state is not idle (see arena_busy_count).
+    PER_HEAP_ISOLATED_METHOD bool arena_any_busy_p () { return (arena_busy_count != 0); }
     PER_HEAP_ISOLATED_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
 
     // True if arena scopes can be opened (GCArenaUnsafeNoBarrier and not GCArenaForceGen0).
@@ -2610,6 +2632,14 @@ private:
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_quantum;
     // GCArenaVerifyClose: check the scope contract when each scope closes or spills.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_close_p;
+    // Arena states on arena_open_list that are not idle (a scope open, or an
+    // idle cached region). With none, the per-GC arena loops are skipped.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_busy_count;
+    // Bytes used from retired hinted blocks, not yet added to
+    // allocated_since_last_gc (updated without more_space_lock_soh).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_block_alloc_pending;
+    // Running amount towards the next allocation tick for hinted blocks.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_block_etw_running;
     // Start a gen0 GC after a fold outside a GC exhausts the gen0 budget.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_pace_at_close_p;
     // GCArenaReuseAtClose: reset and cache a closing scope's region instead of folding it.

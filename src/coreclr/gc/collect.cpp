@@ -807,7 +807,7 @@ void gc_heap::garbage_collect_pm_full_gc()
     assert (settings.reason == reason_pm_full_gc);
     assert (!settings.concurrent);
 #ifdef ARENA_SCOPES
-    if (arena_open_list != nullptr)
+    if (arena_any_busy_p())
     {
         arena_on_gc_start();
     }
@@ -960,7 +960,7 @@ void gc_heap::garbage_collect (int n)
 #ifdef ARENA_SCOPES
         // Decide what happens to open arenas before anything looks at the
         // region lists (heap verification, DiagGCStart walks, the GC proper).
-        if (arena_open_list != nullptr)
+        if (arena_any_busy_p())
         {
             arena_on_gc_start();
         }
@@ -1634,7 +1634,7 @@ void gc_heap::do_post_gc()
 #ifdef ARENA_SCOPES
     // Open arenas are on no generation list. Reported only; get_total_heap_size
     // itself also feeds tuning and stays generation-based. EE still suspended.
-    if (arena_open_list != nullptr)
+    if (arena_any_busy_p())
     {
         last_gc_info->heap_size += arena_open_used_bytes();
     }

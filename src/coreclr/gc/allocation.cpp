@@ -1169,7 +1169,7 @@ void gc_heap::repair_allocation_contexts (BOOL repair_p)
 {
     GCToEEInterface::GcEnumAllocContexts (repair_p ? repair_allocation : retire_allocation, NULL);
 #ifdef ARENA_SCOPES
-    if (arena_open_list != nullptr)
+    if (arena_any_busy_p())
     {
         arena_repair_saved_contexts (repair_p);
     }
@@ -1206,7 +1206,7 @@ void gc_heap::fix_allocation_contexts (BOOL for_gc_p)
 
     GCToEEInterface::GcEnumAllocContexts(fix_alloc_context, &args);
 #ifdef ARENA_SCOPES
-    if (arena_open_list != nullptr)
+    if (arena_any_busy_p())
     {
         arena_fix_saved_contexts (for_gc_p);
     }
@@ -5866,6 +5866,9 @@ void gc_heap::arena_initialize()
     int64_t quantum = GCConfig::GetGCArenaQuantum();
     arena_quantum = (quantum > 0) ? (size_t)quantum : 0;
     arena_verify_close_p = arena_enabled_p && GCConfig::GetGCArenaVerifyClose();
+    arena_busy_count = 0;
+    arena_block_alloc_pending = 0;
+    arena_block_etw_running = 0;
     arena_pace_at_close_p = arena_enabled_p && GCConfig::GetGCArenaPaceAtClose();
     arena_reuse_p = arena_enabled_p && GCConfig::GetGCArenaReuseAtClose();
     arena_unlocked_alloc_bytes = 0;
@@ -5893,6 +5896,33 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
     {
         arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
         return ((arena != nullptr) && (arena->state != arena_closed)) ? 1 : 0;
+    }
+
+    if (id == GC_ARENA_UNCHARGED_BYTES)
+    {
+        // A hinted block not retired yet: all of it in the context (whose
+        // unused part the caller subtracts), or the used part while it is
+        // parked for a diverted allocation.
+        arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+        if ((arena == nullptr) || (arena->block_limit == nullptr))
+        {
+            return 0;
+        }
+        if (!arena->diverting && (acontext->alloc_limit == arena->block_limit))
+        {
+            return (int64_t)(arena->block_limit - arena->block_start);
+        }
+        if (arena->diverting && (arena->saved_alloc_limit == arena->block_limit))
+        {
+            return (int64_t)(arena->saved_alloc_ptr - arena->block_start);
+        }
+        return 0;
+    }
+
+    if (id == arena_cnt_cached_on_context)
+    {
+        arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+        return ((arena != nullptr) && (arena->cached != nullptr)) ? 1 : 0;
     }
 
     if ((id < 0) || (id >= arena_cnt_count))
@@ -5953,6 +5983,9 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
         arena_count (arena_cnt_sized_enters, 1);
     }
 
+    // Keeps a cached region past the next GC (see arena_on_gc_start).
+    arena->entered_since_gc = true;
+
     // Reuse mode: start in the cached region without any lock when the block
     // the hint asks for is already committed. Only this thread and a GC (which
     // cannot run while this thread is in cooperative mode here) look at the
@@ -5973,6 +6006,7 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
             {
                 arena_hand_out_block (arena, acontext, cached, limit);
             }
+            arena_update_busy (arena);
             arena_count (arena_cnt_lock_free_enters, 1);
             arena_count (arena_cnt_scopes_opened, 1);
             return true;
@@ -6013,6 +6047,7 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
         // Otherwise the first allocation takes the slow path as without a hint.
     }
 
+    arena_update_busy (arena);
     leave_spin_lock (&more_space_lock_soh);
 
     arena_count (arena_cnt_scopes_opened, 1);
@@ -6032,6 +6067,8 @@ void gc_heap::arena_start_scope (arena_state* arena, alloc_context* acontext)
 
     arena->head = nullptr;
     arena->tail = nullptr;
+    arena->block_start = nullptr;
+    arena->block_limit = nullptr;
     arena->bytes = 0;
     arena->diverting = false;
     arena->state = arena_active;
@@ -6071,12 +6108,16 @@ size_t gc_heap::arena_block_size (arena_state* arena, heap_segment* region, size
 // context in one step. The memory is committed. Only the part below
 // heap_segment_used can be dirty, so only that is cleared; the rest is fresh
 // or was left zero by the last reset. Runs without more_space_lock_soh: the
-// region and the context belong to this thread, and the allocated-bytes total
-// it charges is arena_unlocked_alloc_bytes.
+// region and the context belong to this thread. Only the thread's own
+// alloc_bytes is charged here (GetAllocatedBytesForCurrentThread subtracts the
+// unused part of the context); the shared totals, counter 4 and the
+// allocation tick are charged by the bytes actually used when the block is
+// retired (arena_retire_block).
 void gc_heap::arena_hand_out_block (arena_state* arena, alloc_context* acontext, heap_segment* region, size_t limit)
 {
     assert (acontext->alloc_ptr == 0);
     assert ((region->flags & heap_segment_flags_arena) != 0);
+    assert (arena->block_limit == nullptr);
 
     size_t pad = Align (min_obj_size);
     uint8_t* start = heap_segment_allocated (region);
@@ -6084,7 +6125,6 @@ void gc_heap::arena_hand_out_block (arena_state* arena, alloc_context* acontext,
 
     heap_segment_allocated (region) = start + limit;
     arena->bytes += limit;
-    arena_count (arena_cnt_bytes_allocated, (int64_t)limit);
 
     // As in adjust_limit_clr, the first object's header is at start - plug_skew.
     uint8_t* clear_start = start - plug_skew;
@@ -6098,13 +6138,101 @@ void gc_heap::arena_hand_out_block (arena_state* arena, alloc_context* acontext,
     if (clear_start < clear_end)
     {
         memclr (clear_start, (size_t)(clear_end - clear_start));
+        arena_count (arena_cnt_bytes_cleared_enter, (int64_t)(clear_end - clear_start));
     }
 
     size_t added_bytes = limit - pad;
     acontext->alloc_ptr = start;
     acontext->alloc_limit = start + limit - pad;
     acontext->alloc_bytes += added_bytes;
-    Interlocked::ExchangeAdd64 (&arena_unlocked_alloc_bytes, (int64_t)added_bytes);
+    arena->block_start = start;
+    arena->block_limit = acontext->alloc_limit;
+}
+
+// If acontext holds the arena's hinted block, retires it (as arena_fix_context
+// with for_gc_p would) and charges the bytes used from it. Returns false
+// otherwise. Runs on the owning thread (with or without more_space_lock_soh)
+// or with the EE suspended. detach_p: the thread is dying and the EE has
+// already counted the unused part of its context as not allocated
+// (dead_threads_non_alloc_bytes), so the whole block is charged to the total
+// and the thread's own count is left alone.
+bool gc_heap::arena_retire_block (arena_state* arena, alloc_context* acontext, bool detach_p)
+{
+    uint8_t* point = acontext->alloc_ptr;
+    uint8_t* limit = acontext->alloc_limit;
+    if ((arena->block_limit == nullptr) || (point == 0) || (limit != arena->block_limit))
+    {
+        return false;
+    }
+
+    uint8_t* block = arena->block_start;
+    assert ((block <= point) && (point <= limit));
+    size_t used = (size_t)(point - block);
+    size_t unused = (size_t)(limit - point);
+    arena->block_start = nullptr;
+    arena->block_limit = nullptr;
+
+    arena_trim_quantum (point, limit);
+    acontext->alloc_ptr = 0;
+    acontext->alloc_limit = 0;
+    if (!detach_p)
+    {
+        acontext->alloc_bytes -= unused;
+    }
+    assert (arena->bytes >= unused);
+    arena->bytes -= unused;
+
+    arena_account_block ((detach_p ? (used + unused) : used), used, block);
+    return true;
+}
+
+// Charges the bytes used from a retired hinted block: charged to
+// GetTotalAllocatedBytes, used to counter 4, allocated_since_last_gc (through
+// arena_block_alloc_pending, added at the next GC) and the allocation tick.
+// Uses only atomics, because the reuse-mode close runs without
+// more_space_lock_soh. The tick is not fired while a GC (or the oracle) has
+// the EE suspended; the amount carries over to the next block.
+void gc_heap::arena_account_block (size_t charged, size_t used, uint8_t* block)
+{
+    Interlocked::ExchangeAdd64 (&arena_unlocked_alloc_bytes, (int64_t)charged);
+    if (used == 0)
+    {
+        return;
+    }
+
+    arena_count (arena_cnt_bytes_allocated, (int64_t)used);
+    Interlocked::ExchangeAdd64 (&arena_block_alloc_pending, (int64_t)used);
+
+#ifdef FEATURE_EVENT_TRACE
+    int64_t running = Interlocked::ExchangeAdd64 (&arena_block_etw_running, (int64_t)used) + (int64_t)used;
+    if ((running > (int64_t)etw_allocation_tick) && !gc_started &&
+        (Interlocked::CompareExchange (&arena_block_etw_running, (int64_t)0, running) == running))
+    {
+        fire_etw_allocation_event ((size_t)running, 0, block, Align (min_obj_size));
+    }
+#else
+    UNREFERENCED_PARAMETER(block);
+#endif //FEATURE_EVENT_TRACE
+}
+
+// Keeps arena_busy_count in step with whether this state is idle (closed with
+// no cached region). Called by the owning thread after it changes the state
+// (possibly without more_space_lock_soh) or by the GC with the EE suspended.
+void gc_heap::arena_update_busy (arena_state* arena)
+{
+    bool busy = (arena->state != arena_closed) || (arena->cached != nullptr);
+    if (busy != arena->busy)
+    {
+        arena->busy = busy;
+        if (busy)
+        {
+            Interlocked::Increment (&arena_busy_count);
+        }
+        else
+        {
+            Interlocked::Decrement (&arena_busy_count);
+        }
+    }
 }
 
 // Called on the owning thread in cooperative mode.
@@ -6124,6 +6252,7 @@ void gc_heap::arena_exit (alloc_context* acontext)
         assert (!arena->diverting);
         arena_reset_scope (arena, acontext);
         arena->state = arena_closed;
+        arena_update_busy (arena);
         arena_count (arena_cnt_scopes_closed, 1);
         return;
     }
@@ -6144,6 +6273,7 @@ void gc_heap::arena_exit (alloc_context* acontext)
     {
         folded_p = arena_exit_locked (arena, acontext, arena_reuse_p);
     }
+    arena_update_busy (arena);
 
     // After the oracle has restarted the EE, never under its suspension.
     if (folded_p)
@@ -6173,7 +6303,7 @@ bool gc_heap::arena_exit_locked (arena_state* arena, alloc_context* acontext, bo
     else if (arena->state == arena_active)
     {
         // The context holds the arena quantum, or nothing if a GC retired it.
-        arena_fix_context (acontext, TRUE, FALSE);
+        arena_fix_context (arena, acontext, TRUE, FALSE);
         size_t folded = arena_fold (arena, false);
         arena_count (arena_cnt_regions_folded_exit, (int64_t)folded);
         folded_p = true;
@@ -6214,7 +6344,7 @@ void gc_heap::arena_reset_scope (arena_state* arena, alloc_context* acontext)
     uint8_t* handed_end = (head != nullptr) ? heap_segment_allocated (head) : nullptr;
 
     uint8_t* point = acontext->alloc_ptr;
-    if (point != 0)
+    if ((point != 0) && !arena_retire_block (arena, acontext, false))
     {
         // Like retire_allocation_context, but the total it corrects is the one
         // that may change without more_space_lock_soh.
@@ -6245,27 +6375,33 @@ void gc_heap::arena_reset_scope (arena_state* arena, alloc_context* acontext)
 
         // Arena regions keep every brick at -1 (see arena_get_new_region), but
         // a find_object on one of the scope's objects (GetContainingObject, an
-        // interior lookup) writes real entries for the part it walked. Those
-        // would point into the old objects; reset them. Every object ever
-        // allocated in the region ended below heap_segment_used + plug_skew.
-        uint8_t* brick_limit = min (heap_segment_used (head) + plug_skew, heap_segment_reserved (head));
-        if (brick_limit > heap_segment_mem (head))
+        // interior lookup) writes real entries for the objects it walked. Those
+        // would point into the old objects; reset them. Every object the scope
+        // allocated in this region lies below objects_end (allocated only
+        // moves back over unused quanta, never over objects, and the bricks of
+        // earlier scopes were reset by their own close).
+        if (objects_end > heap_segment_mem (head))
         {
-            size_t end_brick = brick_of (brick_limit - 1);
+            size_t end_brick = brick_of (objects_end - 1);
             for (size_t b = brick_of (heap_segment_mem (head)); b <= end_brick; b++)
             {
                 set_brick (b, -1);
             }
         }
 
-        // Everything at or above heap_segment_used is zero. If nothing above
-        // the last quantum handed out was dirty before the scope (used <=
-        // handed_end), the only dirty bytes now are the scope's objects, so the
-        // next hand-out has to clear only those.
-        if (heap_segment_used (head) <= handed_end)
+        // Everything at or above heap_segment_used is zero. Below it, only the
+        // scope's objects [mem, objects_end) and whatever was dirty above the
+        // last quantum handed out ([handed_end - plug_skew, used): a region
+        // from the free list arrives dirty up to a high used) can be non-zero;
+        // every quantum was cleared when it was handed out. Clearing the
+        // second part once lets used drop to the end of the objects, so the
+        // next scopes clear only what the earlier ones dirtied.
+        uint8_t* zero_from = (handed_end != nullptr) ? (handed_end - plug_skew) : heap_segment_mem (head);
+        if (heap_segment_used (head) > zero_from)
         {
-            heap_segment_used (head) = objects_end;
+            memclr (zero_from, (size_t)(heap_segment_used (head) - zero_from));
         }
+        heap_segment_used (head) = max (objects_end, heap_segment_mem (head));
         heap_segment_allocated (head) = heap_segment_mem (head);
 
         arena->cached = head;
@@ -6311,7 +6447,7 @@ void gc_heap::arena_thread_detach (alloc_context* acontext)
         {
             // The EE has already counted the unused part of the thread's
             // context as not allocated, so this trims it without retiring it.
-            if (acontext->alloc_ptr != 0)
+            if ((acontext->alloc_ptr != 0) && !arena_retire_block (arena, acontext, true))
             {
                 arena_trim_quantum (acontext->alloc_ptr, acontext->alloc_limit);
                 acontext->alloc_ptr = 0;
@@ -6344,6 +6480,8 @@ void gc_heap::arena_thread_detach (alloc_context* acontext)
         arena_release_region (arena->cached);
         arena->cached = nullptr;
     }
+    arena_update_busy (arena);
+    assert (!arena->busy);
     if (arena->prev_open != nullptr)
     {
         arena->prev_open->next_open = arena->next_open;
@@ -6387,7 +6525,8 @@ void gc_heap::arena_trim_quantum (uint8_t* point, uint8_t* limit)
     }
 }
 
-void gc_heap::arena_fix_context (alloc_context* acontext, BOOL for_gc_p, BOOL record_ac_p)
+// arena is the state whose quantum the context holds (the owner's arena).
+void gc_heap::arena_fix_context (arena_state* arena, alloc_context* acontext, BOOL for_gc_p, BOOL record_ac_p)
 {
     uint8_t* point = acontext->alloc_ptr;
     if (point == 0)
@@ -6404,12 +6543,19 @@ void gc_heap::arena_fix_context (alloc_context* acontext, BOOL for_gc_p, BOOL re
         return;
     }
 
-    arena_trim_quantum (point, acontext->alloc_limit);
-
     if (record_ac_p)
     {
         alloc_contexts_used++;
     }
+
+    // A hinted block was not charged to total_alloc_bytes_soh when it was
+    // handed out; it is charged by what was used instead.
+    if (arena_retire_block (arena, acontext, false))
+    {
+        return;
+    }
+
+    arena_trim_quantum (point, acontext->alloc_limit);
     retire_allocation_context (acontext);
 }
 
@@ -6417,12 +6563,15 @@ void gc_heap::arena_fix_context (alloc_context* acontext, BOOL for_gc_p, BOOL re
 // Returns true if the context was an arena context and has been fixed.
 bool gc_heap::arena_fix_thread_context (alloc_context* acontext, BOOL for_gc_p)
 {
-    if ((arena_open_list == nullptr) || (acontext->alloc_ptr == 0) || !arena_region_p (acontext->alloc_ptr))
+    if (!arena_any_busy_p() || (acontext->alloc_ptr == 0) || !arena_region_p (acontext->alloc_ptr))
     {
         return false;
     }
 
-    arena_fix_context (acontext, for_gc_p, TRUE);
+    // Only the owner's context points into its arena's regions.
+    arena_state* arena = (arena_state*)acontext->gc_reserved_1;
+    assert (arena != nullptr);
+    arena_fix_context (arena, acontext, for_gc_p, TRUE);
     return true;
 }
 
@@ -6446,7 +6595,7 @@ void gc_heap::arena_fix_saved_contexts (BOOL for_gc_p)
 
         if (arena_region_p (saved.alloc_ptr))
         {
-            arena_fix_context (&saved, for_gc_p, TRUE);
+            arena_fix_context (arena, &saved, for_gc_p, TRUE);
         }
         else
         {
@@ -6482,7 +6631,10 @@ void gc_heap::arena_repair_saved_contexts (BOOL repair_p)
         }
         else
         {
-            retire_allocation_context (&saved);
+            if (!arena_retire_block (arena, &saved, false))
+            {
+                retire_allocation_context (&saved);
+            }
             arena->owner->alloc_bytes += saved.alloc_bytes;
             arena->saved_alloc_ptr = 0;
             arena->saved_alloc_limit = 0;
@@ -6545,6 +6697,11 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
     size_t padded_size = size + pad;
     size_t quantum = max (allocation_quantum, arena_quantum);
 
+    // The hinted block is used up (or too small for this object): retire it,
+    // which charges what was used and gives the unused tail back to the
+    // region, so the quantum below starts where the block's objects end.
+    arena_retire_block (arena, acontext, false);
+
     if (settings.pause_mode != pause_no_gc)
     {
         heap_segment* region = arena->tail;
@@ -6589,7 +6746,7 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
                 }
 
                 // The region is full: retire the context's tail into it and move on.
-                arena_fix_context (acontext, TRUE, FALSE);
+                arena_fix_context (arena, acontext, TRUE, FALSE);
             }
 
             if ((arena->bytes + padded_size) > arena_max_size)
@@ -6611,7 +6768,7 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
     // (references from folded objects promoted later to newer arena objects
     // would have no cards). The fold makes the arena's objects gen0 objects
     // with no cards, so the contract must hold here as it does at close.
-    arena_fix_context (acontext, TRUE, FALSE);
+    arena_fix_context (arena, acontext, TRUE, FALSE);
 
     bool verifying_p = arena_verify_close_p;
     if (verifying_p)
@@ -6776,14 +6933,17 @@ void gc_heap::arena_on_gc_start()
 
     for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
     {
-        if (full_gc_p && (arena->cached != nullptr))
+        // An idle cached region (reuse mode) is empty. A blocking gen2 GC
+        // gives it back to the free list, and so does any GC when its thread
+        // has not entered a scope since the previous GC.
+        if ((arena->cached != nullptr) && (full_gc_p || !arena->entered_since_gc))
         {
-            // An idle cached region (reuse mode) is empty; a blocking gen2 GC
-            // gives it back to the free list.
             assert (heap_segment_allocated (arena->cached) == heap_segment_mem (arena->cached));
             arena_release_region (arena->cached);
             arena->cached = nullptr;
+            arena_update_busy (arena);
         }
+        arena->entered_since_gc = false;
 
         if (arena->state != arena_active)
         {
@@ -6822,7 +6982,7 @@ void gc_heap::arena_on_gc_start()
 // become gen0 when their scope closes.
 bool gc_heap::arena_rejuvenate_handles_p()
 {
-    return ((arena_open_list != nullptr) && arena_left_in_place_p);
+    return (arena_any_busy_p() && arena_left_in_place_p);
 }
 
 // Visits every reference held by objects in open arenas that were left in
@@ -7180,15 +7340,38 @@ void gc_heap::arena_pace_gen0()
 // region without the lock; a concurrent reader may then see that one region as
 // the head or not and read its allocated mid-update, which only makes the
 // reported size approximate (heap_segment structures are never freed). A cached
-// idle region is empty and adds nothing.
+// idle region is empty and adds nothing. The region the owner allocates in
+// is counted up to the owner's allocation pointer, not to its allocated (which
+// is the end of the quantum or hinted block handed out); the pointer is read
+// without synchronization, so this too is approximate.
 size_t gc_heap::arena_open_used_bytes()
 {
+    if (!arena_any_busy_p())
+    {
+        return 0;
+    }
+
     size_t used = 0;
     for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
     {
+        if (arena->state != arena_active)
+        {
+            continue;
+        }
+
+        // While a finalizable allocation is diverted the arena quantum is parked.
+        uint8_t* point = arena->diverting ? arena->saved_alloc_ptr : VolatileLoadWithoutBarrier (&arena->owner->alloc_ptr);
         for (heap_segment* region = arena->head; region != nullptr; region = heap_segment_next (region))
         {
-            used += heap_segment_allocated (region) - heap_segment_mem (region);
+            uint8_t* mem = heap_segment_mem (region);
+            uint8_t* end = heap_segment_allocated (region);
+            if ((point >= mem) && (point < end))
+            {
+                // The context's quantum is always the last one handed out
+                // in its region, so nothing above the pointer is allocated.
+                end = point;
+            }
+            used += end - mem;
         }
     }
     return used;
@@ -7198,6 +7381,11 @@ size_t gc_heap::arena_open_used_bytes()
 // so that committed-bytes verification still balances. EE suspended.
 void gc_heap::arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes)
 {
+    if (!arena_any_busy_p())
+    {
+        return;
+    }
+
     for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
     {
         accumulate_committed_bytes (arena->head, committed_bytes, mark_array_committed_bytes);

@@ -1016,12 +1016,18 @@ extern "C" INT64 QCALLTYPE GCInterface_GetTotalAllocatedBytesPrecise(QCallExcept
 
     allocated = GCHeapUtilities::GetGCHeap()->GetTotalAllocatedBytes() - Thread::dead_threads_non_alloc_bytes;
 
+    bool arenaScopes = GCHeapUtilities::IsArenaScopeSupported();
     for (Thread *pThread = ThreadStore::GetThreadList(NULL); pThread; pThread = ThreadStore::GetThreadList(pThread))
     {
         gc_alloc_context* ac = pThread->GetAllocContext();
         if (ac != nullptr)
         {
             allocated -= ac->alloc_limit - ac->alloc_ptr;
+            if (arenaScopes)
+            {
+                // An arena size-hint block is not in the total until it is retired.
+                allocated += GCHeapUtilities::GetGCHeap()->GetArenaCounter(ac, GC_ARENA_UNCHARGED_BYTES);
+            }
         }
     }
 
