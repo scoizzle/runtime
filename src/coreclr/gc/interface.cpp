@@ -2052,7 +2052,12 @@ uint64_t GCHeap::GetTotalAllocatedBytes()
     }
     return total_alloc_bytes;
 #else
-    return (pGenGCHeap->total_alloc_bytes_soh +  pGenGCHeap->total_alloc_bytes_uoh);
+    uint64_t total_alloc_bytes = pGenGCHeap->total_alloc_bytes_soh + pGenGCHeap->total_alloc_bytes_uoh;
+#ifdef ARENA_SCOPES
+    // Arena blocks handed out or retired without more_space_lock_soh.
+    total_alloc_bytes += (uint64_t)Interlocked::ExchangeAdd64 (&gc_heap::arena_unlocked_alloc_bytes, (int64_t)0);
+#endif //ARENA_SCOPES
+    return total_alloc_bytes;
 #endif //MULTIPLE_HEAPS
 }
 
@@ -2821,14 +2826,15 @@ int GCHeap::RefreshMemoryLimit()
 static int64_t volatile s_arenaInertEnters = 0;
 #endif //!ARENA_SCOPES
 
-bool GCHeap::EnterArenaScope(gc_alloc_context* acontext)
+bool GCHeap::EnterArenaScope(gc_alloc_context* acontext, size_t sizeHint)
 {
 #ifdef ARENA_SCOPES
-    return gc_heap::arena_enter (static_cast<alloc_context*>(acontext));
+    return gc_heap::arena_enter (static_cast<alloc_context*>(acontext), sizeHint);
 #else
     // Server GC uses gc_reserved_1 as the allocation heap pointer, and segments
     // have no regions to route into, so arena scopes are always inert here.
     (void)acontext;
+    (void)sizeHint;
     Interlocked::ExchangeAdd64(&s_arenaInertEnters, (int64_t)1);
     return false;
 #endif //ARENA_SCOPES

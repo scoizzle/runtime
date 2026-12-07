@@ -717,6 +717,11 @@ extern "C" int QCALLTYPE GCInterface_EndNoGCRegion(QCallExceptionStatus* qcallEr
 
 extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcallError)
 {
+    return GCInterface_EnterArenaScopeSized(0, qcallError);
+}
+
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeSized(SIZE_T sizeHint, QCallExceptionStatus* qcallError)
+{
     QCALL_CONTRACT;
 
     BOOL retVal = FALSE;
@@ -728,7 +733,7 @@ extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcal
     ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
     if (GCHeapUtilities::IsArenaScopeSupported())
     {
-        retVal = GCHeapUtilities::GetGCHeap()->EnterArenaScope(&pEEAllocContext->m_GCAllocContext) ? TRUE : FALSE;
+        retVal = GCHeapUtilities::GetGCHeap()->EnterArenaScope(&pEEAllocContext->m_GCAllocContext, (size_t)sizeHint) ? TRUE : FALSE;
     }
     pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
 

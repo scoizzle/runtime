@@ -105,6 +105,12 @@ namespace System
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static safe partial bool _EnterArenaScope();
 
+        // sizeHint: bytes the scope is expected to allocate; the GC reserves them at entry (0 = no hint).
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_EnterArenaScopeSized")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static safe partial bool _EnterArenaScopeSized(nuint sizeHint);
+
         [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_ExitArenaScope")]
         internal static safe partial void _ExitArenaScope();

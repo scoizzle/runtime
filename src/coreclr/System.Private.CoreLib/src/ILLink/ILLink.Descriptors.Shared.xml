@@ -7,6 +7,7 @@
       <method name="_RefreshMemoryLimit" />
       <!-- Arena scope prototype methods are invoked by reflection from the experimental GC tests. -->
       <method name="_EnterArenaScope" />
+      <method name="_EnterArenaScopeSized" />
       <method name="_ExitArenaScope" />
       <method name="_GetArenaCounter" />
     </type>

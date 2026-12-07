@@ -11,6 +11,9 @@ namespace System.Runtime
 
         internal static ArenaScope Open() => new ArenaScope(GC._EnterArenaScope());
 
+        // sizeHint: bytes the scope is expected to allocate (0 = no hint).
+        internal static ArenaScope Open(nuint sizeHint) => new ArenaScope(GC._EnterArenaScopeSized(sizeHint));
+
         internal bool IsActive => _owns;
 
         public void Dispose() { if (_owns) GC._ExitArenaScope(); }
