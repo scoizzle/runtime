@@ -1111,13 +1111,21 @@ namespace
                 break;
             }
 
-            fprintf(stderr, "ARENA ESCAPE close=%llu thread=%u kind=%s obj=%s holder=%s%s\n",
+            // One write per line (stderr is unbuffered and fprintf may split
+            // a line into several writes that other threads' lines interleave).
+            SString line;
+            line.Printf("ARENA ESCAPE close=%llu thread=%u kind=%s obj=%s holder=%s%s\n",
                 (unsigned long long)e->close, (unsigned)threadId, kind,
                 obj.GetUTF8(), holder.GetUTF8(), more.GetUTF8());
+            const UTF8* text = line.GetUTF8();
+            fwrite(text, 1, strlen(text), stderr);
         }
         if (dropped > 0)
         {
-            fprintf(stderr, "ARENA ESCAPE-DROPPED thread=%u count=%d\n", (unsigned)threadId, dropped);
+            SString line;
+            line.Printf("ARENA ESCAPE-DROPPED thread=%u count=%d\n", (unsigned)threadId, dropped);
+            const UTF8* text = line.GetUTF8();
+            fwrite(text, 1, strlen(text), stderr);
         }
         fflush(stderr);
     }
