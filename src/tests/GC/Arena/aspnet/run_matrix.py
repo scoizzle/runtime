@@ -71,7 +71,7 @@ HEAVY_CONFIGS = {
     "S5u": ("arena", dict(WKS, **UX), ["/heavy-sync-scoped", "/heavy-json-scoped"], [64], {"isServerGC": False, "concurrent": False}),
 }
 HEAVY_DEFAULT = "S1,S2,S3,S4,S5,S6,S6g"
-HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped"]
+HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]
 
 
 class Lock:
