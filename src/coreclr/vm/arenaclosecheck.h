@@ -9,6 +9,14 @@
 
 struct gc_alloc_context;
 
+// GC_ARENA_CLOSE_* bits beyond gcinterface.h's (counted by the GC in counters
+// 58 and 59; also defined in gc/gcpriv.h): the site frame cache cleared every
+// stack hit without the precise walk, and the walk filled a site cache entry.
+#ifndef GC_ARENA_CLOSE_SITE_CACHED
+#define GC_ARENA_CLOSE_SITE_CACHED    0x20
+#define GC_ARENA_CLOSE_SITE_FILLED    0x40
+#endif
+
 class ArenaCloseCheck
 {
 public:

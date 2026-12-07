@@ -1750,8 +1750,20 @@ enum arena_counter_id
     arena_cnt_trace_close_regions = 55,
     arena_cnt_trace_multi_region_closes = 56,
     arena_cnt_trace_multi_region_escaped = 57,
-    arena_cnt_count = 58
+    // Safe reset close check, site frame cache (vm/arenaclosecheck.cpp):
+    // closes whose stack hits the cache cleared without the precise walk
+    // (also counted in 48 and 49), and walks that filled a cache entry.
+    arena_cnt_check_site_cached = 58,
+    arena_cnt_check_site_fills = 59,
+    arena_cnt_count = 60
 };
+
+// GC_ARENA_CLOSE_* bits beyond gcinterface.h's (also defined in
+// vm/arenaclosecheck.h): counted in counters 58 and 59.
+#ifndef GC_ARENA_CLOSE_SITE_CACHED
+#define GC_ARENA_CLOSE_SITE_CACHED    0x20
+#define GC_ARENA_CLOSE_SITE_FILLED    0x40
+#endif
 
 // Kinds of violation the counting oracle records (counters 38 to 41).
 enum arena_violation_kind

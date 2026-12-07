@@ -157,7 +157,8 @@ public:
     INT_CONFIG   (GCArenaQuantum,            "GCArenaQuantum",            NULL,                                0x8000,             "Minimum allocation quantum, in bytes, an arena hands to a thread's allocation context") \
     BOOL_CONFIG  (GCArenaReuseAtClose,       "GCArenaReuseAtClose",       NULL,                                false,              "Resets a closing arena scope's region and reuses it for the thread's next scope (unsafe; needs GCArenaUnsafeNoBarrier)") \
     INT_CONFIG   (GCArenaEscapeTrace,        "GCArenaEscapeTrace",        NULL,                                0,                  "Arena safe reset diagnostics: any nonzero value counts the regions of closing scopes (counters 55 to 57); with 1 the EE also prints the first escaping store of each region, with 2 every escaping store (ARENA STORE-ESCAPE lines)") \
-    BOOL_CONFIG  (GCArenaSafeReset,          "GCArenaSafeReset",          NULL,                                false,              "Resets a closing reuse-mode scope only when no escape was detected, folds it otherwise (needs GCArenaReuseAtClose)")
+    BOOL_CONFIG  (GCArenaSafeReset,          "GCArenaSafeReset",          NULL,                                false,              "Resets a closing reuse-mode scope only when no escape was detected, folds it otherwise (needs GCArenaReuseAtClose)") \
+    BOOL_CONFIG  (GCArenaCheckSiteCache,     "GCArenaCheckSiteCache",     NULL,                                true,               "Safe reset close check: clears stack hits that lie on words of the exit call's frame known dead at that call site without the precise walk (read by the EE, vm/arenaclosecheck.cpp)")
 
 // This class is responsible for retreiving configuration information
 // for how the GC should operate.

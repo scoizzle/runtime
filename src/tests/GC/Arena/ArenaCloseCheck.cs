@@ -12,7 +12,18 @@
 // 47 closes the check folded, 48 closes with a conservative stack hit, 49 of
 // those cleared by the precise walk (reset), 50 closes folded by a root outside
 // the stack frames, 51 closes the per-site back-off skipped (folded), 52 misses
-// found by the oracle (DOTNET_GCArenaVerifyClose), 54 nanoseconds in the check.
+// found by the oracle (DOTNET_GCArenaVerifyClose), 54 nanoseconds in the check,
+// 58 closes whose stack hits the site frame cache cleared without the precise
+// walk (DOTNET_GCArenaCheckSiteCache, on by default), 59 cache fills.
+//
+// The site-* sub-tests stress that cache: the exit call site is always the
+// same (GC._ExitArenaScope), reached from openers with different frame shapes
+// (optimized, unoptimized, recursion depths), from many threads, while the
+// openers tier up, with a scope reference smeared over the stack where the
+// exit frame's never-written words lie, and with scope objects that stay live
+// across the exit in the opener (a stack slot, a callee-saved register the
+// exit frame saves, an out parameter): those must fold even when the cache
+// already cleared hits at the same site.
 //
 // Each sub-test runs on its own thread, so the per-thread back-off table starts
 // empty. Scope bodies are [MethodImpl(MethodImplOptions.NoInlining)] methods
@@ -93,8 +104,11 @@ internal static class Program
     private const int SkippedChecks = 51;
     private const int Misses = 52;
     private const int CheckNanos = 54;
+    private const int SiteCached = 58;
+    private const int SiteFills = 59;
 
     private static bool s_verify;
+    private static bool s_siteCache;
     private static string s_test = "";
 
     private static long C(int id) => s_getCounter(id);
@@ -138,6 +152,7 @@ internal static class Program
         }
         string verifyText = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose");
         s_verify = (verifyText == "1" || verifyText == "2");
+        s_siteCache = Environment.GetEnvironmentVariable("DOTNET_GCArenaCheckSiteCache") != "0";
 
         (string Name, Action Body)[] tests =
         {
@@ -150,6 +165,9 @@ internal static class Program
             ("opener-aggopt", TestOpenerAggOpt),
             ("backoff", TestBackoff),
             ("threads", TestThreads),
+            ("site-cache", TestSiteCache),
+            ("site-threads", TestSiteThreads),
+            ("site-tier", TestSiteTier),
         };
 
         int run = 0;
@@ -183,7 +201,7 @@ internal static class Program
         }
 
         long closes = C(ScopesClosed);
-        Console.WriteLine($"counters: closes={closes} reset={C(RegionsResetAtClose)} checkFolds={C(CheckFolds)} stackHits={C(StackHits)} cleared={C(StackCleared)} rootFolds={C(RootFolds)} skipped={C(SkippedChecks)} misses={C(Misses)} checkNs={C(CheckNanos)}");
+        Console.WriteLine($"counters: closes={closes} reset={C(RegionsResetAtClose)} checkFolds={C(CheckFolds)} stackHits={C(StackHits)} cleared={C(StackCleared)} rootFolds={C(RootFolds)} skipped={C(SkippedChecks)} misses={C(Misses)} checkNs={C(CheckNanos)} siteCached={C(SiteCached)} siteFills={C(SiteFills)}");
         Console.WriteLine("PASS tests=" + run);
         return 100;
     }
@@ -220,7 +238,7 @@ internal static class Program
     {
         // Escaped: closes folded because escape tracking recorded an escape
         // (counter 42; the close check does not run for them).
-        public long Reset, Folds, Hits, Cleared, Roots, Skipped, Escaped;
+        public long Reset, Folds, Hits, Cleared, Roots, Skipped, Escaped, Cached, Fills;
 
         public static Snapshot Take() => new Snapshot
         {
@@ -231,6 +249,8 @@ internal static class Program
             Roots = C(RootFolds),
             Skipped = C(SkippedChecks),
             Escaped = C(EscapedCloses),
+            Cached = C(SiteCached),
+            Fills = C(SiteFills),
         };
 
         public Snapshot Since(Snapshot before) => new Snapshot
@@ -242,10 +262,12 @@ internal static class Program
             Roots = Roots - before.Roots,
             Skipped = Skipped - before.Skipped,
             Escaped = Escaped - before.Escaped,
+            Cached = Cached - before.Cached,
+            Fills = Fills - before.Fills,
         };
 
         public override string ToString() =>
-            $"reset={Reset} folds={Folds} stackHits={Hits} cleared={Cleared} rootFolds={Roots} skipped={Skipped} escaped={Escaped}";
+            $"reset={Reset} folds={Folds} stackHits={Hits} cleared={Cleared} rootFolds={Roots} skipped={Skipped} escaped={Escaped} siteCached={Cached} siteFills={Fills}";
     }
 
     // ---------------------------------------------------------------------
@@ -344,6 +366,7 @@ internal static class Program
         _ = NoOptOpener(5);
         _ = AggOptOpener(5);
         try { _ = ThrowOpener(5, false); } catch (ScopeException) { }
+        SiteWarmup();
         // A thread that does what every sub-test thread does before its body,
         // so the thread statics a new thread touches get their indices first.
         RunOnThread(() => { CleanScope(7, 100); _ = Snapshot.Take().Since(Snapshot.Take()).ToString(); });
@@ -678,6 +701,342 @@ internal static class Program
             {
                 state.FirstFailure = e.Message;
             }
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // Site frame cache.
+
+    // 32 references in one local: forced to the stack (passed by ref), so a
+    // call to Smear writes a scope reference over every word of a 256-byte
+    // window below its caller, where the exit call's frames go next.
+    private struct Refs32
+    {
+        public Node R00, R01, R02, R03, R04, R05, R06, R07, R08, R09, R10, R11, R12, R13, R14, R15;
+        public Node R16, R17, R18, R19, R20, R21, R22, R23, R24, R25, R26, R27, R28, R29, R30, R31;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long Touch(ref Refs32 r) => r.R00.Value + r.R31.Value;
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static long Smear(Node n)
+    {
+        Refs32 r;
+        r.R00 = n; r.R01 = n; r.R02 = n; r.R03 = n; r.R04 = n; r.R05 = n; r.R06 = n; r.R07 = n;
+        r.R08 = n; r.R09 = n; r.R10 = n; r.R11 = n; r.R12 = n; r.R13 = n; r.R14 = n; r.R15 = n;
+        r.R16 = n; r.R17 = n; r.R18 = n; r.R19 = n; r.R20 = n; r.R21 = n; r.R22 = n; r.R23 = n;
+        r.R24 = n; r.R25 = n; r.R26 = n; r.R27 = n; r.R28 = n; r.R29 = n; r.R30 = n; r.R31 = n;
+        return Touch(ref r);
+    }
+
+    // Keeps nothing: the scope reference is only left behind on the stack.
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static long SmearClean(long seed)
+    {
+        bool entered = s_enter();
+        long sum = Smear(MakeChain(seed, 2)) + Graph(seed, 50);
+        if (entered)
+        {
+            s_exit();
+        }
+        return sum;
+    }
+
+    // The chain stays live across the exit (in a callee-saved register or a
+    // stack slot of this frame).
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static Node SmearKeep(long seed)
+    {
+        bool entered = s_enter();
+        Node kept = MakeChain(seed, 3);
+        Smear(kept);
+        if (entered)
+        {
+            s_exit();
+        }
+        return kept;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void SmearOut(long seed, out Node result)
+    {
+        bool entered = s_enter();
+        result = MakeChain(seed, 3);
+        Smear(result);
+        if (entered)
+        {
+            s_exit();
+        }
+    }
+
+    // Unoptimized: the chain lives in a reported stack slot of this frame.
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
+    private static Node SmearKeepNoOpt(long seed)
+    {
+        bool entered = s_enter();
+        Node kept = MakeChain(seed, 3);
+        Smear(kept);
+        if (entered)
+        {
+            s_exit();
+        }
+        return kept;
+    }
+
+    // Changes the call depth (and so where the exit frame lies) by depth frames.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static T AtDepth<T>(int depth, Func<T> body)
+    {
+        if (depth <= 0)
+        {
+            return body();
+        }
+        T result = AtDepth(depth - 1, body);
+        GC.KeepAlive(body);
+        return result;
+    }
+
+    private static void SiteWarmup()
+    {
+        _ = SmearClean(5);
+        _ = SmearKeep(5);
+        SmearOut(5, out Node unused);
+        GC.KeepAlive(unused);
+        _ = SmearKeepNoOpt(5);
+        _ = AtDepth(3, () => SmearClean(5));
+    }
+
+    private static void TestSiteCache()
+    {
+        const int Rounds = 200;
+        CleanScope(7, 100);
+        long expected = SmearClean(11);
+
+        var before = Snapshot.Take();
+        for (int i = 0; i < Rounds; i++)
+        {
+            Check(SmearClean(11) == expected, "smear clean result");
+        }
+        var d = Snapshot.Take().Since(before);
+        Console.WriteLine($"  site-cache: {Rounds} clean closes with smeared stacks: {d}");
+        Check(d.Reset == Rounds && d.Folds == 0, $"clean closes did not all reset; {d}");
+        Check(d.Hits > 0, $"the smear left no stack hit at the exit (the test does not exercise the cache); {d}");
+        if (s_siteCache)
+        {
+            Check(d.Cached > 0, $"the site frame cache cleared no hit (counter 58); {d}");
+            Check(d.Fills <= 4, $"the site frame cache filled {d.Fills} times for one site on one thread; {d}");
+        }
+        else
+        {
+            Check(d.Cached == 0 && d.Fills == 0, $"the site frame cache ran while switched off; {d}");
+        }
+        Check(d.Cleared == d.Hits, $"a hit of a clean close was not cleared; {d}");
+
+        // The cache is warm for the exit site: closes that keep a scope object
+        // live across the same exit call must still fold, every time. A clean
+        // close follows each keeping one, so no back-off site (exit return
+        // address and depth) that a clean close may share sees three folds in
+        // a row and skips a clean close's check.
+        var kept = new List<(Node Node, long Seed)>();
+        Node outNode = null;
+        before = Snapshot.Take();
+        int keeps = 0;
+        for (int i = 0; i < 90; i++)
+        {
+            long seed = 20000 + i * 10;
+            var b = Snapshot.Take();
+            switch (i % 6)
+            {
+                case 0: kept.Add((SmearKeep(seed), seed)); keeps++; break;
+                case 2: SmearOut(seed, out outNode); kept.Add((outNode, seed)); keeps++; break;
+                case 4: kept.Add((SmearKeepNoOpt(seed), seed)); keeps++; break;
+                default: Check(SmearClean(11) == expected, "smear clean result"); break;
+            }
+            var e = Snapshot.Take().Since(b);
+            if ((i % 2) == 0)
+            {
+                Check(e.Reset == 0 && e.Folds == 1, $"close {i} kept a scope object live across the exit but did not fold; {e}");
+            }
+            else
+            {
+                Check(e.Reset == 1 && e.Folds == 0, $"clean close {i} did not reset; {e}");
+            }
+        }
+        d = Snapshot.Take().Since(before);
+        Console.WriteLine($"  site-cache: {keeps} keeping closes among 90 after the cache was warm: {d}");
+        Churn(20000);
+        for (int k = 0; k < kept.Count; k++)
+        {
+            Check(ChainIntact(kept[k].Node, kept[k].Seed, 3), $"kept object {k} (seed {kept[k].Seed}) was corrupted");
+        }
+    }
+
+    private sealed class SiteState
+    {
+        public int Failures;
+        public string FirstFailure;
+        public long Kept;
+        public long Clean;
+    }
+
+    private static void TestSiteThreads()
+    {
+        const int Threads = 8;
+        const int Scopes = 1500;
+        var state = new SiteState();
+        var before = Snapshot.Take();
+        var threads = new Thread[Threads];
+        for (int t = 0; t < Threads; t++)
+        {
+            int id = t;
+            threads[t] = new Thread(() => SiteThreadsBody(id, Scopes, state));
+            threads[t].Start();
+        }
+        foreach (Thread t in threads)
+        {
+            t.Join();
+        }
+        var d = Snapshot.Take().Since(before);
+        Console.WriteLine($"  site-threads: {Threads}x{Scopes} closes from frames of different shapes and depths, kept={state.Kept}: {d}");
+        Check(state.Failures == 0, $"{state.Failures} failures; first: {state.FirstFailure}");
+        Check(state.Kept > 0 && d.Reset > 0, $"no keeping or no resetting close; {d}");
+        Check(d.Reset <= state.Clean, $"more resets ({d.Reset}) than clean closes ({state.Clean}): a keeping close was reset; {d}");
+        if (s_siteCache)
+        {
+            Check(d.Cached > 0, $"the site frame cache cleared no hit (counter 58); {d}");
+        }
+    }
+
+    private static void SiteThreadsBody(int id, int scopes, SiteState state)
+    {
+        try
+        {
+            var rnd = new Random(4321 + id);
+            var kept = new List<(Node Node, long Seed)>();
+            long expected = SmearClean(11);
+            long clean = 0;
+            for (int i = 0; i < scopes; i++)
+            {
+                long seed = 1000000 + (id * 100000) + (i * 10);
+                int depth = rnd.Next(0, 12);
+                int kind = rnd.Next(100);
+                if (kind < 4)
+                {
+                    kept.Add((AtDepth(depth, () => SmearKeep(seed)), seed));
+                }
+                else if (kind < 6)
+                {
+                    kept.Add((AtDepth(depth, () => { SmearOut(seed, out Node n); return n; }), seed));
+                }
+                else if (kind < 8)
+                {
+                    kept.Add((AtDepth(depth, () => SmearKeepNoOpt(seed)), seed));
+                }
+                else
+                {
+                    long got = AtDepth(depth, () => SmearClean(11));
+                    clean++;
+                    if (got != expected)
+                    {
+                        throw new TestFailure($"thread {id} scope {i}: clean scope result");
+                    }
+                }
+                if ((i % 400) == 399)
+                {
+                    GC.Collect(i % 3);
+                }
+            }
+            for (int i = 0; i < 20; i++)
+            {
+                CleanScope(id * 1000 + i, 400);
+                clean++;
+            }
+            GC.Collect();
+            for (int k = 0; k < kept.Count; k++)
+            {
+                if (!ChainIntact(kept[k].Node, kept[k].Seed, 3))
+                {
+                    throw new TestFailure($"thread {id}: kept object {k} (seed {kept[k].Seed}) was corrupted");
+                }
+            }
+            Interlocked.Add(ref state.Kept, kept.Count);
+            Interlocked.Add(ref state.Clean, clean);
+        }
+        catch (Exception e)
+        {
+            if (Interlocked.Increment(ref state.Failures) == 1)
+            {
+                state.FirstFailure = e.Message;
+            }
+        }
+    }
+
+    // No AggressiveOptimization: this opener starts at Tier0, where the chain
+    // local stays reported across the exit (every close folds), and is
+    // promoted to Tier1 in the middle of the loop, where the chain is dead at
+    // the exit unless kept (clean closes reset), while the exit site's cache
+    // entry stays warm.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Node TierOpener(long seed, bool keep)
+    {
+        bool entered = s_enter();
+        Node chain = MakeChain(seed, 3);
+        Smear(chain);
+        Node result = keep ? chain : null;
+        if (entered)
+        {
+            s_exit();
+        }
+        return result;
+    }
+
+    private static void TestSiteTier()
+    {
+        CleanScope(7, 100);
+        var kept = new List<(Node Node, long Seed)>();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var before = Snapshot.Take();
+        long cleanCloses = 0, keepCloses = 0, badKeeps = 0;
+        int i = 0;
+        // Long enough for the call counting delay and the background Tier1 JIT.
+        while (((sw.ElapsedMilliseconds < 1500) || (i < 400)) && (sw.ElapsedMilliseconds < 5000))
+        {
+            long seed = 3000000 + i * 10;
+            bool keep = (i % 8) == 0;
+            var b = Snapshot.Take();
+            Node n = TierOpener(seed, keep);
+            var e = Snapshot.Take().Since(b);
+            if (keep)
+            {
+                keepCloses++;
+                if ((e.Folds + e.Escaped) != 1 || e.Reset != 0)
+                {
+                    badKeeps++;
+                }
+                if (kept.Count < 200)
+                {
+                    kept.Add((n, seed));
+                }
+            }
+            else
+            {
+                cleanCloses++;
+            }
+            i++;
+            if ((i % 64) == 0)
+            {
+                Thread.Sleep(1);
+            }
+        }
+        var d = Snapshot.Take().Since(before);
+        Console.WriteLine($"  site-tier: {i} closes over {sw.ElapsedMilliseconds} ms ({keepCloses} keeping): {d}");
+        Check(badKeeps == 0, $"{badKeeps} closes that kept the chain were reset; {d}");
+        Check(d.Reset > 0, $"no clean close reset; {d}");
+        Churn(30000);
+        for (int k = 0; k < kept.Count; k++)
+        {
+            Check(ChainIntact(kept[k].Node, kept[k].Seed, 3), $"kept object {k} (seed {kept[k].Seed}) was corrupted");
         }
     }
 }

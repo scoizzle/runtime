@@ -6517,7 +6517,7 @@ size_t gc_heap::arena_get_close_ranges (alloc_context* acontext, uint8_t** range
 }
 
 // Closes the scope with the outcome of the EE's close check (flags are
-// GC_ARENA_CLOSE_* bits) and records it in counters 47 to 51 and 54.
+// GC_ARENA_CLOSE_* bits) and records it in counters 47 to 51, 54, 58 and 59.
 void gc_heap::arena_exit_checked (alloc_context* acontext, uint32_t flags, uint64_t check_nanos)
 {
     bool fold_p = ((flags & GC_ARENA_CLOSE_FOLD) != 0);
@@ -6540,6 +6540,14 @@ void gc_heap::arena_exit_checked (alloc_context* acontext, uint32_t flags, uint6
     if ((flags & GC_ARENA_CLOSE_SKIPPED) != 0)
     {
         arena_count (arena_cnt_check_skipped, 1);
+    }
+    if ((flags & GC_ARENA_CLOSE_SITE_CACHED) != 0)
+    {
+        arena_count (arena_cnt_check_site_cached, 1);
+    }
+    if ((flags & GC_ARENA_CLOSE_SITE_FILLED) != 0)
+    {
+        arena_count (arena_cnt_check_site_fills, 1);
     }
     arena_count (arena_cnt_check_nanos, (int64_t)check_nanos);
 

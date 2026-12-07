@@ -38,7 +38,7 @@
 // 'ARENA ITER thread=<managed id> iter=<n> violations=<d>' to stderr after its
 // scope closed (so the ARENA ESCAPE lines a thread printed before it belong
 // to that iteration). With DOTNET_GCArenaSafeReset=1 the JSON line also
-// carries the safe reset counters (42 to 54). --fw-parts <list> runs only
+// carries the safe reset counters (42 to 54, 58 and 59). --fw-parts <list> runs only
 // some feature groups of the 'framework' body (see FwParts; diagnostics).
 
 using System;
@@ -1684,13 +1684,13 @@ internal sealed class Run
         _ => "compute-hashonly",
     };
 
-    private const int CounterSlots = 58;
+    private const int CounterSlots = 60;
     private static readonly int[] s_reportedCounters = { 1, 2, 3, 9, 10, 13, 31, 32, 34 };
     // Oracle counters (GCArenaVerifyClose=2 or 3), reported with the survey options.
     private static readonly int[] s_oracleCounters = { 37, 38, 39, 40, 41 };
     // Safe reset counters (DOTNET_GCArenaSafeReset=1), always reported with it.
     private static readonly bool s_safeReset = Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1";
-    private static readonly int[] s_safeCounters = { 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54 };
+    private static readonly int[] s_safeCounters = { 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 58, 59 };
     // Diagnostic counters (DOTNET_GCArenaEscapeTrace set), reported with it.
     private static readonly bool s_trace = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTNET_GCArenaEscapeTrace"));
     private static readonly int[] s_traceCounters = { 55, 56, 57 };
@@ -1729,6 +1729,8 @@ internal sealed class Run
         names[55] = "traceCloseRegions";
         names[56] = "traceMultiRegionCloses";
         names[57] = "traceMultiRegionEscaped";
+        names[58] = "checkSiteCached";
+        names[59] = "checkSiteFills";
         return names;
     }
 

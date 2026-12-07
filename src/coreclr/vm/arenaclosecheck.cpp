@@ -55,14 +55,52 @@
 // folds directly, retrying the check every 2^k-th close (k grows by one per
 // retry that folds again, up to ARENA_BACKOFF_MAX_SHIFT; a retry that resets
 // ends the back-off). Skipping the check only ever folds.
+//
+// Site frame cache (DOTNET_GCArenaCheckSiteCache, on by default): on real
+// requests almost every close has a hit in the frame of the method that holds
+// the exit P/Invoke (an alignment word the method never writes, left over from
+// a deeper call), and step 3 then runs only to find that word unreported. The
+// cache keeps, per thread and per exit call site, which words of that top
+// frame no precise walk can ever report, and clears hits that all lie on such
+// words without walking. Key: the exit call's return address (the code
+// address inside the method that holds the InlinedCallFrame) and, for a frame
+// with a frame register, RBP minus the call-site SP (the frame layout relative
+// to the call-site SP; the JIT keeps SP fixed after the prolog in a method
+// with an inlined P/Invoke, and a localloc needs RBP). Remembered: the frame's
+// size and a bitmap of its words that are neither a slot the frame's GC info
+// reports at that address (all of them, enumerated from the GC info directly,
+// whatever their value: GcEnumObject skips interior slots that point into the
+// stack) nor a slot where the frame saved a caller's callee-saved register
+// (those are reported, if at all, by an older frame, so their liveness
+// depends on the path to the site and they always take the walk). Why such a
+// word stays dead: what the GC info reports at a return address is fixed for
+// the code at that address, the code at that address never changes while the
+// cache can hold it (only code of non-collectible, non-dynamic methods is
+// cached: their code is never freed, so the address can never hold other
+// code; a new tier or a rejit publishes new code at a new address, which is a
+// new key; Tier0 frames still running keep their old code and entry), and the
+// word lies in the top frame where no older frame reports anything but saved
+// registers. A cache hit is therefore exactly the outcome the walk would have
+// had: every hit unreported, no caller register in the scope (all six are
+// saved in this frame, at words never marked dead). Anything else (a hit
+// outside the bitmap, a save slot, another frame, a funclet, a frame that
+// does not save all callee-saved registers, a reported register, dynamic or
+// collectible code) takes the walk, which fills the entry for next time.
+//
+// The scan uses AVX2 (16 words per test) when the CPU has it.
 
 #include "common.h"
 #include "arenaclosecheck.h"
 #include "gcheaputilities.h"
 #include "frames.h"
 #include "stackwalk.h"
+#include "eetwain.h"
 #include <minipal/time.h>
+#include <minipal/cpufeatures.h>
 #include <dlfcn.h>
+#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+#include <immintrin.h>
+#endif
 
 int ArenaCloseCheck::s_enabled = -1;
 
@@ -101,6 +139,56 @@ namespace
 
     PLATFORM_THREAD_LOCAL ArenaSite t_arenaSites[1 << ARENA_SITE_BITS];
 
+    // Site frame cache (see the top of the file).
+    const unsigned ARENA_FRAME_BITS = 4;
+    const size_t ARENA_FRAME_WORDS = 128;   // words of a frame the bitmap covers
+
+    struct ArenaSiteFrame
+    {
+        TADDR ra;           // the exit call's return address; 0 = empty
+        TADDR fpDelta;      // RBP - call-site SP, when hasFP
+        uint32_t words;     // frame words covered, from the call-site SP
+        bool hasFP;
+        uint64_t dead[ARENA_FRAME_WORDS / 64];
+    };
+
+    PLATFORM_THREAD_LOCAL ArenaSiteFrame t_arenaFrames[1 << ARENA_FRAME_BITS];
+
+    int s_siteCache = -1;
+
+    bool SiteCacheEnabled()
+    {
+        LIMITED_METHOD_CONTRACT;
+        int state = s_siteCache;
+        if (state < 0)
+        {
+            static const CLRConfig::ConfigDWORDInfo info = { W("GCArenaCheckSiteCache"), 1, CLRConfig::LookupOptions::Default };
+            state = (CLRConfig::GetConfigValue(info) != 0) ? 1 : 0;
+            s_siteCache = state;
+        }
+        return (state != 0);
+    }
+
+    ArenaSiteFrame* SiteFrameSlot(TADDR ra)
+    {
+        LIMITED_METHOD_CONTRACT;
+        return &t_arenaFrames[(ra * (TADDR)0x9E3779B97F4A7C15ull) >> (64 - ARENA_FRAME_BITS)];
+    }
+
+    int s_avx2 = -1;
+
+    bool UseAvx2()
+    {
+        LIMITED_METHOD_CONTRACT;
+        int state = s_avx2;
+        if (state < 0)
+        {
+            state = ((minipal_getcpufeatures() & XArchIntrinsicConstants_Avx2) != 0) ? 1 : 0;
+            s_avx2 = state;
+        }
+        return (state != 0);
+    }
+
     struct ArenaCheck
     {
         // Ranges are inclusive of their end: an interior pointer just past
@@ -117,8 +205,19 @@ namespace
         size_t nextHit;
         bool uncovered;
         TADDR outerCallerSp;    // caller SP of the outermost managed frame walked
-        int64_t* prof;          // GCArenaCheckLog=3: phase timestamps (roots, scan, walk)
+        int64_t* prof;          // GCArenaCheckLog=3: phase timestamps (roots, scan, walk, ranges)
         size_t outerHits;       // hits cleared above the outermost managed frame (diagnostic)
+
+        // Site frame cache: the exit call site, and the entry the walk fills
+        // (NULL when the cache is off or already holds this site).
+        TADDR scanStart;
+        TADDR stackBase;
+        TADDR ra;
+        TADDR fp;
+        ArenaSiteFrame* fill;
+        bool topSeen;
+        bool filled;
+
         ScanContext sc;
         GCCONTEXT gcctx;
 
@@ -150,10 +249,148 @@ namespace
         }
     }
 
+    // Every slot the top frame's GC info reports, whatever its value.
+    struct ArenaSlotRecord
+    {
+        TADDR sp;
+        TADDR callerSp;
+        TADDR stackLo;
+        TADDR stackHi;
+        uint64_t live[ARENA_FRAME_WORDS / 64];
+        bool offStack;      // a slot outside the thread's stack (a register)
+    };
+
+    void ArenaRecordSlot(LPVOID hCallback, OBJECTREF* pObject, uint32_t flags)
+    {
+        LIMITED_METHOD_CONTRACT;
+        ArenaSlotRecord* rec = (ArenaSlotRecord*)hCallback;
+        TADDR a = (TADDR)pObject;
+        if ((a < rec->stackLo) || (a >= rec->stackHi))
+        {
+            rec->offStack = true;
+            return;
+        }
+        if ((a >= rec->sp) && (a < rec->callerSp))
+        {
+            // A slot not aligned to a word marks both words it touches.
+            size_t first = (a - rec->sp) / sizeof(TADDR);
+            size_t last = (a + sizeof(TADDR) - 1 - rec->sp) / sizeof(TADDR);
+            for (size_t w = first; (w <= last) && (w < ARENA_FRAME_WORDS); w++)
+            {
+                rec->live[w / 64] |= (uint64_t)1 << (w % 64);
+            }
+        }
+    }
+
+    // The walk is at the first managed frame: fill the site's cache entry if
+    // the frame qualifies (see the top of the file). Called before the frame
+    // is reported; reads only.
+    void FillSiteFrame(CrawlFrame* pCF, ArenaCheck* check)
+    {
+        CONTRACTL
+        {
+            NOTHROW;
+            GC_NOTRIGGER;
+            MODE_COOPERATIVE;
+        }
+        CONTRACTL_END;
+
+        PREGDISPLAY pRD = pCF->GetRegisterSet();
+        TADDR sp = GetRegdisplaySP(pRD);
+        if ((sp != check->scanStart) || ((TADDR)GetControlPC(pRD) != check->ra))
+        {
+            return;
+        }
+        if (pCF->IsFunclet() || !pCF->ShouldCrawlframeReportGCReferences() ||
+            pCF->ShouldParentToFuncletUseUnwindTargetLocationForGCReporting())
+        {
+            return;
+        }
+        MethodDesc* pMD = pCF->GetFunction();
+        if ((pMD == NULL) || pMD->IsDynamicMethod() || pMD->GetLoaderAllocator()->IsCollectible() ||
+            ExecutionManager::IsCollectibleMethod(pCF->GetMethodToken()))
+        {
+            return;
+        }
+        TADDR callerSp = pCF->GetCallerSp();
+        if ((callerSp <= sp) || (((callerSp - sp) % sizeof(TADDR)) != 0) || (callerSp > check->stackBase))
+        {
+            return;
+        }
+
+        ArenaSlotRecord rec;
+        rec.sp = sp;
+        rec.callerSp = callerSp;
+        rec.stackLo = check->scanStart;
+        rec.stackHi = check->stackBase;
+        memset(rec.live, 0, sizeof(rec.live));
+        rec.offStack = false;
+
+        // Where this frame saved the caller's callee-saved registers: all six
+        // must be in the frame, and are never dead.
+        T_KNONVOLATILE_CONTEXT_POINTERS* saved = pCF->GetCallerContextPointers();
+        PDWORD64 slots[] = { saved->Rbx, saved->Rbp, saved->R12, saved->R13, saved->R14, saved->R15 };
+        for (PDWORD64 slot : slots)
+        {
+            TADDR a = (TADDR)slot;
+            if ((a < sp) || (a >= callerSp))
+            {
+                return;
+            }
+            ArenaRecordSlot(&rec, (OBJECTREF*)slot, 0);
+        }
+
+        pCF->GetCodeManager()->EnumGcRefs(pRD, pCF->GetCodeInfo(), pCF->GetCodeManagerFlags() | GcRootScan,
+            &ArenaRecordSlot, &rec, NO_OVERRIDE_OFFSET);
+        if (rec.offStack)
+        {
+            return;
+        }
+
+        size_t words = min((size_t)((callerSp - sp) / sizeof(TADDR)), ARENA_FRAME_WORDS);
+        ArenaSiteFrame* e = check->fill;
+        e->ra = 0;
+        e->hasFP = (pCF->GetCodeInfo()->HasFrameRegister() != FALSE);
+        e->fpDelta = check->fp - sp;
+        e->words = (uint32_t)words;
+        for (size_t i = 0; i < ARENA_FRAME_WORDS / 64; i++)
+        {
+            size_t inFrame = (words >= (i + 1) * 64) ? 64 : ((words > i * 64) ? (words - i * 64) : 0);
+            uint64_t mask = (inFrame == 64) ? ~(uint64_t)0 : (((uint64_t)1 << inFrame) - 1);
+            e->dead[i] = ~rec.live[i] & mask;
+        }
+        e->ra = check->ra;
+        check->filled = true;
+    }
+
+    // True when every hit lies on a word the site's entry knows is dead.
+    bool SiteFrameClears(const ArenaSiteFrame* e, const TADDR* hits, size_t hitCount, TADDR scanStart)
+    {
+        LIMITED_METHOD_CONTRACT;
+        for (size_t i = 0; i < hitCount; i++)
+        {
+            size_t w = (hits[i] - scanStart) / sizeof(TADDR);
+            if ((w >= e->words) || ((e->dead[w / 64] & ((uint64_t)1 << (w % 64))) == 0))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
     StackWalkAction ArenaCheckCrawl(CrawlFrame* pCF, VOID* pData)
     {
         WRAPPER_NO_CONTRACT;
         ArenaCheck* check = (ArenaCheck*)pData;
+
+        if (pCF->IsFrameless() && !check->topSeen)
+        {
+            check->topSeen = true;
+            if (check->fill != NULL)
+            {
+                FillSiteFrame(pCF, check);
+            }
+        }
 
         if (pCF->IsFrameless() && (check->nextHit < check->hitCount))
         {
@@ -205,8 +442,10 @@ namespace
     // the frame that holds it (managed method and bounds, or its neighbours
     // and the nearest module word below it for a native frame) and what a
     // full precise walk reported in that frame. 3 instead prints one line per
-    // check with the stack depth and the time of each phase. Inert (a load
-    // and a branch per checked close) when unset.
+    // check with the stack depth and the time of each phase; 4 instead prints
+    // each site frame cache fill (ARENA SITE FILL: the site's method and
+    // offset, frame words, dead-word bitmap). Inert (a load and a branch per
+    // checked close) when unset.
 
     int s_logLevel = -1;
 
@@ -487,6 +726,87 @@ namespace
         delete log;
     }
 
+    // The conservative scan of [p, end): stores the address of every word in
+    // the scope in hits (ascending) and returns their number, or
+    // ARENA_MAX_HITS + 1 when there are more. A word passes the cheap range
+    // test (lo <= word <= lo + span, one unsigned compare) before InScope.
+    FORCEINLINE size_t ScanWords(const ArenaCheck* check, TADDR* p, TADDR* end, TADDR* hits, size_t hitCount)
+    {
+        LIMITED_METHOD_CONTRACT;
+        TADDR lo = (TADDR)check->lo;
+        size_t span = check->span;
+        for (; p < end; p++)
+        {
+            if (((size_t)(*p - lo) <= span) && check->InScope((uint8_t*)*p))
+            {
+                if (hitCount == ARENA_MAX_HITS)
+                {
+                    return ARENA_MAX_HITS + 1;
+                }
+                hits[hitCount++] = (TADDR)p;
+            }
+        }
+        return hitCount;
+    }
+
+    // Four words per step with one branch: most words are far outside
+    // [lo, lo + span], and the scan is most of a check without hits.
+    size_t ScanStack(const ArenaCheck* check, TADDR* p, TADDR* end, TADDR* hits)
+    {
+        LIMITED_METHOD_CONTRACT;
+        TADDR lo = (TADDR)check->lo;
+        size_t span = check->span;
+        size_t hitCount = 0;
+        while (end - p >= 4)
+        {
+            size_t d = min(min(p[0] - lo, p[1] - lo), min(p[2] - lo, p[3] - lo));
+            if (d <= span)
+            {
+                hitCount = ScanWords(check, p, p + 4, hits, hitCount);
+                if (hitCount > ARENA_MAX_HITS)
+                {
+                    return hitCount;
+                }
+            }
+            p += 4;
+        }
+        return ScanWords(check, p, end, hits, hitCount);
+    }
+
+    // Sixteen words per step: (word - lo) is compared with span as signed
+    // after flipping the sign bit of both (AVX2 has no unsigned 64-bit
+    // compare), so a lane is all ones when its word is outside the range.
+    __attribute__((target("avx2")))
+    size_t ScanStackAvx2(const ArenaCheck* check, TADDR* p, TADDR* end, TADDR* hits)
+    {
+        LIMITED_METHOD_CONTRACT;
+        const __m256i bias = _mm256_set1_epi64x((long long)0x8000000000000000ull);
+        const __m256i lo = _mm256_set1_epi64x((long long)(TADDR)check->lo);
+        const __m256i limit = _mm256_xor_si256(_mm256_set1_epi64x((long long)check->span), bias);
+        const __m256i ones = _mm256_set1_epi64x(-1);
+        size_t hitCount = 0;
+        while (end - p >= 16)
+        {
+            __m256i a = _mm256_xor_si256(_mm256_sub_epi64(_mm256_loadu_si256((const __m256i*)(p + 0)), lo), bias);
+            __m256i b = _mm256_xor_si256(_mm256_sub_epi64(_mm256_loadu_si256((const __m256i*)(p + 4)), lo), bias);
+            __m256i c = _mm256_xor_si256(_mm256_sub_epi64(_mm256_loadu_si256((const __m256i*)(p + 8)), lo), bias);
+            __m256i d = _mm256_xor_si256(_mm256_sub_epi64(_mm256_loadu_si256((const __m256i*)(p + 12)), lo), bias);
+            __m256i outside = _mm256_and_si256(
+                _mm256_and_si256(_mm256_cmpgt_epi64(a, limit), _mm256_cmpgt_epi64(b, limit)),
+                _mm256_and_si256(_mm256_cmpgt_epi64(c, limit), _mm256_cmpgt_epi64(d, limit)));
+            if (!_mm256_testc_si256(outside, ones))
+            {
+                hitCount = ScanWords(check, p, p + 16, hits, hitCount);
+                if (hitCount > ARENA_MAX_HITS)
+                {
+                    return hitCount;
+                }
+            }
+            p += 16;
+        }
+        return ScanWords(check, p, end, hits, hitCount);
+    }
+
     // Returns GC_ARENA_CLOSE_* flags.
     uint32_t RunCheck(Thread* pThread, ArenaCheck* check, TADDR scanStart, TADDR stackBase)
     {
@@ -513,39 +833,10 @@ namespace
         }
 
         // 2. Conservative scan of [scanStart, stackBase).
-        // Four words per step with one branch: most words are far outside
-        // [lo, lo + span], and the scan is most of a check without hits.
         TADDR hits[ARENA_MAX_HITS];
-        size_t hitCount = 0;
-        TADDR lo = (TADDR)check->lo;
-        size_t span = check->span;
-        TADDR* p = (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR));
-        TADDR* end = (TADDR*)stackBase;
-        while (p < end)
-        {
-            TADDR* next = p + 1;
-            if (end - p >= 4)
-            {
-                size_t d = min(min(p[0] - lo, p[1] - lo), min(p[2] - lo, p[3] - lo));
-                next = p + 4;
-                if (d > span)
-                {
-                    p = next;
-                    continue;
-                }
-            }
-            for (; p < next; p++)
-            {
-                if (((size_t)(*p - lo) <= span) && check->InScope((uint8_t*)*p))
-                {
-                    if (hitCount == ARENA_MAX_HITS)
-                    {
-                        return GC_ARENA_CLOSE_FOLD | GC_ARENA_CLOSE_STACK_HIT;
-                    }
-                    hits[hitCount++] = (TADDR)p;
-                }
-            }
-        }
+        size_t hitCount = UseAvx2()
+            ? ScanStackAvx2(check, (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR)), (TADDR*)stackBase, hits)
+            : ScanStack(check, (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR)), (TADDR*)stackBase, hits);
         if (check->prof != NULL)
         {
             check->prof[1] = minipal_hires_ticks();
@@ -554,6 +845,27 @@ namespace
         {
             return 0;
         }
+        if (hitCount > ARENA_MAX_HITS)
+        {
+            return GC_ARENA_CLOSE_FOLD | GC_ARENA_CLOSE_STACK_HIT;
+        }
+
+        // Site frame cache: every hit on a word known dead at this site.
+        if (SiteCacheEnabled())
+        {
+            ArenaSiteFrame* e = SiteFrameSlot(check->ra);
+            if ((e->ra == check->ra) && (!e->hasFP || (e->fpDelta == check->fp - scanStart)))
+            {
+                if (SiteFrameClears(e, hits, hitCount, scanStart))
+                {
+                    return GC_ARENA_CLOSE_STACK_HIT | GC_ARENA_CLOSE_STACK_CLEARED | GC_ARENA_CLOSE_SITE_CACHED;
+                }
+            }
+            else
+            {
+                check->fill = e;
+            }
+        }
 
         // 3. Precise walk up to the frame that holds the highest hit.
         check->hits = hits;
@@ -561,6 +873,7 @@ namespace
         check->nextHit = 0;
         check->uncovered = false;
         check->outerCallerSp = 0;
+        check->topSeen = false;
         check->gcctx.f = &ArenaCheckPromote;
         check->gcctx.sc = &check->sc;
         check->gcctx.cf = NULL;
@@ -675,22 +988,50 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
             check.hits = NULL;
             check.hitCount = 0;
             check.outerHits = 0;
-            int64_t prof[3] = { 0, 0, 0 };
+            check.scanStart = scanStart;
+            check.stackBase = stackBase;
+            check.ra = pICF->m_pCallerReturnAddress;
+            check.fp = pICF->m_pCalleeSavedFP;
+            check.fill = NULL;
+            check.topSeen = false;
+            check.filled = false;
+            int64_t prof[4] = { 0, 0, 0, 0 };
             int logLevel = LogLevel();
-            check.prof = (logLevel >= 3) ? prof : NULL;
+            check.prof = (logLevel == 3) ? prof : NULL;
+            if (logLevel == 3)
+            {
+                prof[3] = minipal_hires_ticks();
+            }
 
             flags = RunCheck(pThread, &check, scanStart, stackBase);
+            if (check.filled)
+            {
+                flags |= GC_ARENA_CLOSE_SITE_FILLED;
+            }
+            if ((logLevel == 4) && check.filled)
+            {
+                ENABLE_FORBID_GC_LOADER_USE_IN_THIS_SCOPE();
+                ArenaSiteFrame* e = SiteFrameSlot(check.ra);
+                EECodeInfo codeInfo((PCODE)check.ra);
+                MethodDesc* pMD = codeInfo.IsValid() ? codeInfo.GetMethodDesc() : NULL;
+                fprintf(stderr, "ARENA SITE FILL tid=%u ra=%p method=%s code=%p+0x%x words=%u fp=%d fpDelta=0x%zx dead=%016llx%016llx\n",
+                    (unsigned)pThread->GetOSThreadId(), (void*)check.ra, (pMD != NULL) ? pMD->GetName() : "?",
+                    codeInfo.IsValid() ? (void*)codeInfo.GetStartAddress() : NULL,
+                    codeInfo.IsValid() ? (unsigned)codeInfo.GetRelOffset() : 0u, e->words, e->hasFP ? 1 : 0,
+                    (size_t)e->fpDelta, (unsigned long long)e->dead[1], (unsigned long long)e->dead[0]);
+                fflush(stderr);
+            }
 
-            if (logLevel >= 3)
+            if (logLevel == 3)
             {
                 int64_t now = minipal_hires_ticks();
                 int64_t freq = minipal_hires_tick_frequency();
                 auto ns = [freq](int64_t t) { return (long long)(t * 1000000000 / freq); };
-                fprintf(stderr, "ARENA PROF depth=%zu flags=0x%x ranges+roots=%lld scan=%lld walk=%lld total=%lld\n",
-                    (size_t)(stackBase - scanStart), flags, ns(prof[0] - start),
+                fprintf(stderr, "ARENA PROF depth=%zu flags=0x%x ranges=%lld roots=%lld scan=%lld walk=%lld total=%lld\n",
+                    (size_t)(stackBase - scanStart), flags, ns(prof[3] - start), ns(prof[0] - prof[3]),
                     (prof[1] != 0) ? ns(prof[1] - prof[0]) : -1LL, (prof[2] != 0) ? ns(prof[2] - prof[1]) : -1LL, ns(now - start));
             }
-            else if (((flags & GC_ARENA_CLOSE_STACK_HIT) != 0) && (logLevel >= (((flags & GC_ARENA_CLOSE_FOLD) != 0) ? 1 : 2)))
+            else if (((flags & GC_ARENA_CLOSE_STACK_HIT) != 0) && (logLevel <= 2) && (logLevel >= (((flags & GC_ARENA_CLOSE_FOLD) != 0) ? 1 : 2)))
             {
                 LogFold(pThread, &check, flags, scanStart, stackBase);
             }
