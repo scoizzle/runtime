@@ -24,21 +24,40 @@
 // Warm-up iterations always run without scopes on each worker thread, and
 // every measured iteration repeats one of the warm-up iterations (same seed),
 // whose checksum is compared after the scope closes.
+//
+// Escape survey options (see run-escape-survey.sh): --cold runs no warm-up at
+// all, so each worker thread's first ever iteration of the body runs inside a
+// scope (type loading, static constructors, lazy caches, pools and JIT tiering
+// happen inside scopes); --fresh-seeds gives measured iterations seeds no
+// warm-up used. Neither can compare checksums against a warm-up. The
+// 'framework' body exercises framework features with internal caches; the
+// 'leaky' body is 'json' plus a deliberate escape every 10th call. With either
+// option, --escape-stats, or DOTNET_GCArenaVerifyClose=2 or 3, the JSON line
+// also carries the oracle counters (37 to 41) and violations per phase of
+// measured iterations, and each iteration that saw counter 37 grow prints
+// 'ARENA ITER thread=<managed id> iter=<n> violations=<d>' to stderr after its
+// scope closed (so the ARENA ESCAPE lines a thread printed before it belong
+// to that iteration). With DOTNET_GCArenaSafeReset=1 the JSON line also
+// carries the safe reset counters (42 to 54).
 
 using System;
+using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.Tracing;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading;
 
-internal enum BodyKind { Alloc, Json, Text, Compute, ComputeHashOnly }
+internal enum BodyKind { Alloc, Json, Text, Compute, ComputeHashOnly, Framework, Leaky }
 
 internal sealed class Options
 {
@@ -55,6 +74,11 @@ internal sealed class Options
     public bool Progress;
     public string Variant = "";
     public string Label = "";
+    public bool Cold;
+    public bool FreshSeeds;
+    public bool EscapeStats;
+    // Measured iterations repeat warm-up seeds and compare checksums.
+    public bool Verify => !Cold && !FreshSeeds;
 }
 
 // A node of the alloc/compute object graph.
@@ -191,6 +215,8 @@ internal static class Bodies
             case BodyKind.Text: return Text(seed, st.TextInput);
             case BodyKind.Compute: return Compute(seed, hashRounds);
             case BodyKind.ComputeHashOnly: return HashOnly(st.Prebuilt[k], hashRounds);
+            case BodyKind.Framework: return FrameworkBody.Run(seed);
+            case BodyKind.Leaky: return Leaky(seed);
             default: return 0;
         }
     }
@@ -320,6 +346,24 @@ internal static class Bodies
         return sum;
     }
 
+    // ---- leaky: json plus, every 10th call on the thread, one string
+    // allocated here stored into a process-wide queue (a deliberate escape) ----
+
+    private static readonly ConcurrentQueue<string> s_leaked = new ConcurrentQueue<string>();
+    [ThreadStatic] private static int t_leakyCalls;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long Leaky(ulong seed)
+    {
+        long sum = Json(seed);
+        if (++t_leakyCalls % 10 == 0)
+        {
+            s_leaked.Enqueue("leaked-" + seed.ToString(CultureInfo.InvariantCulture));
+            while (s_leaked.Count > 64) s_leaked.TryDequeue(out _);
+        }
+        return sum;
+    }
+
     private static Order BuildOrder(ref ulong s)
     {
         ulong r = Next(ref s);
@@ -403,6 +447,193 @@ internal static class Bodies
         }
         return sum;
     }
+}
+
+// ---- framework: request-like code over framework features that keep
+// internal caches (~100 KB/iteration). Its statics are initialised on first
+// use (by the first call, which under --cold is inside a scope). ----
+
+public enum FwKind { Books, Garden, Tools, Toys, Food, Music, Sports, Office }
+
+public sealed class FwItem
+{
+    public string Name { get; set; }
+    public FwKind Kind { get; set; }
+    public int Qty { get; set; }
+    public double Price { get; set; }
+    public DateTime When { get; set; }
+}
+
+public sealed class FwSummary
+{
+    public string Title { get; set; }
+    public int Count { get; set; }
+    public double Total { get; set; }
+    public List<FwItem> Top { get; set; }
+    public Dictionary<string, int> ByKind { get; set; }
+}
+
+internal sealed class FwCacheEntry
+{
+    public readonly string Key;
+    public readonly int Weight;
+    public FwCacheEntry(string key) { Key = key; Weight = key.Length * 7 + key[key.Length - 1]; }
+}
+
+internal sealed class FwConfig
+{
+    public readonly double Threshold;
+    public readonly string Prefix;
+    public FwConfig() { Threshold = 250.0; Prefix = "fw"; }
+}
+
+internal static class FrameworkBody
+{
+    public const int Items = 48;
+
+    private static readonly Regex s_line = new Regex(@"^(?<name>[a-z]+-\d+);(?<kind>[A-Za-z]+);(?<qty>\d+);(?<price>[0-9.]+)$",
+        RegexOptions.CultureInvariant);
+    private static readonly ConcurrentDictionary<string, FwCacheEntry> s_cache = new ConcurrentDictionary<string, FwCacheEntry>();
+    private static readonly Lazy<FwConfig> s_config = new Lazy<FwConfig>(() => new FwConfig());
+    private static readonly JsonSerializerOptions s_json = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+    private static readonly string[] s_words = { "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel" };
+    [ThreadStatic] private static int t_calls;
+    [ThreadStatic] private static int t_caught;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    public static long Run(ulong seed)
+    {
+        ulong s = seed;
+        long sum = 0;
+        FwConfig config = s_config.Value;
+
+        // Records, built through string interpolation, formatting and parsing.
+        var items = new List<FwItem>(Items);
+        var lines = new StringBuilder(Items * 40);
+        for (int i = 0; i < Items; i++)
+        {
+            ulong r = Bodies.Next(ref s);
+            FwKind kind = (FwKind)(int)(r % 8);
+            int qty = 1 + (int)((r >> 8) % 50);
+            double price = (r >> 16) % 100000 / 100.0;
+            string name = string.Create(CultureInfo.InvariantCulture, $"{s_words[(r >> 40) % 8]}-{(r >> 44) % 1000}");
+            lines.Append(name).Append(';').Append(kind.ToString()).Append(';')
+                 .Append(qty.ToString(CultureInfo.InvariantCulture)).Append(';')
+                 .Append(price.ToString("F2", CultureInfo.InvariantCulture)).Append('\n');
+            var when = new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMinutes((double)((r >> 24) % 1000000));
+            string stamp = when.ToString("O", CultureInfo.InvariantCulture);
+            items.Add(new FwItem
+            {
+                Name = name,
+                Kind = kind,
+                Qty = qty,
+                Price = price,
+                When = DateTime.ParseExact(stamp, "O", CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
+            });
+        }
+
+        // Regex: a cached instance and the static methods (Regex's own cache).
+        string text = lines.ToString();
+        foreach (string line in text.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            Match m = s_line.Match(line);
+            if (m.Success)
+            {
+                FwKind k = Enum.Parse<FwKind>(m.Groups["kind"].Value);
+                int q = int.Parse(m.Groups["qty"].Value, NumberStyles.Integer, CultureInfo.InvariantCulture);
+                double p = double.Parse(m.Groups["price"].Value, NumberStyles.Float, CultureInfo.InvariantCulture);
+                sum = sum * 31 + (int)k + q + (long)(p * 100);
+            }
+        }
+        sum = sum * 31 + (Regex.IsMatch(text, @"alpha-\d{3}") ? 1 : 0);
+        sum = sum * 31 + Regex.Replace(text.Substring(0, 400), @"\d", "#").GetHashCode() % 2 + 1;
+
+        // LINQ.
+        List<(FwKind Kind, int Count, double Total)> groups = items
+            .Where(it => it.Price > config.Threshold)
+            .Select(it => (it.Kind, Value: it.Qty * it.Price))
+            .GroupBy(x => x.Kind)
+            .OrderBy(g => g.Key)
+            .Select(g => (g.Key, g.Count(), g.Sum(x => x.Value)))
+            .ToList();
+        foreach ((FwKind kind, int count, double total) in groups)
+        {
+            sum = sum * 31 + (int)kind * 1000 + count + (long)total;
+        }
+
+        // Formatting with the invariant and the current culture, StringBuilder.
+        var report = new StringBuilder(4096);
+        var byKind = new Dictionary<string, int>();
+        foreach (FwItem it in items)
+        {
+            string kindName = it.Kind.ToString();
+            byKind.TryGetValue(kindName, out int c);
+            byKind[kindName] = c + it.Qty;
+            report.Append(string.Format(CultureInfo.InvariantCulture, "{0}|{1}|{2:F2}|{3:yyyy-MM-dd}", it.Name, kindName, it.Price, it.When));
+            report.Append(string.Format(CultureInfo.CurrentCulture, "|{0:N0}", it.Qty * 1000)).Append('\n');
+        }
+        string reportText = report.ToString();
+        sum = sum * 31 + reportText.Length;
+
+        // Encoding and pooled buffers.
+        byte[] utf8 = Encoding.UTF8.GetBytes(reportText);
+        byte[] pooled = ArrayPool<byte>.Shared.Rent(utf8.Length);
+        Buffer.BlockCopy(utf8, 0, pooled, 0, utf8.Length);
+        string decoded = Encoding.UTF8.GetString(pooled, 0, utf8.Length);
+        ArrayPool<byte>.Shared.Return(pooled);
+        char[] chars = ArrayPool<char>.Shared.Rent(256);
+        int written = 0;
+        for (int i = 0; i < decoded.Length && written < 256; i += 17) chars[written++] = decoded[i];
+        sum = sum * 31 + new string(chars, 0, written).GetHashCode() % 2 + decoded.Length;
+        ArrayPool<char>.Shared.Return(chars);
+
+        // A process-wide cache keyed by a small set: fills early, then only hits.
+        foreach (KeyValuePair<string, int> kv in byKind)
+        {
+            FwCacheEntry e = s_cache.GetOrAdd(config.Prefix + ":" + kv.Key, static key => new FwCacheEntry(key));
+            sum = sum * 31 + e.Weight + kv.Value;
+        }
+
+        // Reflection.
+        PropertyInfo priceProp = typeof(FwItem).GetProperty(nameof(FwItem.Price));
+        PropertyInfo nameProp = typeof(FwItem).GetProperty("Name");
+        for (int i = 0; i < 10; i++)
+        {
+            sum = sum * 31 + (long)((double)priceProp.GetValue(items[i]) * 100) + ((string)nameProp.GetValue(items[i])).Length;
+        }
+
+        // JSON of a small object graph.
+        var summary = new FwSummary
+        {
+            Title = $"report {seed % 1000}",
+            Count = items.Count,
+            Total = Math.Round(items.Sum(it => it.Qty * it.Price), 2),
+            Top = items.OrderByDescending(it => it.Price).ThenBy(it => it.Name, StringComparer.Ordinal).Take(8).ToList(),
+            ByKind = byKind,
+        };
+        byte[] json = JsonSerializer.SerializeToUtf8Bytes(summary, s_json);
+        FwSummary back = JsonSerializer.Deserialize<FwSummary>(json, s_json);
+        sum = sum * 31 + json.Length + back.Count + back.Top.Count + back.ByKind.Count + (long)(back.Total * 100);
+
+        // An exception thrown and caught inside the body every 100th call
+        // (not part of the checksum: the call count differs between runs).
+        if (++t_calls % 100 == 0)
+        {
+            try
+            {
+                Throw(seed);
+            }
+            catch (InvalidOperationException ex)
+            {
+                t_caught += ex.Message.Length > 0 ? 1 : 0;
+            }
+        }
+
+        return sum;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Throw(ulong seed) => throw new InvalidOperationException("framework body failure " + seed.ToString(CultureInfo.InvariantCulture));
 }
 
 // Collects one record per GC from the runtime's GC events, delivered in-process
@@ -748,6 +979,7 @@ internal sealed class Run
     private readonly long[][] _latTicks;      // [thread][iteration] wall ticks of the iteration
     private readonly bool[][] _gcHit;         // [thread][iteration] CollectionCount(0) changed across it
     private readonly string[] _failure;
+    private readonly long[][] _phaseViolations;  // [thread][phase] counter 37 growth (survey loop)
     private readonly ManualResetEventSlim _start = new ManualResetEventSlim(false);
     private int _ready;
 
@@ -763,6 +995,7 @@ internal sealed class Run
         _latTicks = new long[o.Threads][];
         _gcHit = new bool[o.Threads][];
         _failure = new string[o.Threads];
+        _phaseViolations = new long[o.Threads][];
     }
 
     private void ThreadMain(object arg)
@@ -772,9 +1005,9 @@ internal sealed class Run
         {
             ThreadState st = Bodies.CreateState(_o, t);
             // Warm-up, always unscoped: JIT, static constructors, thread statics,
-            // pools and serializer metadata are initialised here.
-            long[] expected = new long[_o.Warmup];
-            for (int i = 0; i < _o.Warmup; i++)
+            // pools and serializer metadata are initialised here. --cold skips it.
+            long[] expected = new long[_o.Cold ? 0 : _o.Warmup];
+            for (int i = 0; i < expected.Length; i++)
             {
                 expected[i] = Bodies.Run(_o.Body, Bodies.IterationSeed(t, i), i, _o.HashRounds, st);
             }
@@ -786,7 +1019,8 @@ internal sealed class Run
             _start.Wait();
 
             long allocBefore = GC.GetAllocatedBytesForCurrentThread();
-            if (_o.Scope) MeasuredScoped(t, expected, st);
+            if (_o.EscapeStats || !_o.Verify) MeasuredSurvey(t, expected, st);
+            else if (_o.Scope) MeasuredScoped(t, expected, st);
             else MeasuredPlain(t, expected, st);
             _threadAllocated[t] = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
             _endTimestamp[t] = Stopwatch.GetTimestamp();
@@ -865,6 +1099,84 @@ internal sealed class Run
         _enterFalse[t] = inert;
     }
 
+    // Measured phases of the escape survey: iteration 1, 2-10, 11-100,
+    // 101-1000, 1001+ (per thread).
+    public const int Phases = 5;
+    public static readonly string[] PhaseNames = { "1", "2-10", "11-100", "101-1000", "1001+" };
+    private static int PhaseOf(int i) => i == 0 ? 0 : i < 10 ? 1 : i < 100 ? 2 : i < 1000 ? 3 : 4;
+
+    // The measured loop for the survey options (--cold, --fresh-seeds,
+    // escape stats): scoped or not, with or without checksum comparison, and
+    // with counter 37 read around each iteration on this thread.
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private void MeasuredSurvey(int t, long[] expected, ThreadState st)
+    {
+        int iterations = _o.Iterations, period = expected.Length, rounds = _o.HashRounds;
+        bool verify = _o.Verify, scope = _o.Scope, stats = _o.EscapeStats;
+        BodyKind body = _o.Body;
+        bool progress = _o.Progress;
+        long[] lat = _latTicks[t];
+        bool[] hit = _gcHit[t];
+        long[] phases = _phaseViolations[t] = new long[Phases];
+        Func<bool> enter = ArenaApi.Enter;
+        Func<nuint, bool> enterSized = ArenaApi.EnterSized;
+        Func<int, long> counter = ArenaApi.Counter;
+        nuint scopeSize = (nuint)_o.ScopeSize;
+        Action exit = ArenaApi.Exit;
+        int managedId = Environment.CurrentManagedThreadId;
+        long combined = 0, mismatches = 0, entered = 0, inert = 0;
+        for (int i = 0; i < iterations; i++)
+        {
+            // Fresh seeds continue after the warm-up's (none under --cold).
+            int k = verify ? i % period : i;
+            ulong seed = Bodies.IterationSeed(t, verify ? k : period + i);
+            if (progress) Progress(t, i);
+            long sum;
+            long v0 = stats ? counter(37) : 0;
+            int c0 = GC.CollectionCount(0);
+            long t0 = Stopwatch.GetTimestamp();
+            bool open = scope && ((scopeSize != 0) ? enterSized(scopeSize) : enter());
+            try
+            {
+                sum = Bodies.Run(body, seed, k, rounds, st);
+            }
+            finally
+            {
+                if (open) exit();
+            }
+            lat[i] = Stopwatch.GetTimestamp() - t0;
+            hit[i] = GC.CollectionCount(0) != c0;
+            if (stats)
+            {
+                long d = counter(37) - v0;
+                if (d > 0)
+                {
+                    phases[PhaseOf(i)] += d;
+                    IterMarker(managedId, i, d);
+                }
+            }
+            if (scope)
+            {
+                if (open) entered++; else inert++;
+            }
+            if (verify && sum != expected[k]) mismatches++;
+            combined = combined * 1099511628211L + sum;
+        }
+        _checksum[t] = combined;
+        _mismatches[t] = mismatches;
+        _enterTrue[t] = entered;
+        _enterFalse[t] = inert;
+    }
+
+    // Outside any scope (called after the exit).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void IterMarker(int managedId, int i, long violations)
+    {
+        Console.Error.WriteLine("ARENA ITER thread=" + managedId.ToString(CultureInfo.InvariantCulture) +
+            " iter=" + (i + 1).ToString(CultureInfo.InvariantCulture) +
+            " violations=" + violations.ToString(CultureInfo.InvariantCulture));
+    }
+
     // Outside any scope (called before the enter).
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Progress(int t, int i)
@@ -903,6 +1215,8 @@ internal sealed class Run
 
         long[] arenaBefore = new long[CounterSlots];
         foreach (int id in s_reportedCounters) arenaBefore[id] = ArenaApi.Counter(id);
+        foreach (int id in s_oracleCounters) arenaBefore[id] = ArenaApi.Counter(id);
+        if (s_safeReset) foreach (int id in s_safeCounters) arenaBefore[id] = ArenaApi.Counter(id);
         int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
         long allocBefore = GC.GetTotalAllocatedBytes(true);
         TimeSpan pauseBefore = GC.GetTotalPauseDuration();
@@ -928,6 +1242,8 @@ internal sealed class Run
         int h0 = GC.CollectionCount(0), h1 = GC.CollectionCount(1), h2 = GC.CollectionCount(2);
         long[] arenaAfter = new long[CounterSlots];
         foreach (int id in s_reportedCounters) arenaAfter[id] = ArenaApi.Counter(id);
+        foreach (int id in s_oracleCounters) arenaAfter[id] = ArenaApi.Counter(id);
+        if (s_safeReset) foreach (int id in s_safeCounters) arenaAfter[id] = ArenaApi.Counter(id);
         bg?.Stop();
 
         bool listenerCaughtUp = WaitForListener(h0);
@@ -1055,6 +1371,27 @@ internal sealed class Run
         j.Dbl("latMeanNoGcUs", n - nHit > 0 ? sumNoHit / (n - nHit) * usPerTick : 0);
         j.Dbl("latP99NoGcUs", Pct(noGc, n - nHit, 99) * usPerTick);
         foreach (int id in s_reportedCounters) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
+        if (s_safeReset)
+        {
+            j.Bool("safeReset", true);
+            foreach (int id in s_safeCounters) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
+        }
+        if (o.EscapeStats || !o.Verify)
+        {
+            j.Bool("cold", o.Cold);
+            j.Bool("freshSeeds", o.FreshSeeds);
+            j.Bool("checksumVerified", o.Verify);
+            foreach (int id in s_oracleCounters) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
+            // Counter 37 is process-wide: with more than one worker thread a
+            // thread's reading also counts other threads' closes.
+            j.Bool("phaseCountsApproximate", o.Threads > 1);
+            for (int p = 0; p < Phases; p++)
+            {
+                long v = 0;
+                for (int t = 0; t < o.Threads; t++) v += _phaseViolations[t]?[p] ?? 0;
+                j.Num("violationsPhase" + PhaseNames[p].Replace("+", "plus").Replace("-", "_"), v);
+            }
+        }
         j.Str("checksum", checksum.ToString("x16", CultureInfo.InvariantCulture));
         return j.ToString();
     }
@@ -1065,11 +1402,18 @@ internal sealed class Run
         BodyKind.Json => "json",
         BodyKind.Text => "text",
         BodyKind.Compute => "compute",
+        BodyKind.Framework => "framework",
+        BodyKind.Leaky => "leaky",
         _ => "compute-hashonly",
     };
 
-    private const int CounterSlots = 35;
+    private const int CounterSlots = 55;
     private static readonly int[] s_reportedCounters = { 1, 2, 3, 9, 10, 13, 31, 32, 34 };
+    // Oracle counters (GCArenaVerifyClose=2 or 3), reported with the survey options.
+    private static readonly int[] s_oracleCounters = { 37, 38, 39, 40, 41 };
+    // Safe reset counters (DOTNET_GCArenaSafeReset=1), always reported with it.
+    private static readonly bool s_safeReset = Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1";
+    private static readonly int[] s_safeCounters = { 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54 };
     private static readonly string[] s_counterNames = BuildCounterNames();
 
     private static string[] BuildCounterNames()
@@ -1084,6 +1428,24 @@ internal sealed class Run
         names[31] = "cachedBlockEnters";
         names[32] = "blocksResetAtClose";
         names[34] = "slowPathAllocs";
+        names[37] = "violatingCloses";
+        names[38] = "violationsHeap";
+        names[39] = "violationsStack";
+        names[40] = "violationsHandle";
+        names[41] = "violationsSyncBlock";
+        names[42] = "safeEscapedCloses";
+        names[43] = "safeEscapesStore";
+        names[44] = "safeEscapesHandle";
+        names[45] = "safeEscapesSyncBlock";
+        names[46] = "safeEscapedGcFolds";
+        names[47] = "checkFolds";
+        names[48] = "checkStackHits";
+        names[49] = "checkStackCleared";
+        names[50] = "checkRootFolds";
+        names[51] = "checkSkipped";
+        names[52] = "checkMisses";
+        names[53] = "safeMisses";
+        names[54] = "checkNanos";
         return names;
     }
 
@@ -1204,12 +1566,15 @@ internal static class Program
         {
             string a = args[i];
             if (a == "--progress") { o.Progress = true; continue; }
+            if (a == "--cold") { o.Cold = true; continue; }
+            if (a == "--fresh-seeds") { o.FreshSeeds = true; continue; }
+            if (a == "--escape-stats") { o.EscapeStats = true; continue; }
             string v = i + 1 < args.Length ? args[i + 1] : throw new ArgumentException("missing value for " + a);
             i++;
             switch (a)
             {
                 case "--mode":
-                    o.Scope = v switch { "plain" => false, "scope" => true, _ => throw new ArgumentException("--mode must be plain or scope") };
+                    o.Scope = v switch { "plain" or "off" => false, "scope" => true, _ => throw new ArgumentException("--mode must be plain (or off) or scope") };
                     break;
                 case "--body":
                     o.Body = v switch
@@ -1219,7 +1584,9 @@ internal static class Program
                         "text" => BodyKind.Text,
                         "compute" => BodyKind.Compute,
                         "compute-hashonly" => BodyKind.ComputeHashOnly,
-                        _ => throw new ArgumentException("--body must be alloc, json, text, compute or compute-hashonly"),
+                        "framework" => BodyKind.Framework,
+                        "leaky" => BodyKind.Leaky,
+                        _ => throw new ArgumentException("--body must be alloc, json, text, compute, compute-hashonly, framework or leaky"),
                     };
                     break;
                 case "--threads": o.Threads = Positive(a, v); break;
@@ -1236,6 +1603,12 @@ internal static class Program
             }
         }
         if (o.BgThreads > 0 && o.BgMbPerSec <= 0) throw new ArgumentException("--bg-threads needs --bg-mb-per-sec > 0");
+        if (o.Body == BodyKind.ComputeHashOnly && !o.Verify) throw new ArgumentException("compute-hashonly needs the warm-up (no --cold or --fresh-seeds)");
+        string verifyClose = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose");
+        if (verifyClose == "2" || verifyClose == "3" || !o.Verify || o.Body == BodyKind.Framework || o.Body == BodyKind.Leaky)
+        {
+            o.EscapeStats = true;
+        }
         return o;
     }
 

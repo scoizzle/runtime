@@ -1589,7 +1589,9 @@ float median_of_3 (float a, float b, float c);
 // GCArenaVerifyClose=2 runs the same checks but does not terminate: a scope
 // that broke the contract is counted (counters 37 to 41) and folded instead of
 // reset, and the cards of heap slots that refer into it are set, so its
-// objects stay valid.
+// objects stay valid. GCArenaVerifyClose=3 is mode 2 that also runs every
+// check (not only up to the first kind found) and records each reference it
+// finds (see gc_arena_escape); the EE prints them after the scope exit.
 //
 // Safe reset (GCArenaSafeReset, with reuse, x64 Unix only) replaces the heap,
 // handle and sync block parts of the reuse contract with detection. Every arena
@@ -1604,11 +1606,15 @@ float median_of_3 (float a, float b, float c);
 // sync table entry creation. A scope with an escaped region is never reset: it
 // is folded at close, or at the start of the next GC (any generation, before
 // marking) if one comes first, so the cards the barrier set are still there
-// when its objects become gen0. Such a fold needs no contract at all. Only the
+// when its objects become gen0. Such a fold needs no contract at all. The
 // closing thread's own roots (stack, registers, thread statics, exceptions in
-// flight) are not covered here. With GCArenaVerifyClose the oracle runs only on
-// closes that safe reset decided to reset; a violation it finds there is a
-// missed escape (ARENA SAFE RESET MISS, or counter 53 in counting mode).
+// flight) are checked by the EE at close (vm/arenaclosecheck.cpp), only for a
+// scope with no recorded escape; a scope is reset only when that check finds
+// nothing too. With GCArenaVerifyClose the oracle runs only on closes that
+// safe reset decided to reset; a violation it finds there is a missed escape
+// (ARENA SAFE RESET MISS in mode 1; in modes 2 and 3 counter 52 for roots of
+// the closing thread, 53 for the rest, and the scope folds). Mode 3 also
+// checks the closes safe reset decided to fold and reports what it finds.
 //
 // This state is owned by the GC and hangs off gc_alloc_context::gc_reserved_1
 // (unused in workstation GC). It stays attached to the allocation context
@@ -1620,6 +1626,16 @@ float median_of_3 (float a, float b, float c);
 // lock-free enter and exit of reuse mode, which touch only the thread's own
 // state and its own regions), or by the GC while the EE is suspended. Because
 // enter and exit run in cooperative mode, a GC never sees them half done.
+// GCArenaVerifyClose=3: the escapes recorded for one thread (see
+// gc_arena_escape). Written by the oracle with the EE suspended, taken by the
+// owning thread in cooperative mode right after its scope exit.
+struct arena_escape_log
+{
+    int count;
+    int dropped;
+    gc_arena_escape records[GC_ARENA_ESCAPES_MAX];
+};
+
 enum arena_scope_state : uint8_t
 {
     arena_closed = 0,
@@ -1659,6 +1675,11 @@ struct arena_state
     // The owning thread entered a scope since the last GC started. An idle
     // cached region of a thread that did not is released at GC start.
     bool entered_since_gc;
+    // GCArenaVerifyClose=3: escapes the oracle found in this thread's scopes
+    // that the EE has not taken yet (allocated at the first one).
+    arena_escape_log* escape_log;
+
+    ~arena_state() { delete escape_log; }
 };
 
 // Ids of the arena counters (a contract with the benchmark; do not renumber).
@@ -2682,6 +2703,10 @@ private:
     PER_HEAP_ISOLATED_METHOD bool arena_check_region_objects (heap_segment* region, int align_const, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_check_contract (arena_state* arena);
     PER_HEAP_ISOLATED_METHOD bool arena_note_violation (int kind);
+    PER_HEAP_ISOLATED_METHOD void arena_record_escape (arena_state* arena, int kind, uint8_t* obj, uint8_t* holder,
+                                                       void* slot, void* method, uint32_t flags);
+    PER_HEAP_ISOLATED_METHOD uint8_t* arena_object_start (uint8_t* addr);
+    PER_HEAP_ISOLATED_METHOD int arena_take_escapes (gc_alloc_context* acontext, gc_arena_escape* escapes, int max_count, int* dropped);
     PER_HEAP_ISOLATED_METHOD bool arena_count_violation ();
     PER_HEAP_ISOLATED_METHOD void arena_verify_suspend ();
     PER_HEAP_ISOLATED_METHOD bool arena_verify_suspended (arena_state* arena, bool closing_p, bool checked_reset_p = false);
@@ -2713,6 +2738,13 @@ private:
     // GCArenaVerifyClose=2: count violations and fold the scope instead of
     // terminating the process.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_count_p;
+    // GCArenaVerifyClose=3: counting mode that also records every reference
+    // it finds (up to GC_ARENA_ESCAPES_MAX per check) for the EE to report.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_attrib_p;
+    // Attribution mode: sequence number of the last check (arena_check_contract).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED uint64_t arena_verify_seq;
+    // Attribution mode: references recorded by the current check.
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC int arena_verify_recorded;
     // The kind of the first violation the current check found (counting mode;
     // an arena_violation_kind), 0 = none.
     PER_HEAP_ISOLATED_FIELD_SINGLE_GC int arena_verify_found;

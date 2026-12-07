@@ -2882,4 +2882,17 @@ void GCHeap::ExitArenaScopeChecked(gc_alloc_context* acontext, uint32_t flags, u
 #endif //ARENA_SCOPES
 }
 
+int GCHeap::TakeArenaEscapes(gc_alloc_context* acontext, gc_arena_escape* escapes, int max_count, int* dropped)
+{
+#ifdef ARENA_SCOPES
+    return gc_heap::arena_take_escapes (acontext, escapes, max_count, dropped);
+#else
+    (void)acontext;
+    (void)escapes;
+    (void)max_count;
+    *dropped = 0;
+    return -1;
+#endif //ARENA_SCOPES
+}
+
 } // namespace SVR/WKS
