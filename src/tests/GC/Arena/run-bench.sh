@@ -16,7 +16,10 @@
 #                      shape once, a twentieth of the iterations, scope mode
 #                      with DOTNET_GCArenaUnsafeNoBarrier=1 and
 #                      DOTNET_GCArenaVerifyClose=1; prints VERIFY <shape>
-#                      PASS|FAIL and exits non-zero if any shape fails
+#                      PASS|FAIL; then the same for the reuse configuration
+#                      (reuse-scope plus DOTNET_GCArenaVerifyClose=1, the
+#                      stricter reuse oracle) as VERIFY reuse-scope/<shape>
+#                      PASS|FAIL; exits non-zero if any run fails
 #
 # Writes <out-dir>/results.jsonl (one JSON line per run, with "config",
 # "shape" and "rep" added), <out-dir>/runs.log (stderr of every run) and
@@ -112,7 +115,11 @@ declare -A shape_args=(
 # heap: a proxy for the cost an always-marking arena barrier would add.
 # on-scope-q8k: arena quantum = the normal gen0 quantum (8 KB), separating
 # "fewer allocator slow-path trips" from the GC effect of arenas.
-all_configs=(off-plain off-scope on-scope on-scope-q8k forcegen0-scope biggen0-plain wb3-plain wb3-scope)
+# sized-scope: every scope is entered with a 128 KB size hint (one block
+# reserved at entry). reuse-scope: the same with DOTNET_GCArenaReuseAtClose=1
+# (a scope's region is reset at close and reused by the thread's next scope,
+# no GC). reuse-scope-nosize: reuse without a size hint.
+all_configs=(off-plain off-scope on-scope on-scope-q8k forcegen0-scope biggen0-plain wb3-plain wb3-scope sized-scope reuse-scope reuse-scope-nosize)
 declare -A config_env=(
     [off-plain]=""
     [off-scope]=""
@@ -122,6 +129,9 @@ declare -A config_env=(
     [biggen0-plain]="DOTNET_GCgen0size=0x10000000"
     [wb3-plain]="DOTNET_GCWriteBarrier=3"
     [wb3-scope]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCWriteBarrier=3"
+    [sized-scope]="DOTNET_GCArenaUnsafeNoBarrier=1"
+    [reuse-scope]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1"
+    [reuse-scope-nosize]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1"
 )
 declare -A config_mode=(
     [off-plain]=plain
@@ -132,6 +142,14 @@ declare -A config_mode=(
     [biggen0-plain]=plain
     [wb3-plain]=plain
     [wb3-scope]=scope
+    [sized-scope]=scope
+    [reuse-scope]=scope
+    [reuse-scope-nosize]=scope
+)
+# Extra benchmark arguments per configuration.
+declare -A config_args=(
+    [sized-scope]="--scope-size 131072"
+    [reuse-scope]="--scope-size 131072"
 )
 
 # Comma-separated selection, validated and kept in the canonical order.
@@ -163,15 +181,30 @@ read -r -a shapes <<< "$shape_sel"
 
 if [[ $verify == 1 ]]; then
     verify_failures=0
-    for shape in "${shapes[@]}"; do
-        label="verify/$shape"
-        err="$out_dir/verify-$shape.stderr"
+    # name|environment|extra arguments|checks. The first is the existing
+    # variant R check; the second runs reuse-scope under the reuse oracle.
+    verify_runs=(
+        "verify|DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaVerifyClose=1||"
+        "reuse-scope|DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaVerifyClose=1|${config_args[reuse-scope]}|reuse"
+    )
+    for vr in "${verify_runs[@]}"; do
+      IFS='|' read -r vname venv vargs vcheck <<< "$vr"
+      for shape in "${shapes[@]}"; do
+        if [[ $vname == verify ]]; then
+            label="verify/$shape"
+            err="$out_dir/verify-$shape.stderr"
+            vprefix=""
+        else
+            label="verify-$vname/$shape"
+            err="$out_dir/verify-$vname-$shape.stderr"
+            vprefix="$vname/"
+        fi
         # shellcheck disable=SC2086
         cmd=(env -i PATH="$PATH" HOME="$HOME" LANG=C
-             DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaVerifyClose=1
+             DOTNET_gcServer=0 DOTNET_gcConcurrent=0 $venv
              "$core_root/corerun" "$bench_dll"
              --mode scope --bytes "$bytes" --warmup "$warmup" --label "$label"
-             ${shape_args[$shape]})
+             ${shape_args[$shape]} $vargs)
         echo "run-bench: $label: ${cmd[*]:4}" >&2
         echo "== $label: ${cmd[*]:4}" >> "$log"
         set +e
@@ -183,27 +216,30 @@ if [[ $verify == 1 ]]; then
         if [[ $rc -ne 100 || "$line" != "{"*"}" ]]; then
             reason="exit=$rc"
         else
-            printf '{"config":"verify","shape":"%s","rep":1,%s\n' "$shape" "${line#\{}" >> "$results"
-            # active: every enter returned true; arena13: oracle checks in the measured phase.
+            printf '{"config":"%s","shape":"%s","rep":1,%s\n' "${vname/#reuse-scope/verify-reuse-scope}" "$shape" "${line#\{}" >> "$results"
+            # active: every enter returned true; arena13: oracle checks in the
+            # measured phase; reuse: arena32 regions were reset at close.
             reason=$(python3 -I -c '
 import json, sys
 r = json.loads(sys.argv[1])
 bad = []
 if not r.get("active"): bad.append("not active (enterFalse=%s)" % r.get("enterFalse"))
 if r.get("arena13_closeChecks", 0) <= 0: bad.append("counter 13 did not grow")
-print("; ".join(bad))' "$line")
+if sys.argv[2] == "reuse" and r.get("arena32_regionsResetAtClose", 0) <= 0: bad.append("counter 32 did not grow")
+print("; ".join(bad))' "$line" "$vcheck")
             [[ -n "$reason" ]] && reason="exit=$rc ($reason)"
         fi
         if [[ -z "$reason" ]]; then
-            echo "VERIFY $shape PASS"
+            echo "VERIFY $vprefix$shape PASS"
         else
-            echo "VERIFY $shape FAIL $reason"
+            echo "VERIFY $vprefix$shape FAIL $reason"
             tail -n 10 "$err" | sed 's/^/    /'
             verify_failures=$((verify_failures + 1))
         fi
+      done
     done
     if [[ $verify_failures -ne 0 ]]; then
-        echo "run-bench: $verify_failures shape(s) failed the contract check" >&2
+        echo "run-bench: $verify_failures run(s) failed the contract check" >&2
         exit 1
     fi
     exit 0
@@ -220,7 +256,7 @@ for shape in "${shapes[@]}"; do
                  DOTNET_gcServer=0 DOTNET_gcConcurrent=0 ${config_env[$config]}
                  "$core_root/corerun" "$bench_dll"
                  --mode "${config_mode[$config]}" --bytes "$bytes" --warmup "$warmup" --label "$label"
-                 ${shape_args[$shape]})
+                 ${shape_args[$shape]} ${config_args[$config]:-})
             echo "run-bench: $label: ${cmd[*]:4}" >&2
             echo "== $label: ${cmd[*]:4}" >> "$log"
             set +e
@@ -262,7 +298,7 @@ def fmt(v, digits=0):
 hdr = ["config", "shape", "active", "elapsed ms median (min-max)", "iter/s", "gen0-only GCs", "gen1 GCs",
        "gen2 GCs", "promoted bytes total", "total pause ms", "pause p50/p99/max ms", "peak RSS MB",
        "max heap MB", "CPU cores", "max committed MB (samples)", "c5 regions acquired", "c8 folded at GC",
-       "c9 eph GCs in place", "c10 walked MB"]
+       "c9 eph GCs in place", "c10 walked MB", "c31 lock-free enters", "c32 reset at close", "c34 slow-path allocs"]
 out = ["| " + " | ".join(hdr) + " |", "|" + "|".join("---" for _ in hdr) + "|"]
 mismatch_runs = []
 failed = []
@@ -296,7 +332,10 @@ for shape in shapes:
             fmt(med(ok, "arena8_regionsToGen0AtGC")),
             fmt(med(ok, "arena9_ephemeralGCsWithArena")),
             fmt(med(ok, "arena10_arenaBytesWalkedAsRoots") / 2**20, 1),
-        ] if config in scope_configs else ["-"] * 4)) + " |")
+            fmt(med(ok, "arena31_lockFreeEnters")),
+            fmt(med(ok, "arena32_regionsResetAtClose")),
+            fmt(med(ok, "arena34_slowPathAllocs")),
+        ] if config in scope_configs else ["-"] * 7)) + " |")
 
 out.append("")
 out.append(f"Medians over {reps} repetition(s) per cell. All runs: DOTNET_gcServer=0 DOTNET_gcConcurrent=0, "
@@ -310,7 +349,10 @@ out.append("max committed = largest GCMemoryInfo.TotalCommittedBytes, read once 
            "(samples = GCs sampled); it misses growth between GCs, so for runs with few GCs see peak RSS. "
            "c5/c8/c9/c10 = deltas over the measured phase of arena counters 5 (regions acquired), 8 (regions "
            "folded at GC start), 9 (ephemeral GCs that left arenas in place) and 10 (arena bytes walked as roots), "
-           "scope-mode rows only.")
+           "scope-mode rows only. c31/c32/c34 = counters 31 (enters served from the thread's cached region without "
+           "a lock), 32 (regions reset at close) and 34 (in-scope allocations that took the slow path).")
+out.append("sized-scope and reuse-scope enter every scope with a 131072-byte size hint; reuse-* set "
+           "DOTNET_GCArenaReuseAtClose=1.")
 out.append("gcCountMismatch (CollectionCount(0) delta minus listener GC records): " +
            ("0 in every run." if not mismatch_runs else "; ".join(mismatch_runs)))
 if failed:
