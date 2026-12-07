@@ -102,6 +102,8 @@ internal static class Program
     private const int ViolatingCloses = 37;
     private const int EscapedCloses = 42;
     private const int CheckFolds = 47;
+    private const int CheckStackHits = 48;
+    private const int CheckStackCleared = 49;
     private const int CheckMisses = 52;
     private const int SafeMisses = 53;
     private const int ViolationsHeap = 38;
@@ -114,9 +116,9 @@ internal static class Program
     private static bool s_reuse;
     private static bool s_verify;
     private static bool s_countMode;
-    // DOTNET_GCArenaSafeReset=1 with reuse: a clean close may still fold when
-    // the close check cannot clear a conservative stack hit (a false positive,
-    // never a miss). Tests that expect a reset retry when that happens.
+    // DOTNET_GCArenaSafeReset=1 with reuse: every clean close must reset, so
+    // the tests that expect a reset hold as without safe reset. The run ends
+    // with a SAFE line of the close check's counters.
     private static bool s_safe;
     private static long s_cap;
     private static string s_test = "";
@@ -126,9 +128,14 @@ internal static class Program
 
     private static long C(int id) => s_getCounter(id);
 
-    // Closes safe reset folded (an escape was recorded, or the close check
-    // folded); 0 without safe reset.
-    private static long SafeFolds() => s_safe ? C(EscapedCloses) + C(CheckFolds) : 0;
+    private static void PrintSafeCounters()
+    {
+        if (s_safe)
+        {
+            Console.WriteLine("SAFE escapedCloses=" + C(EscapedCloses) + " checkFolds=" + C(CheckFolds) +
+                " checkStackHits=" + C(CheckStackHits) + " checkStackCleared=" + C(CheckStackCleared));
+        }
+    }
 
     private static void Check(bool condition, string what)
     {
@@ -235,9 +242,11 @@ internal static class Program
         catch (TestFailure failure)
         {
             Console.WriteLine("FAIL: " + s_test + ": " + failure.Message);
+            PrintSafeCounters();
             return 1;
         }
 
+        PrintSafeCounters();
         Console.WriteLine("PASS active=" + (s_active ? "True" : "False") + " reuse=" + (s_reuse ? "True" : "False") + " tests=" + run);
         return 100;
     }
@@ -990,28 +999,14 @@ internal static class Program
 
         long maxCleared = 0, totalCleared = 0;
         long bad = 0;
-        long safeFolds = 0;
-        bool prevFolded = false;
         for (int i = 1; i < scopes; i++)
         {
             long before = C(BytesClearedAtEnter);
-            long folds0 = SafeFolds();
             sum = Scoped(Hint, Body.Graph, 31, Nodes, null);
             long cleared = C(BytesClearedAtEnter) - before;
             if (sum != expected) bad++;
-            // Safe reset: an enter after a folded close takes a fresh region
-            // (the whole hint is cleared, as for the first scope).
-            if (!prevFolded)
-            {
-                maxCleared = Math.Max(maxCleared, cleared);
-                totalCleared += cleared;
-            }
-            prevFolded = SafeFolds() != folds0;
-            if (prevFolded) safeFolds++;
-        }
-        if (s_safe)
-        {
-            Check(safeFolds < scopes / 10, $"safe reset folded {safeFolds} of {scopes - 1} clean scopes");
+            maxCleared = Math.Max(maxCleared, cleared);
+            totalCleared += cleared;
         }
 
         Check(bad == 0, $"{bad} of {scopes - 1} scopes had a wrong checksum");
@@ -1045,14 +1040,8 @@ internal static class Program
             bool done = false;
             for (int attempt = 0; attempt < 5 && !done; attempt++)
             {
-                long folds0 = SafeFolds();
                 sum = Scoped(64 * 1024, Body.Graph, 41, 85, null);
                 Check(sum == expected, $"gen {gen}: checksum {sum} != {expected}");
-                if (SafeFolds() != folds0)
-                {
-                    // Safe reset folded this clean close (no cached region).
-                    continue;
-                }
                 Check(C(CachedOnContext) == 1, $"gen {gen}: no cached region after a reset");
 
                 // The thread entered a scope since the previous GC: kept.
@@ -1071,7 +1060,7 @@ internal static class Program
                 Check(released, $"gen {gen}: an idle cached region survived a second GC with no scope in between");
                 done = true;
             }
-            Check(done, $"gen {gen}: every attempt was escalated to a gen2 GC or folded by safe reset");
+            Check(done, $"gen {gen}: every attempt was escalated to a gen2 GC");
 
             long c5 = C(RegionsAcquired), c31 = C(LockFreeEnters);
             sum = Scoped(64 * 1024, Body.Graph, 41, 85, null);
@@ -1081,15 +1070,7 @@ internal static class Program
         }
 
         // A blocking gen2 GC releases it even right after a scope.
-        for (int attempt = 0; attempt < 5; attempt++)
-        {
-            long folds0 = SafeFolds();
-            Scoped(64 * 1024, Body.Graph, 41, 85, null);
-            if (SafeFolds() == folds0)
-            {
-                break;
-            }
-        }
+        Scoped(64 * 1024, Body.Graph, 41, 85, null);
         Check(C(CachedOnContext) == 1, "gen 2: no cached region after a reset");
         GC.Collect();
         Check(C(CachedOnContext) == 0, "gen 2: a blocking gen2 GC kept the cached region");
