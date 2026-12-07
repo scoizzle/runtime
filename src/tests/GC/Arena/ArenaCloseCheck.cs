@@ -85,6 +85,7 @@ internal static class Program
     private const int OpenOnContext = 0;
     private const int ScopesClosed = 2;
     private const int RegionsResetAtClose = 32;
+    private const int EscapedCloses = 42;
     private const int CheckFolds = 47;
     private const int StackHits = 48;
     private const int StackCleared = 49;
@@ -217,7 +218,9 @@ internal static class Program
 
     private struct Snapshot
     {
-        public long Reset, Folds, Hits, Cleared, Roots, Skipped;
+        // Escaped: closes folded because escape tracking recorded an escape
+        // (counter 42; the close check does not run for them).
+        public long Reset, Folds, Hits, Cleared, Roots, Skipped, Escaped;
 
         public static Snapshot Take() => new Snapshot
         {
@@ -227,6 +230,7 @@ internal static class Program
             Cleared = C(StackCleared),
             Roots = C(RootFolds),
             Skipped = C(SkippedChecks),
+            Escaped = C(EscapedCloses),
         };
 
         public Snapshot Since(Snapshot before) => new Snapshot
@@ -237,10 +241,11 @@ internal static class Program
             Cleared = Cleared - before.Cleared,
             Roots = Roots - before.Roots,
             Skipped = Skipped - before.Skipped,
+            Escaped = Escaped - before.Escaped,
         };
 
         public override string ToString() =>
-            $"reset={Reset} folds={Folds} stackHits={Hits} cleared={Cleared} rootFolds={Roots} skipped={Skipped}";
+            $"reset={Reset} folds={Folds} stackHits={Hits} cleared={Cleared} rootFolds={Roots} skipped={Skipped} escaped={Escaped}";
     }
 
     // ---------------------------------------------------------------------
@@ -517,7 +522,9 @@ internal static class Program
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  exception: {d}");
         Check(s_caught != null, "the exception was not caught");
-        Check(d.Folds == 1 && d.Reset == 0, $"the scope with an exception in flight did not fold; {d}");
+        // Throwing stores the exception in the thread's last-thrown handle,
+        // which escape tracking records; the scope folds either way.
+        Check(d.Folds + d.Escaped == 1 && d.Reset == 0, $"the scope with an exception in flight did not fold; {d}");
         Churn(6100);
         Check(s_caught.Value == 61 && s_caught.Message == "scope exception" && ChainIntact(s_caught.Payload, 61, 2),
             "the exception object was corrupted after later scopes and a GC");
