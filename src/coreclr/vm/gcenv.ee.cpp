@@ -1158,6 +1158,15 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
             g_region_use_bitwise_write_barrier = false;
         }
 #endif
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+        // Arena scope prototype (GCArenaSafeReset): before the barrier is
+        // chosen, which picks the escape-recording flavour when this is set.
+        // The escape table is indexed with the region shift.
+        if (g_region_shr != 0)
+        {
+            g_arena_escape_table = args->arena_escape_table;
+        }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
         stompWBCompleteActions |= ::StompWriteBarrierResize(true, false);
 
         // StompWriteBarrierResize does not necessarily bash g_ephemeral_low
@@ -1165,6 +1174,16 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
         // where StompWriteBarrierResize will not bash g_ephemeral_low when
         // called with the parameters (true, false), as it is above.
         stompWBCompleteActions |= ::StompWriteBarrierEphemeral(true);
+
+        if (args->arena_escape_table != nullptr)
+        {
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+            args->arena_escape_barrier_installed = IsArenaEscapeBarrierInstalled(&args->arena_escape_uncovered);
+#else
+            args->arena_escape_barrier_installed = false;
+            args->arena_escape_uncovered = "JIT_WriteBarrier (no escape-recording write barrier on this platform)";
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+        }
         break;
 
     case WriteBarrierOp::SwitchToWriteWatch:

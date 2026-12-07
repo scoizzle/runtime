@@ -153,6 +153,10 @@ extern DWORD g_dwHandles;
 extern "C" uint32_t* g_gc_card_table;
 extern "C" uint8_t* g_gc_lowest_address;
 extern "C" uint8_t* g_gc_highest_address;
+// Arena scope prototype (GCArenaSafeReset): the escape table, skewed like the
+// region to generation table, and the region shift. Null unless safe reset is on.
+extern "C" uint8_t* g_gc_arena_escape_table;
+extern "C" uint8_t g_gc_arena_region_shr;
 extern "C" GCHeapType g_gc_heap_type;
 extern "C" uint32_t g_max_generation;
 extern "C" MethodTable* g_gc_pFreeObjectMethodTable;

@@ -113,7 +113,30 @@ struct WriteBarrierParameters
 
     // whether to use the more precise but slower write barrier
     bool region_use_bitwise_write_barrier;
+
+    // Arena scope prototype (GCArenaSafeReset). Used for WriteBarrierOp::Initialize only.
+    // The escape table: one byte per basic region, indexed by (address >> region_shr)
+    // (already skewed, like region_to_generation_table), holding a GC_ARENA_ESC_* value.
+    // Null unless the GC wants arena escapes recorded; the EE then installs a write
+    // barrier that records them and the C++ store paths record them too.
+    uint8_t* arena_escape_table;
+
+    // Set by the EE (out): every JIT and runtime store path of an object reference
+    // records arena escapes. False when one of them cannot (the GC then never resets
+    // a scope); arena_escape_uncovered names the first such path.
+    bool arena_escape_barrier_installed;
+    const char* arena_escape_uncovered;
 };
+
+// Values of the arena escape table (see WriteBarrierParameters::arena_escape_table).
+// 0: not an arena region. 1: a region of an open (or idle cached) arena scope with
+// no escape recorded. Any larger value: an arena region that has escaped; the value
+// says which path recorded the first escape.
+#define GC_ARENA_ESC_NONE       0
+#define GC_ARENA_ESC_CLEAN      1
+#define GC_ARENA_ESC_STORE      3
+#define GC_ARENA_ESC_HANDLE     5
+#define GC_ARENA_ESC_SYNCBLOCK  9
 
 struct FinalizerWorkItem
 {

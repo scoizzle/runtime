@@ -29,6 +29,41 @@
     #endif
 #endif
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+// Records an escape when ref is in an arena region and dst is not in that
+// region (escapeValue is the GC_ARENA_ESC_* value naming the path). Returns
+// true for such a store, whose slot then needs a card whatever generation the
+// destination is in: an arena reads as gen2 to the ordinary card logic, and the
+// scope's objects become gen0 when it is folded.
+FORCEINLINE bool ArenaNoteStore(void* dst, Object* ref, uint8_t escapeValue)
+{
+    uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
+    if (table == nullptr)
+    {
+        return false;
+    }
+
+    BYTE* o = (BYTE*)ref;
+    if ((o < g_lowest_address) || (o >= g_highest_address))
+    {
+        return false;
+    }
+
+    volatile uint8_t* escapeByte = table + ((size_t)o >> g_region_shr);
+    uint8_t value = *escapeByte;
+    if ((value == GC_ARENA_ESC_NONE) || ((((size_t)dst ^ (size_t)o) >> g_region_shr) == 0))
+    {
+        return false;
+    }
+
+    if (value == GC_ARENA_ESC_CLEAN)
+    {
+        *escapeByte = escapeValue;
+    }
+    return true;
+}
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
 FORCEINLINE void InlinedSetCardsAfterBulkCopyHelper(Object **start, size_t len)
 {
     // Caller is expected to check whether the writes were even into the heap
@@ -99,6 +134,19 @@ FORCEINLINE void InlinedSetCardsAfterBulkCopyHelper(Object **start, size_t len)
     }
     while (bundleByteCount != 0);
 #endif
+
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    // Every slot's card is set above, so only escapes are left to record. The
+    // range may hold the non-reference fields of value types; reading one as a
+    // reference can only record a spurious escape (a fold instead of a reset).
+    if (VolatileLoadWithoutBarrier(&g_arena_escape_table) != nullptr)
+    {
+        for (size_t i = 0; i < len / sizeof(Object*); i++)
+        {
+            ArenaNoteStore(&start[i], VolatileLoadWithoutBarrier(&start[i]), GC_ARENA_ESC_STORE);
+        }
+    }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
 }
 
 #endif // !_GCHELPERS_INL_
