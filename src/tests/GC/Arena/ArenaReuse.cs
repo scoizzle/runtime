@@ -79,6 +79,7 @@ internal static class Program
     private const int OpenOnContext = 0;
     private const int ScopesOpened = 1;
     private const int ScopesClosed = 2;
+    private const int BytesAllocated = 4;
     private const int RegionsAcquired = 5;
     private const int RegionsFoldedExit = 6;
     private const int RegionsFoldedCap = 7;
@@ -88,6 +89,8 @@ internal static class Program
     private const int RegionsResetAtClose = 32;
     private const int BytesReclaimedAtClose = 33;
     private const int SlowPathAllocs = 34;
+    private const int BytesClearedAtEnter = 35;
+    private const int CachedOnContext = 36;
 
     private const long MB = 1024 * 1024;
     // Graph(seed, GraphCount) allocates about 100 KB.
@@ -97,7 +100,6 @@ internal static class Program
     private static bool s_reuse;
     private static bool s_verify;
     private static long s_cap;
-    private static bool s_capFromEnv;
     private static string s_test = "";
     // Set by Scoped: whether the last enter returned true. A primitive, so
     // writing it inside a scope is allowed.
@@ -151,7 +153,6 @@ internal static class Program
                 capText = capText.Substring(2);
             }
             s_cap = long.Parse(capText, System.Globalization.NumberStyles.HexNumber);
-            s_capFromEnv = true;
         }
 
         (string Name, Action Body)[] tests =
@@ -163,6 +164,10 @@ internal static class Program
             ("gc-mid-scope", TestGcMidScope),
             ("threads", TestThreads),
             ("spill", TestSpill),
+            ("zeroed-multi", TestZeroedMulti),
+            ("accounting", TestAccounting),
+            ("enter-clear", TestEnterClear),
+            ("idle-release", TestIdleRelease),
         };
 
         if (violate != null)
@@ -221,6 +226,7 @@ internal static class Program
         CheckZero,
         Chain,
         GcMid,
+        Account,
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
@@ -249,6 +255,7 @@ internal static class Program
             case Body.CheckZero: return CheckZero(count);
             case Body.Chain: return Chain(seed, count);
             case Body.GcMid: return GcMid(seed, count, pres);
+            case Body.Account: return Account(count);
             default: return long.MinValue;
         }
     }
@@ -439,6 +446,30 @@ internal static class Program
         return same ? (s0 ^ s4) : long.MinValue;
     }
 
+    // Readings taken inside the scope by Account (primitives only).
+    private static long s_inTotalMemory;
+    private static long s_inTotalAllocated;
+    private static long s_inTotalAllocatedPrecise;
+    private static long s_inThreadAllocated;
+
+    // Allocates 'count' 64-byte arrays and reads the allocation and heap size
+    // APIs before returning.
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static long Account(int count)
+    {
+        object[] keep = new object[count];
+        for (int i = 0; i < count; i++)
+        {
+            keep[i] = new byte[64];
+        }
+        s_inThreadAllocated = GC.GetAllocatedBytesForCurrentThread();
+        s_inTotalAllocated = GC.GetTotalAllocatedBytes(false);
+        s_inTotalAllocatedPrecise = GC.GetTotalAllocatedBytes(true);
+        s_inTotalMemory = GC.GetTotalMemory(false);
+        GC.KeepAlive(keep);
+        return keep.Length;
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static long WalkWithPre(Node root)
     {
@@ -460,6 +491,7 @@ internal static class Program
         Check(CheckZero(4) == 0, "warmup zero");
         Check(Chain(1, 16) != 0, "warmup chain");
         Check(GcMid(1, 16, pres) != long.MinValue, "warmup gc-mid");
+        Check(Account(4) == 4, "warmup account");
         for (Body b = Body.Graph; b <= Body.Chain; b++)
         {
             Run(b, 1, 4, pres);
@@ -677,6 +709,7 @@ internal static class Program
         public long Failures;
         public long Scopes;
         public int Running;
+        public int ExitedWithCache;
         public string FirstFailure;
     }
 
@@ -723,6 +756,10 @@ internal static class Program
         Check(state.Failures == 0, $"{state.Failures} failures; first: {state.FirstFailure}");
         long expectedScopes = (Threads / 2) * (baseScopes + (baseScopes / 2));
         Check(state.Scopes == expectedScopes, $"{state.Scopes} scopes ran, expected {expectedScopes}");
+        if (s_reuse)
+        {
+            Check(state.ExitedWithCache > 0, "no thread exited while holding a cached region");
+        }
 
         // The exited threads' arena state is gone; this thread still works.
         long g = Scoped(128 * 1024, Body.Graph, 200, GraphCount / 2, null);
@@ -734,6 +771,11 @@ internal static class Program
         try
         {
             long failures = ThreadLoop(id, scopes, expected);
+            // The thread exits right after this, holding its cached region if it has one.
+            if (C(CachedOnContext) == 1)
+            {
+                Interlocked.Increment(ref state.ExitedWithCache);
+            }
             if (failures != 0)
             {
                 Interlocked.Add(ref state.Failures, failures);
@@ -774,18 +816,21 @@ internal static class Program
 
     private static void TestSpill()
     {
-        // With DOTNET_GCArenaMaxSize=0x400000 a 6 MB scope exceeds the cap
-        // and spills into gen0; without it the scope just spans regions.
-        long expectedChain = Chain(11, 6000);
+        // A chain node takes about 1.07 KB with its data: a scope of this many
+        // allocates about a quarter more than the cap (64 MB by default,
+        // DOTNET_GCArenaMaxSize otherwise) and spills into gen0.
+        int count = (int)Math.Min((s_cap + (s_cap / 4)) / 1000, 400_000);
+        bool spills = (count * 1000L) > s_cap;
+        long expectedChain = Chain(11, count);
         long expectedGraph = Graph(12, GraphCount);
-        for (int round = 0; round < 3; round++)
+        for (int round = 0; round < 2; round++)
         {
             long c7 = C(RegionsFoldedCap);
-            long sum = Scoped(128 * 1024, Body.Chain, 11, 6000, null);
+            long sum = Scoped(128 * 1024, Body.Chain, 11, count, null);
             Check(sum == expectedChain, $"round {round}: chain checksum {sum} != {expectedChain}");
-            if (s_active && s_capFromEnv && (s_cap <= 4 * MB))
+            if (s_active && spills)
             {
-                Check(C(RegionsFoldedCap) > c7, $"round {round}: the scope did not spill at the cap (counter 7)");
+                Check(C(RegionsFoldedCap) > c7, $"round {round}: a {count}-node scope did not spill at the cap {s_cap} (counter 7)");
             }
 
             for (int i = 0; i < 20; i++)
@@ -794,6 +839,185 @@ internal static class Program
                 Check(g == expectedGraph, $"round {round}: scope {i} after the spill: checksum {g} != {expectedGraph}");
             }
         }
+    }
+
+    private static void TestZeroedMulti()
+    {
+        // Fill(5000) writes about 6.5 MB, more than one 4 MB region, so the
+        // scope spans regions; the reset keeps the first and releases the rest.
+        // The next scopes (one spanning regions, one small) must see zeroed
+        // memory everywhere.
+        long expectedFill = Fill(9, 5000);
+        foreach (nuint hint in new nuint[] { 128 * 1024, 0 })
+        {
+            for (int round = 0; round < 3; round++)
+            {
+                long c5 = C(RegionsAcquired), c7 = C(RegionsFoldedCap);
+                long sum = Scoped(hint, Body.Fill, 9, 5000, null);
+                Check(sum == expectedFill, $"hint {hint} round {round}: fill checksum {sum} != {expectedFill}");
+                if (s_active && (C(RegionsFoldedCap) == c7))
+                {
+                    Check(C(RegionsAcquired) - c5 >= 1, $"hint {hint} round {round}: a 6.5 MB scope acquired {C(RegionsAcquired) - c5} regions");
+                }
+
+                long bad = Scoped(hint, Body.CheckZero, 0, 4000, null);
+                Check(bad == 0, $"hint {hint} round {round}: multi-region scope after a multi-region reset saw {bad} non-zero elements");
+
+                bad = Scoped(hint, Body.CheckZero, 0, 60, null);
+                Check(bad == 0, $"hint {hint} round {round}: small scope after a multi-region reset saw {bad} non-zero elements");
+            }
+        }
+    }
+
+    private static void TestAccounting()
+    {
+        // A 4 MB hint of which about 7 KB is used. Inside the scope and after
+        // its close (a reset in reuse mode) the heap size and the allocated
+        // byte counts must reflect what was allocated, not the block.
+        const nuint Hint = 4 * 1024 * 1024;
+        const int Count = 100;
+        const long Slack = 256 * 1024;
+        for (int round = 0; round < 5; round++)
+        {
+            long memoryBefore = GC.GetTotalMemory(false);
+            long totalBefore = GC.GetTotalAllocatedBytes(false);
+            long preciseBefore = GC.GetTotalAllocatedBytes(true);
+            long threadBefore = GC.GetAllocatedBytesForCurrentThread();
+
+            long n = Scoped(Hint, Body.Account, 0, Count, null);
+            Check(n == Count, $"round {round}: body returned {n}");
+
+            long threadAfter = GC.GetAllocatedBytesForCurrentThread();
+            long totalAfter = GC.GetTotalAllocatedBytes(false);
+            long memoryAfter = GC.GetTotalMemory(false);
+
+            // What the scope allocated: the thread's precise count across it.
+            // (Inside the scope that count also includes the unused part of
+            // the parked gen0 quantum, so it is only bounded.)
+            long used = threadAfter - threadBefore;
+            long threadDelta = used;
+            Check(used >= Count * 64 && used < 64 * 1024,
+                $"round {round}: GetAllocatedBytesForCurrentThread grew by {used} across the scope");
+            Check(s_inThreadAllocated - threadBefore <= used + (64 * 1024),
+                $"round {round}: GetAllocatedBytesForCurrentThread grew by {s_inThreadAllocated - threadBefore} inside a scope that used {used} bytes");
+            Check(s_inTotalMemory - memoryBefore <= MB,
+                $"round {round}: GetTotalMemory grew by {s_inTotalMemory - memoryBefore} inside a scope that used {used} bytes");
+            Check(s_inTotalAllocated - totalBefore <= used + Slack,
+                $"round {round}: GetTotalAllocatedBytes(false) grew by {s_inTotalAllocated - totalBefore} inside a scope that used {used} bytes");
+            long preciseInside = s_inTotalAllocatedPrecise - preciseBefore;
+            Check(preciseInside >= used - Slack && preciseInside <= used + Slack,
+                $"round {round}: GetTotalAllocatedBytes(true) grew by {preciseInside} inside a scope that used {used} bytes");
+
+            Check(totalAfter - totalBefore <= threadDelta + Slack,
+                $"round {round}: GetTotalAllocatedBytes(false) grew by {totalAfter - totalBefore} across a scope that used {used} bytes");
+            Check(memoryAfter - memoryBefore <= MB,
+                $"round {round}: GetTotalMemory grew by {memoryAfter - memoryBefore} across a scope that used {used} bytes");
+        }
+
+        // Many hinted scopes: the approximate total must not run ahead of
+        // what the thread allocated.
+        long total0 = GC.GetTotalAllocatedBytes(false);
+        long thread0 = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < 20; i++)
+        {
+            Scoped(Hint, Body.Account, 0, Count, null);
+        }
+        long thread1 = GC.GetAllocatedBytesForCurrentThread();
+        long total1 = GC.GetTotalAllocatedBytes(false);
+        Check(total1 - total0 <= (thread1 - thread0) + Slack,
+            $"GetTotalAllocatedBytes(false) grew by {total1 - total0} over 20 hinted scopes that allocated {thread1 - thread0} bytes");
+    }
+
+    private static void TestEnterClear()
+    {
+        // A 4 MB hint, about 10 KB used per scope. After the first scope in a
+        // region, an enter clears only what the earlier scopes dirtied.
+        const nuint Hint = 4 * 1024 * 1024;
+        const int Nodes = 85;   // about 10 KB
+        int scopes = s_reuse ? 1000 : 20;   // without reuse every scope takes (and commits) a fresh region
+        long expected = Graph(31, Nodes);
+
+        long c30 = C(SizedEnters);
+        long sum = Scoped(Hint, Body.Graph, 31, Nodes, null);
+        Check(sum == expected, $"first scope: checksum {sum} != {expected}");
+
+        long maxCleared = 0, totalCleared = 0;
+        long bad = 0;
+        for (int i = 1; i < scopes; i++)
+        {
+            long before = C(BytesClearedAtEnter);
+            sum = Scoped(Hint, Body.Graph, 31, Nodes, null);
+            long cleared = C(BytesClearedAtEnter) - before;
+            if (sum != expected) bad++;
+            maxCleared = Math.Max(maxCleared, cleared);
+            totalCleared += cleared;
+        }
+
+        Check(bad == 0, $"{bad} of {scopes - 1} scopes had a wrong checksum");
+        if (s_active)
+        {
+            Check(C(SizedEnters) - c30 == scopes, $"counter 30 grew by {C(SizedEnters) - c30}, expected {scopes}");
+        }
+        if (s_reuse)
+        {
+            Check(maxCleared < 64 * 1024,
+                $"an enter after the first cleared {maxCleared} bytes (counter 35; {totalCleared} over {scopes - 1} scopes)");
+        }
+    }
+
+    private static void TestIdleRelease()
+    {
+        long expected = Graph(41, 85);
+        long sum = Scoped(64 * 1024, Body.Graph, 41, 85, null);
+        Check(sum == expected, $"checksum {sum} != {expected}");
+        if (!s_reuse)
+        {
+            Check(C(CachedOnContext) == 0, "counter 36 is set without reuse");
+            return;
+        }
+
+        // An induced gen0 or gen1 GC can be escalated to gen2 (which releases
+        // the region regardless); retry when that happens.
+        GC.Collect();
+        foreach (int gen in new[] { 0, 1 })
+        {
+            bool done = false;
+            for (int attempt = 0; attempt < 5 && !done; attempt++)
+            {
+                sum = Scoped(64 * 1024, Body.Graph, 41, 85, null);
+                Check(sum == expected, $"gen {gen}: checksum {sum} != {expected}");
+                Check(C(CachedOnContext) == 1, $"gen {gen}: no cached region after a reset");
+
+                // The thread entered a scope since the previous GC: kept.
+                int g2 = GC.CollectionCount(2);
+                GC.Collect(gen, GCCollectionMode.Forced, blocking: true);
+                bool kept = C(CachedOnContext) == 1;
+
+                // No scope since the previous GC: released.
+                GC.Collect(gen, GCCollectionMode.Forced, blocking: true);
+                bool released = C(CachedOnContext) == 0;
+                if (GC.CollectionCount(2) != g2)
+                {
+                    continue;
+                }
+                Check(kept, $"gen {gen}: the first GC after a scope released the cached region");
+                Check(released, $"gen {gen}: an idle cached region survived a second GC with no scope in between");
+                done = true;
+            }
+            Check(done, $"gen {gen}: every attempt was escalated to a gen2 GC");
+
+            long c5 = C(RegionsAcquired), c31 = C(LockFreeEnters);
+            sum = Scoped(64 * 1024, Body.Graph, 41, 85, null);
+            Check(sum == expected, $"gen {gen}: checksum after the release {sum} != {expected}");
+            Check(C(LockFreeEnters) == c31, $"gen {gen}: a scope after the release entered a cached region (counter 31)");
+            Check(C(RegionsAcquired) - c5 == 1, $"gen {gen}: a scope after the release acquired {C(RegionsAcquired) - c5} regions");
+        }
+
+        // A blocking gen2 GC releases it even right after a scope.
+        Scoped(64 * 1024, Body.Graph, 41, 85, null);
+        Check(C(CachedOnContext) == 1, "gen 2: no cached region after a reset");
+        GC.Collect();
+        Check(C(CachedOnContext) == 0, "gen 2: a blocking gen2 GC kept the cached region");
     }
 
     // ---------------------------------------------------------------------

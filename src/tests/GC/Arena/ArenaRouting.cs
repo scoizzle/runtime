@@ -128,6 +128,15 @@ internal static class Program
             Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1" &&
             !GCSettings.IsServerGC;
 
+        // This test checks fold-at-close semantics and keeps objects alive
+        // after their scope exits on purpose, which the reuse-at-close
+        // contract forbids (ArenaReuse covers that mode).
+        if (s_active && Environment.GetEnvironmentVariable("DOTNET_GCArenaReuseAtClose") == "1")
+        {
+            Console.WriteLine("SKIP reuse-mode");
+            return 100;
+        }
+
         s_cap = 0x4000000;
         string capText = Environment.GetEnvironmentVariable("DOTNET_GCArenaMaxSize");
         if (!string.IsNullOrEmpty(capText))
