@@ -1383,11 +1383,15 @@ void ErectWriteBarrier(OBJECTREF *dst, OBJECTREF ref)
     }
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 
-    if (((BYTE*) OBJECTREFToObject(ref) >= g_ephemeral_low && (BYTE*) OBJECTREFToObject(ref) < g_ephemeral_high)
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
-        || ArenaNoteStore(dst, OBJECTREFToObject(ref), GC_ARENA_ESC_STORE)
+    // Before the ephemeral check, which may cover arena regions and must not
+    // skip recording the escape.
+    bool arenaEscape = ArenaNoteStore(dst, OBJECTREFToObject(ref), GC_ARENA_ESC_STORE);
+#else
+    const bool arenaEscape = false;
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
-        )
+    if (arenaEscape ||
+        ((BYTE*) OBJECTREFToObject(ref) >= g_ephemeral_low && (BYTE*) OBJECTREFToObject(ref) < g_ephemeral_high))
     {
         // VolatileLoadWithoutBarrier() is used here to prevent fetch of g_card_table from being reordered
         // with g_lowest/highest_address check above. See comment in StompWriteBarrier.

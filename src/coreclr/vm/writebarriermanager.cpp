@@ -464,6 +464,15 @@ bool WriteBarrierManager::NeedDifferentWriteBarrier(bool bReqUpperBoundsCheck, b
 
         case WRITE_BARRIER_BYTE_REGIONS64:
         case WRITE_BARRIER_BIT_REGIONS64:
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+            // A region barrier is installed by the first ephemeral stomp,
+            // while the GC creates its initial regions and before the
+            // Initialize op hands over the escape table; switch then.
+            if (g_arena_escape_table != nullptr)
+            {
+                writeBarrierType = WRITE_BARRIER_ARENA_REGIONS64;
+            }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
             break;
 
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
