@@ -115,6 +115,7 @@ EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_CardTable();
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_CardBundleTable();
 #endif
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionShrSame();
+EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_EscapeTrace();
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
 
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
@@ -643,6 +644,10 @@ int WriteBarrierManager::UpdateWriteWatchAndCardTableLocations(bool isRuntimeSus
             stompWBCompleteActions |= updateVariable<UINT8>(m_pRegionShrSrc, (size_t)g_region_shr);
             stompWBCompleteActions |= updateVariable<UINT8>(m_pArenaRegionShrSame, (size_t)g_region_shr);
             stompWBCompleteActions |= updateVariable<UINT64>(m_pArenaEscapeTableImmediate, (size_t)g_arena_escape_table);
+            // Diagnostics: the escape trace callout, patched in only when GCArenaEscapeTrace is set.
+            g_arena_escape_trace = ArenaEscapeTraceConfig();
+            stompWBCompleteActions |= updateVariable<UINT64>(m_pArenaEscapeTraceImmediate,
+                (g_arena_escape_trace != 0) ? (size_t)&ArenaEscapeTraceRecord : 0);
             // With regions the heap's reserved range is fixed at startup.
             stompWBCompleteActions |= updateVariable<UINT64>(m_pArenaHeapLowImmediate, (size_t)g_lowest_address);
             stompWBCompleteActions |= updateVariable<UINT64>(m_pArenaHeapHighImmediate, (size_t)g_highest_address);
@@ -867,6 +872,7 @@ void WriteBarrierManager::Validate()
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_Lower, 2)) & 0x7) == 0);
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_Upper, 2)) & 0x7) == 0);
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_CardTable, 2)) & 0x7) == 0);
+    _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_EscapeTrace, 2)) & 0x7) == 0);
 #ifdef FEATURE_MANUALLY_MANAGED_CARD_BUNDLES
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_CardBundleTable, 2)) & 0x7) == 0);
 #endif
@@ -1060,6 +1066,8 @@ void WriteBarrierManager::UpdatePatchLocations(WriteBarrierType newWriteBarrier)
             m_pUpperBoundImmediate       = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_Upper, 2);
             m_pCardTableImmediate        = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_CardTable, 2);
             m_pArenaRegionShrSame        = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_RegionShrSame, 3);
+            m_pArenaEscapeTraceImmediate = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_EscapeTrace, 2);
+            _ASSERTE_ALL_BUILDS(0 == *(UINT64*)m_pArenaEscapeTraceImmediate);
 
             // Make sure that we will be bashing the right places (immediates should be hardcoded to 0x0f0f0f0f0f0f0f0f0).
             _ASSERTE_ALL_BUILDS(0xf0f0f0f0f0f0f0f0 == *(UINT64*)m_pArenaHeapLowImmediate);

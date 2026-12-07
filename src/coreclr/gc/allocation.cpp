@@ -5877,6 +5877,7 @@ void gc_heap::arena_initialize()
     arena_block_etw_running = 0;
     arena_pace_at_close_p = arena_enabled_p && GCConfig::GetGCArenaPaceAtClose();
     arena_reuse_p = arena_enabled_p && GCConfig::GetGCArenaReuseAtClose();
+    arena_trace_p = arena_enabled_p && (GCConfig::GetGCArenaEscapeTrace() != 0);
     arena_safe_reset_p = arena_reuse_p && GCConfig::GetGCArenaSafeReset();
     // Set by arena_initialize_escape_table and arena_note_escape_barrier.
     arena_safe_p = false;
@@ -6385,6 +6386,25 @@ void gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
         // thread closes it: nothing outside that thread refers to it.
         escaped_p = arena_escaped_p (arena);
         reuse_p = reuse_p && arena_safe_p && arena_safe_reset_covered_p && !escaped_p && checked_reset_p;
+    }
+
+    // Diagnostics: how many regions the closing scope has.
+    if (arena_trace_p && (arena->state == arena_active))
+    {
+        int64_t regions = 0;
+        for (heap_segment* region = arena->head; region != nullptr; region = heap_segment_next (region))
+        {
+            regions++;
+        }
+        arena_count (arena_cnt_trace_close_regions, regions);
+        if (regions > 1)
+        {
+            arena_count (arena_cnt_trace_multi_region_closes, 1);
+            if (escaped_p)
+            {
+                arena_count (arena_cnt_trace_multi_region_escaped, 1);
+            }
+        }
     }
 
     // Reuse mode, one region, no oracle: reset without any lock (the region

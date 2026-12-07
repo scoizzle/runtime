@@ -1401,6 +1401,7 @@ size_t       gc_heap::arena_quantum = 0;
 bool         gc_heap::arena_verify_close_p = false;
 bool         gc_heap::arena_pace_at_close_p = false;
 bool         gc_heap::arena_reuse_p = false;
+bool         gc_heap::arena_trace_p = false;
 bool         gc_heap::arena_safe_p = false;
 bool         gc_heap::arena_safe_reset_covered_p = false;
 bool         gc_heap::arena_safe_check_p = false;
