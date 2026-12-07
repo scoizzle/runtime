@@ -936,6 +936,43 @@ namespace
         return NULL;
     }
 
+    // Per thread: holders in gen2 or the pinned heap already looked up (an
+    // entry is valid until the next gen2 GC, which may move the holder).
+    struct ArenaStaticCacheEntry
+    {
+        TADDR holder;
+        size_t gen2Count;
+        MethodTable* pOwner;
+        FieldDesc* pFD;
+    };
+    const int ArenaStaticCacheSize = 32;
+    PLATFORM_THREAD_LOCAL ArenaStaticCacheEntry t_arenaStaticCache[ArenaStaticCacheSize];
+    PLATFORM_THREAD_LOCAL int t_arenaStaticCacheNext;
+
+    // The static field (non-collectible types) that refers to the holder
+    // object directly, cached per thread.
+    MethodTable* ArenaFindStaticHolding(TADDR holder, FieldDesc** ppFD)
+    {
+        size_t gen2Count = (size_t)GCHeapUtilities::GetGCHeap()->CollectionCount(2);
+        for (int i = 0; i < ArenaStaticCacheSize; i++)
+        {
+            ArenaStaticCacheEntry* c = &t_arenaStaticCache[i];
+            if (c->holder == holder && c->gen2Count == gen2Count)
+            {
+                *ppFD = c->pFD;
+                return c->pOwner;
+            }
+        }
+        MethodTable* pOwner = ArenaFindStaticOwner(0, holder, ppFD);
+        ArenaStaticCacheEntry* c = &t_arenaStaticCache[t_arenaStaticCacheNext];
+        t_arenaStaticCacheNext = (t_arenaStaticCacheNext + 1) % ArenaStaticCacheSize;
+        c->holder = holder;
+        c->gen2Count = gen2Count;
+        c->pOwner = pOwner;
+        c->pFD = *ppFD;
+        return pOwner;
+    }
+
     void ArenaAppendType(SString& s, void* pMT)
     {
         if (pMT == NULL)
@@ -987,23 +1024,34 @@ namespace
                 {
                     holder.AppendUTF8("@threadstatic-table");
                 }
-                else if (pHolderMT != NULL &&
-                         (pHolderMT->IsValueType() ||
-                          ((e->flags == 2 || e->flags == 4) && pHolderMT->IsArray() &&
-                           pHolderMT->GetArrayElementTypeHandle() == TypeHandle(g_pObjectClass))))
+                else if (pHolderMT != NULL)
                 {
-                    // A static box (any generation) or a statics table (an
-                    // object[] of the pinned handle table, gen2 or pinned heap).
-                    FieldDesc* pFD;
-                    MethodTable* pOwner = ArenaFindStaticOwner(
-                        pHolderMT->IsValueType() ? 0 : (TADDR)e->slot,
-                        pHolderMT->IsValueType() ? (TADDR)e->holder : 0, &pFD);
-                    if (pOwner != NULL)
+                    // A statics table (an object[] of the pinned handle table,
+                    // gen2 or pinned heap): the static whose slot it is.
+                    FieldDesc* pFD = NULL;
+                    MethodTable* pOwner = NULL;
+                    bool longLived = (e->flags == 2 || e->flags == 4);
+                    if (longLived && pHolderMT->IsArray() &&
+                        pHolderMT->GetArrayElementTypeHandle() == TypeHandle(g_pObjectClass))
                     {
-                        holder.AppendUTF8(pHolderMT->IsValueType() ? "@static-box:" : "@static:");
-                        ArenaAppendStatic(holder, pOwner, pFD);
+                        pOwner = ArenaFindStaticOwner((TADDR)e->slot, 0, &pFD);
+                        if (pOwner != NULL)
+                        {
+                            holder.AppendUTF8("@static:");
+                            ArenaAppendStatic(holder, pOwner, pFD);
+                        }
                     }
-
+                    // A static box (any generation), or a long-lived object a
+                    // static refers to directly: that static.
+                    if (pOwner == NULL && (longLived || pHolderMT->IsValueType()))
+                    {
+                        pOwner = ArenaFindStaticHolding((TADDR)e->holder, &pFD);
+                        if (pOwner != NULL)
+                        {
+                            holder.AppendUTF8(pHolderMT->IsValueType() ? "@static-box:" : "@in-static:");
+                            ArenaAppendStatic(holder, pOwner, pFD);
+                        }
+                    }
                 }
                 const char* gen;
                 switch (e->flags)
