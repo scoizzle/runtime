@@ -153,6 +153,7 @@ public:
     BOOL_CONFIG  (GCArenaForceGen0,          "GCArenaForceGen0",          NULL,                                false,              "Forces arena scopes to be inert so all allocation stays in gen0")                        \
     INT_CONFIG   (GCArenaMaxSize,            "GCArenaMaxSize",            NULL,                                0x4000000,          "Bytes an arena scope may allocate before it spills into gen0")                           \
     BOOL_CONFIG  (GCArenaVerifyClose,        "GCArenaVerifyClose",        NULL,                                false,              "Checks the arena scope contract when each scope closes or spills (slow)")               \
+    BOOL_CONFIG  (GCArenaPaceAtClose,        "GCArenaPaceAtClose",        NULL,                                true,               "Starts a gen0 GC when an arena fold at scope close or spill exhausts the gen0 budget")  \
     INT_CONFIG   (GCArenaQuantum,            "GCArenaQuantum",            NULL,                                0x8000,             "Minimum allocation quantum, in bytes, an arena hands to a thread's allocation context")
 
 // This class is responsible for retreiving configuration information

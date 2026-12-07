@@ -492,8 +492,8 @@ internal sealed class Run
         long c0 = GC.CollectionCount(0);
         WaitForListener(c0);
 
-        long[] arenaBefore = new long[14];
-        for (int id = 1; id < 14; id++) arenaBefore[id] = ArenaApi.Counter(id);
+        long[] arenaBefore = new long[15];
+        for (int id = 1; id < 15; id++) arenaBefore[id] = ArenaApi.Counter(id);
         int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
         long allocBefore = GC.GetTotalAllocatedBytes(true);
         TimeSpan pauseBefore = GC.GetTotalPauseDuration();
@@ -514,8 +514,8 @@ internal sealed class Run
         TimeSpan pauseAfter = GC.GetTotalPauseDuration();
         long allocAfter = GC.GetTotalAllocatedBytes(true);
         int h0 = GC.CollectionCount(0), h1 = GC.CollectionCount(1), h2 = GC.CollectionCount(2);
-        long[] arenaAfter = new long[14];
-        for (int id = 1; id < 14; id++) arenaAfter[id] = ArenaApi.Counter(id);
+        long[] arenaAfter = new long[15];
+        for (int id = 1; id < 15; id++) arenaAfter[id] = ArenaApi.Counter(id);
 
         bool listenerCaughtUp = WaitForListener(h0);
         Volatile.Write(ref GcListener.Sampling, 0);
@@ -622,7 +622,7 @@ internal sealed class Run
         j.Num("maxCommittedBytes", GcListener.MaxCommitted);
         j.Num("heapSamples", GcListener.HeapSamples);
         j.Num("maxHeapAfterGcBytes", GcListener.MaxHeapAfterGc);
-        for (int id = 1; id < 14; id++) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
+        for (int id = 1; id < 15; id++) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
         j.Str("checksum", checksum.ToString("x16", CultureInfo.InvariantCulture));
         j.Num("checksumMismatches", mismatches);
         return j.ToString();
@@ -633,6 +633,7 @@ internal sealed class Run
         "open", "scopesOpened", "scopesClosed", "inertEnters", "arenaBytes", "regionsAcquired",
         "regionsToGen0OnExit", "regionsToGen0OnCap", "regionsToGen0AtGC", "ephemeralGCsWithArena",
         "arenaBytesWalkedAsRoots", "finalizableDiverted", "cumulativePromotedBytes", "closeChecks",
+        "gcsPacedAtClose",
     };
 
     private static double Percentile(long[] sorted, long count, int p)

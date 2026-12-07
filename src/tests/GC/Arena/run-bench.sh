@@ -110,13 +110,16 @@ declare -A shape_args=(
 # wb3-*: DOTNET_GCWriteBarrier=3 selects the existing non-region ("server")
 # write barrier, which marks a card on (nearly) every reference store into the
 # heap: a proxy for the cost an always-marking arena barrier would add.
+# on-scope-nopace: on-scope without starting a gen0 GC when a fold at scope
+# close or spill exhausts the gen0 budget (the pre-pacing behaviour).
 # on-scope-q8k: arena quantum = the normal gen0 quantum (8 KB), separating
 # "fewer allocator slow-path trips" from the GC effect of arenas.
-all_configs=(off-plain off-scope on-scope on-scope-q8k forcegen0-scope biggen0-plain wb3-plain wb3-scope)
+all_configs=(off-plain off-scope on-scope on-scope-nopace on-scope-q8k forcegen0-scope biggen0-plain wb3-plain wb3-scope)
 declare -A config_env=(
     [off-plain]=""
     [off-scope]=""
     [on-scope]="DOTNET_GCArenaUnsafeNoBarrier=1"
+    [on-scope-nopace]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaPaceAtClose=0"
     [on-scope-q8k]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaQuantum=0x2000"
     [forcegen0-scope]="DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaForceGen0=1"
     [biggen0-plain]="DOTNET_GCgen0size=0x10000000"
@@ -127,6 +130,7 @@ declare -A config_mode=(
     [off-plain]=plain
     [off-scope]=scope
     [on-scope]=scope
+    [on-scope-nopace]=scope
     [on-scope-q8k]=scope
     [forcegen0-scope]=scope
     [biggen0-plain]=plain
@@ -262,7 +266,7 @@ def fmt(v, digits=0):
 hdr = ["config", "shape", "active", "elapsed ms median (min-max)", "iter/s", "gen0-only GCs", "gen1 GCs",
        "gen2 GCs", "promoted bytes total", "total pause ms", "pause p50/p99/max ms", "peak RSS MB",
        "max heap MB", "CPU cores", "max committed MB (samples)", "c5 regions acquired", "c8 folded at GC",
-       "c9 eph GCs in place", "c10 walked MB"]
+       "c9 eph GCs in place", "c10 walked MB", "c14 GCs paced at close"]
 out = ["| " + " | ".join(hdr) + " |", "|" + "|".join("---" for _ in hdr) + "|"]
 mismatch_runs = []
 failed = []
@@ -296,7 +300,8 @@ for shape in shapes:
             fmt(med(ok, "arena8_regionsToGen0AtGC")),
             fmt(med(ok, "arena9_ephemeralGCsWithArena")),
             fmt(med(ok, "arena10_arenaBytesWalkedAsRoots") / 2**20, 1),
-        ] if config in scope_configs else ["-"] * 4)) + " |")
+            fmt(med(ok, "arena14_gcsPacedAtClose")),
+        ] if config in scope_configs else ["-"] * 5)) + " |")
 
 out.append("")
 out.append(f"Medians over {reps} repetition(s) per cell. All runs: DOTNET_gcServer=0 DOTNET_gcConcurrent=0, "
@@ -308,8 +313,9 @@ out.append("GC counts are by condemned generation: gen0-only = count(0)-count(1)
            "CPU cores = process CPU time / elapsed.")
 out.append("max committed = largest GCMemoryInfo.TotalCommittedBytes, read once per GC after it ends "
            "(samples = GCs sampled); it misses growth between GCs, so for runs with few GCs see peak RSS. "
-           "c5/c8/c9/c10 = deltas over the measured phase of arena counters 5 (regions acquired), 8 (regions "
-           "folded at GC start), 9 (ephemeral GCs that left arenas in place) and 10 (arena bytes walked as roots), "
+           "c5/c8/c9/c10/c14 = deltas over the measured phase of arena counters 5 (regions acquired), 8 (regions "
+           "folded at GC start), 9 (ephemeral GCs that left arenas in place), 10 (arena bytes walked as roots) "
+           "and 14 (gen0 GCs started at scope close or spill because the fold exhausted the gen0 budget), "
            "scope-mode rows only.")
 out.append("gcCountMismatch (CollectionCount(0) delta minus listener GC records): " +
            ("0 in every run." if not mismatch_runs else "; ".join(mismatch_runs)))

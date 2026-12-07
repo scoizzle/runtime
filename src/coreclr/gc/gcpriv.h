@@ -1605,7 +1605,8 @@ enum arena_counter_id
     arena_cnt_finalizable_diverted = 11,
     arena_cnt_promoted_bytes = 12,
     arena_cnt_verify_checks = 13,
-    arena_cnt_count = 14
+    arena_cnt_gcs_paced = 14,
+    arena_cnt_count = 15
 };
 #endif //ARENA_SCOPES
 
@@ -2524,7 +2525,7 @@ private:
     PER_HEAP_ISOLATED_METHOD int64_t arena_get_counter (gc_alloc_context* acontext, int id);
     PER_HEAP_ISOLATED_METHOD bool arena_enter (alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_exit (alloc_context* acontext);
-    PER_HEAP_ISOLATED_METHOD void arena_exit_locked (arena_state* arena, alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD bool arena_exit_locked (arena_state* arena, alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_thread_detach (alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD bool arena_try_allocate (arena_state* arena, alloc_context* acontext, size_t size,
                                                       uint32_t flags, int align_const);
@@ -2546,6 +2547,7 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_verify_suspend ();
     PER_HEAP_ISOLATED_METHOD void arena_verify_suspended (arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_verify_restart ();
+    PER_HEAP_ISOLATED_METHOD void arena_pace_gen0 ();
     PER_HEAP_ISOLATED_METHOD size_t arena_open_used_bytes ();
     PER_HEAP_ISOLATED_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
 
@@ -2556,6 +2558,8 @@ private:
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_quantum;
     // GCArenaVerifyClose: check the scope contract when each scope closes or spills.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_close_p;
+    // Start a gen0 GC after a fold outside a GC exhausts the gen0 budget.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_pace_at_close_p;
     // Open (active or spilled) scopes. See arena_state for the locking rules.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_state* arena_open_list;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_counters[arena_cnt_count];

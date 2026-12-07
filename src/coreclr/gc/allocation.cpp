@@ -5862,6 +5862,7 @@ void gc_heap::arena_initialize()
     int64_t quantum = GCConfig::GetGCArenaQuantum();
     arena_quantum = (quantum > 0) ? (size_t)quantum : 0;
     arena_verify_close_p = arena_enabled_p && GCConfig::GetGCArenaVerifyClose();
+    arena_pace_at_close_p = arena_enabled_p && GCConfig::GetGCArenaPaceAtClose();
     arena_open_list = nullptr;
     memset (arena_counters, 0, sizeof (arena_counters));
 }
@@ -5974,18 +5975,25 @@ void gc_heap::arena_exit (alloc_context* acontext)
 
     enter_spin_lock_msl (&more_space_lock_soh);
 
+    bool folded_p;
     if (arena_verify_close_p && (arena->state == arena_active))
     {
         // The check and the fold happen under one suspension, so no reference
         // can be stored between them.
         arena_verify_suspend();
         arena_verify_suspended (arena);
-        arena_exit_locked (arena, acontext);
+        folded_p = arena_exit_locked (arena, acontext);
         arena_verify_restart();
     }
     else
     {
-        arena_exit_locked (arena, acontext);
+        folded_p = arena_exit_locked (arena, acontext);
+    }
+
+    // After the oracle has restarted the EE, never under its suspension.
+    if (folded_p)
+    {
+        arena_pace_gen0();
     }
 
     leave_spin_lock (&more_space_lock_soh);
@@ -5993,13 +6001,15 @@ void gc_heap::arena_exit (alloc_context* acontext)
     arena_count (arena_cnt_scopes_closed, 1);
 }
 
-// more_space_lock_soh is held.
-void gc_heap::arena_exit_locked (arena_state* arena, alloc_context* acontext)
+// more_space_lock_soh is held. Returns true when it folded the arena (the
+// scope was still active), which charged the gen0 budget.
+bool gc_heap::arena_exit_locked (arena_state* arena, alloc_context* acontext)
 {
     assert (arena->state != arena_closed);
     assert (!arena->diverting);
 
-    if (arena->state == arena_active)
+    bool folded_p = (arena->state == arena_active);
+    if (folded_p)
     {
         // The context holds the arena quantum, or nothing if a GC retired it.
         arena_fix_context (acontext, TRUE, FALSE);
@@ -6039,6 +6049,7 @@ void gc_heap::arena_exit_locked (arena_state* arena, alloc_context* acontext)
     arena->prev_open = nullptr;
 
     arena->state = arena_closed;
+    return folded_p;
 }
 
 // Called from the EE when a thread's allocation context is torn down (on that
@@ -6349,7 +6360,8 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
         arena_verify_suspended (arena);
     }
 
-    if (arena->state == arena_active)
+    bool folded_p = (arena->state == arena_active);
+    if (folded_p)
     {
         size_t folded = arena_fold (arena, false);
         arena_count (arena_cnt_regions_folded_cap, (int64_t)folded);
@@ -6364,6 +6376,13 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
     if (verifying_p)
     {
         arena_verify_restart();
+    }
+
+    // After the oracle has restarted the EE. A GC here retires the context
+    // just restored; the caller's retry then takes the normal gen0 path.
+    if (folded_p)
+    {
+        arena_pace_gen0();
     }
 
     leave_spin_lock (&more_space_lock_soh);
@@ -6742,6 +6761,42 @@ void gc_heap::arena_verify_restart()
     gc_started = FALSE;
     set_gc_done();
     leave_spin_lock (&gc_lock);
+}
+
+// Called on the owning thread in cooperative mode right after a fold outside
+// a GC (scope exit or cap spill), holding more_space_lock_soh and never while
+// arena_verify_suspend has the EE suspended. The fold charged the folded bytes
+// to the gen0 budget; when that exhausts it, this starts the gen0 GC that the
+// next ordinary gen0 allocation would start, the same way
+// try_allocate_more_space does (workstation GC keeps the allocation lock held
+// across the GC). Without it a thread that allocates only inside scopes never
+// takes the gen0 slow path and gen0 GCs run far apart.
+void gc_heap::arena_pace_gen0()
+{
+    if (!arena_pace_at_close_p || (settings.pause_mode == pause_no_gc))
+    {
+        return;
+    }
+
+    dynamic_data* dd0 = dynamic_data_of (0);
+    if (dd_new_allocation (dd0) > 0)
+    {
+        return;
+    }
+
+    size_t collection_count = dd_collection_count (dd0);
+    dprintf (2, ("arena fold exhausted the gen0 budget (%zd), gc", dd_new_allocation (dd0)));
+    enter_msl_status msl_status = trigger_gc_for_alloc (0, reason_alloc_soh, &more_space_lock_soh, false, mt_try_budget);
+    if (msl_status != msl_entered)
+    {
+        // Workstation GC never gives up the allocation lock here.
+        FATAL_GC_ERROR();
+    }
+
+    if (dd_collection_count (dd0) != collection_count)
+    {
+        arena_count (arena_cnt_gcs_paced, 1);
+    }
 }
 
 // Bytes in use in the regions of open arenas. These regions are on no

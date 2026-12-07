@@ -77,6 +77,7 @@ internal static class Program
     private const int BytesWalked = 10;
     private const int FinalizableDiverted = 11;
     private const int VerifyChecks = 13;
+    private const int GcsPaced = 14;
 
     private const long MB = 1024 * 1024;
     // Approximate bytes per node built by BuildGraph (node + data array).
@@ -152,6 +153,7 @@ internal static class Program
             ("thread-death", TestThreadDeath),
             ("gc-in-scope-ephemeral", TestGcInScopeEphemeral),
             ("stress", TestStress),
+            ("pacing", TestPacing),
         };
 
         bool verifyClose = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose") == "1";
@@ -956,6 +958,55 @@ internal static class Program
     }
 
     // ---- 0c: sub-test 10 ----
+
+    // ---------------------------------------------------------------------
+    // Gen0 pacing: a program that allocates only inside scopes must still get
+    // gen0 GCs at the gen0 budget, started when a fold exhausts it.
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void PacingScope()
+    {
+        bool entered = s_enter();
+        AllocGarbage(100 * 1024);
+        if (entered)
+        {
+            s_exit();
+        }
+    }
+
+    private static void TestPacing()
+    {
+        bool pacing = s_active && (Environment.GetEnvironmentVariable("DOTNET_GCArenaPaceAtClose") != "0");
+        bool smallGen0 =
+            (Environment.GetEnvironmentVariable("DOTNET_GCgen0size") == "0x400000") &&
+            (Environment.GetEnvironmentVariable("DOTNET_GCgen0MaxBudget") == "0x400000");
+        PacingScope();
+        GC.Collect();
+        long c14 = C(GcsPaced);
+        int gen0 = GC.CollectionCount(0);
+
+        // Nothing is allocated outside the scopes in this loop.
+        for (int i = 0; i < 2000; i++)
+        {
+            PacingScope();
+        }
+
+        long paced = C(GcsPaced) - c14;
+        int gen0Gcs = GC.CollectionCount(0) - gen0;
+        if (pacing)
+        {
+            Check(paced > 0, $"counter 14 did not grow ({gen0Gcs} gen0 GCs over 2000 scopes of 100KB)");
+            if (smallGen0)
+            {
+                Check(gen0Gcs >= 25, $"{gen0Gcs} gen0 GCs over 2000 scopes of 100KB with a 4MB gen0 budget (counter 14 grew by {paced})");
+            }
+        }
+        else
+        {
+            Check(paced == 0, $"counter 14 grew by {paced} with pacing off");
+        }
+        GC.Collect();
+    }
 
     private static Node[] s_shared;
     private static int s_stressFailures;

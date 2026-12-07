@@ -1382,6 +1382,7 @@ bool         gc_heap::arena_enabled_p = false;
 size_t       gc_heap::arena_max_size = 0;
 size_t       gc_heap::arena_quantum = 0;
 bool         gc_heap::arena_verify_close_p = false;
+bool         gc_heap::arena_pace_at_close_p = false;
 arena_state* gc_heap::arena_open_list = nullptr;
 int64_t      gc_heap::arena_counters[arena_cnt_count];
 bool         gc_heap::arena_left_in_place_p = false;
