@@ -1079,7 +1079,8 @@ public:
 
     // Arena scope prototype. These are appended at the end of the interface so
     // that existing vtable slots do not move.
-    virtual bool EnterArenaScope(gc_alloc_context* acontext) PURE_VIRTUAL
+    // sizeHint: bytes the scope is expected to allocate, reserved at entry (0 = no hint).
+    virtual bool EnterArenaScope(gc_alloc_context* acontext, size_t sizeHint) PURE_VIRTUAL
     virtual void ExitArenaScope(gc_alloc_context* acontext) PURE_VIRTUAL
     virtual int64_t GetArenaCounter(gc_alloc_context* acontext, int id) PURE_VIRTUAL
 };

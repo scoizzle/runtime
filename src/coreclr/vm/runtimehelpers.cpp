@@ -274,6 +274,7 @@ static const Entry s_RuntimeHelpers[] =
     DllImportEntry(GCInterface_EnableNoGCRegionCallback)
     DllImportEntry(GCInterface_EndNoGCRegion)
     DllImportEntry(GCInterface_EnterArenaScope)
+    DllImportEntry(GCInterface_EnterArenaScopeSized)
     DllImportEntry(GCInterface_EnumerateConfigurationValues)
     DllImportEntry(GCInterface_ExitArenaScope)
     DllImportEntry(GCInterface_GetArenaCounter)

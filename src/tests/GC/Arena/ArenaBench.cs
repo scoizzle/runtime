@@ -8,6 +8,11 @@
 // GC._ExitArenaScope, bound by reflection; on a runtime without them the
 // calls are replaced by inert stubs) and prints one JSON line with GC counts,
 // promoted bytes, pause distribution, peak memory and arena counters.
+// --scope-size <bytes> (> 0) enters every scope with that size hint
+// (GC._EnterArenaScopeSized). With DOTNET_GCArenaReuseAtClose=1 the stricter
+// reuse contract applies (no reference of any kind into a scope at close); the
+// scoped body below meets it because RunIteration is a NoInlining method that
+// returns a primitive, so the scoped loop's frame never holds a scope object.
 //
 // The arena scope contract: while a scope is open, and at the moment it
 // closes, no heap object outside that scope's arena regions may refer to an
@@ -37,6 +42,8 @@ using System.Threading;
 internal sealed class Options
 {
     public bool Scope;
+    // > 0: scopes are entered with this size hint (GC._EnterArenaScopeSized).
+    public int ScopeSize;
     public int Threads = 1;
     public int Iterations = 10000;
     public int Bytes = 100000;
@@ -320,10 +327,12 @@ internal static class ArenaApi
 {
     public static bool Present;
     public static Func<bool> Enter;
+    public static Func<nuint, bool> EnterSized;
     public static Action Exit;
     public static Func<int, long> Counter;
 
     private static bool StubEnter() => false;
+    private static bool StubEnterSized(nuint sizeHint) => false;
     private static void StubExit() { }
     private static long StubCounter(int id) => 0;
 
@@ -333,6 +342,16 @@ internal static class ArenaApi
         MethodInfo enter = typeof(GC).GetMethod("_EnterArenaScope", flags);
         MethodInfo exit = typeof(GC).GetMethod("_ExitArenaScope", flags);
         MethodInfo counter = typeof(GC).GetMethod("_GetArenaCounter", flags);
+        MethodInfo enterSized = typeof(GC).GetMethod("_EnterArenaScopeSized", flags);
+        if (enterSized != null)
+        {
+            EnterSized = (Func<nuint, bool>)enterSized.CreateDelegate(typeof(Func<nuint, bool>));
+            RuntimeHelpers.PrepareMethod(enterSized.MethodHandle);
+        }
+        else
+        {
+            EnterSized = StubEnterSized;
+        }
 
         if (enter != null && exit != null && counter != null)
         {
@@ -436,6 +455,8 @@ internal sealed class Run
     {
         int iterations = _o.Iterations, bytes = _o.Bytes, think = _o.ThinkMs, period = expected.Length;
         Func<bool> enter = ArenaApi.Enter;
+        Func<nuint, bool> enterSized = ArenaApi.EnterSized;
+        nuint scopeSize = (nuint)_o.ScopeSize;
         Action exit = ArenaApi.Exit;
         long combined = 0, mismatches = 0, entered = 0, inert = 0;
         for (int i = 0; i < iterations; i++)
@@ -443,7 +464,7 @@ internal sealed class Run
             int k = i % period;
             ulong seed = Workload.IterationSeed(t, k);
             long sum;
-            bool open = enter();
+            bool open = (scopeSize != 0) ? enterSized(scopeSize) : enter();
             try
             {
                 sum = Workload.RunIteration(seed, bytes, think);
@@ -492,8 +513,8 @@ internal sealed class Run
         long c0 = GC.CollectionCount(0);
         WaitForListener(c0);
 
-        long[] arenaBefore = new long[15];
-        for (int id = 1; id < 15; id++) arenaBefore[id] = ArenaApi.Counter(id);
+        long[] arenaBefore = new long[CounterSlots];
+        foreach (int id in s_reportedCounters) arenaBefore[id] = ArenaApi.Counter(id);
         int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
         long allocBefore = GC.GetTotalAllocatedBytes(true);
         TimeSpan pauseBefore = GC.GetTotalPauseDuration();
@@ -514,8 +535,8 @@ internal sealed class Run
         TimeSpan pauseAfter = GC.GetTotalPauseDuration();
         long allocAfter = GC.GetTotalAllocatedBytes(true);
         int h0 = GC.CollectionCount(0), h1 = GC.CollectionCount(1), h2 = GC.CollectionCount(2);
-        long[] arenaAfter = new long[15];
-        for (int id = 1; id < 15; id++) arenaAfter[id] = ArenaApi.Counter(id);
+        long[] arenaAfter = new long[CounterSlots];
+        foreach (int id in s_reportedCounters) arenaAfter[id] = ArenaApi.Counter(id);
 
         bool listenerCaughtUp = WaitForListener(h0);
         Volatile.Write(ref GcListener.Sampling, 0);
@@ -574,6 +595,7 @@ internal sealed class Run
         var j = new Json();
         j.Str("label", o.Label);
         j.Str("mode", o.Scope ? "scope" : "plain");
+        j.Num("scopeSize", o.ScopeSize);
         j.Num("threads", o.Threads);
         j.Num("iterations", o.Iterations);
         j.Num("bytesPerIteration", o.Bytes);
@@ -622,19 +644,36 @@ internal sealed class Run
         j.Num("maxCommittedBytes", GcListener.MaxCommitted);
         j.Num("heapSamples", GcListener.HeapSamples);
         j.Num("maxHeapAfterGcBytes", GcListener.MaxHeapAfterGc);
-        for (int id = 1; id < 15; id++) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
+        foreach (int id in s_reportedCounters) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
         j.Str("checksum", checksum.ToString("x16", CultureInfo.InvariantCulture));
         j.Num("checksumMismatches", mismatches);
         return j.ToString();
     }
 
-    private static readonly string[] s_counterNames =
+    // Arena counter ids reported as deltas over the measured phase.
+    private const int CounterSlots = 35;
+    private static readonly int[] s_reportedCounters = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 30, 31, 32, 33, 34 };
+
+    private static readonly string[] s_counterNames = BuildCounterNames();
+
+    private static string[] BuildCounterNames()
     {
-        "open", "scopesOpened", "scopesClosed", "inertEnters", "arenaBytes", "regionsAcquired",
-        "regionsToGen0OnExit", "regionsToGen0OnCap", "regionsToGen0AtGC", "ephemeralGCsWithArena",
-        "arenaBytesWalkedAsRoots", "finalizableDiverted", "cumulativePromotedBytes", "closeChecks",
-        "gcsPacedAtClose",
-    };
+        string[] names = new string[CounterSlots];
+        string[] low =
+        {
+            "open", "scopesOpened", "scopesClosed", "inertEnters", "arenaBytes", "regionsAcquired",
+            "regionsToGen0OnExit", "regionsToGen0OnCap", "regionsToGen0AtGC", "ephemeralGCsWithArena",
+            "arenaBytesWalkedAsRoots", "finalizableDiverted", "cumulativePromotedBytes", "closeChecks",
+            "gcsPacedAtClose",
+        };
+        Array.Copy(low, names, low.Length);
+        names[30] = "sizedEnters";
+        names[31] = "lockFreeEnters";
+        names[32] = "regionsResetAtClose";
+        names[33] = "bytesReclaimedAtClose";
+        names[34] = "slowPathAllocs";
+        return names;
+    }
 
     private static double Percentile(long[] sorted, long count, int p)
     {
@@ -794,6 +833,7 @@ internal static class Program
                     o.Bytes = Positive(a, v);
                     break;
                 case "--think-ms": o.ThinkMs = NonNegative(a, v); break;
+                case "--scope-size": o.ScopeSize = NonNegative(a, v); break;
                 case "--warmup": o.Warmup = Positive(a, v); break;
                 case "--label": o.Label = v; break;
                 default: throw new ArgumentException("unknown option " + a);
