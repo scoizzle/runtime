@@ -5,6 +5,8 @@ Usage:
   run_matrix.py [--out DIR] [--warmup S] [--duration S] [--reps N] [--configs A,B,...] [--concs 1,8,...]
   run_matrix.py --safety [--out DIR]       C with DOTNET_GCArenaVerifyClose=2, conc 64, 20 s per scoped endpoint
   run_matrix.py --smoke [--out DIR]        every configuration and endpoint once, conc 8, 3 s, no warm-up
+  run_matrix.py --heavy [--roots DIR] ...  the heavy-request matrix S1-S6 (results/heavy-matrix.md); with
+                                           --safety, the heavy scoped endpoints under GCArenaVerifyClose=2
 
 Every server+client pair runs under the machine-wide measurement lock (flock on
 /tmp/arena-build.lock, the lock with-build-lock.sh takes), one lock per run, so
@@ -20,6 +22,7 @@ import argparse, fcntl, json, os, signal, statistics, subprocess, sys, time, url
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "../../../../.."))
 ROOTS = os.path.join(REPO, "artifacts/arena/aspnet")
+HEAVY_ROOTS = os.path.join(REPO, "artifacts/arena/aspnet-heavy")
 STOCK = os.path.join(ROOTS, "dotnet-stock/dotnet")
 ARENA = os.path.join(ROOTS, "dotnet-arena/dotnet")
 SERVER = os.path.join(HERE, "server/bin/Release/net12.0/Server.dll")
@@ -45,6 +48,30 @@ CONFIGS = {
     "F": (ARENA, WKS, ["/work"], [64, 256], {"isServerGC": False, "concurrent": False}),
 }
 SAFETY_ENV = dict(WKS, **UXS, DOTNET_GCArenaVerifyClose="2")
+SAFETY_ENDPOINTS = ["/json-scoped", "/sync-scoped"]
+
+# Heavy-request matrix (--heavy). "json" and "sync" are the light reference endpoints: their -buf
+# form unscoped, their -scoped twin under the arena switches.
+HEAVY_ALL = ["/heavy-work", "/heavy-sync", "/heavy-json", "/json-buf", "/sync-buf"]
+HEAVY_ONLY = ["/heavy-work", "/heavy-sync", "/heavy-json"]
+HEAVY_SCOPED = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]
+# GCGen0MaxBudget is the config the brief names (as GCDGen0MaxBudget, which the runtime does not
+# read); it only raises the cap on the dynamic gen0 budget. S6g sets the gen0 budget itself.
+GEN0_MAX = {"DOTNET_GCgen0MaxBudget": "0x10000000"}
+GEN0_SIZE = {"DOTNET_GCgen0size": "0x10000000"}
+HEAVY_CONFIGS = {
+    "S1": ("stock", WKS, HEAVY_ALL, CONCS, {"isServerGC": False, "concurrent": False}),
+    "S2": ("stock", {"DOTNET_gcServer": "0", "DOTNET_gcConcurrent": "1"}, HEAVY_ALL, CONCS, {"isServerGC": False, "concurrent": True}),
+    "S3": ("stock", {"DOTNET_gcServer": "1"}, HEAVY_ALL, CONCS, {"isServerGC": True}),
+    "S4": ("arena", WKS, HEAVY_ALL, CONCS, {"isServerGC": False, "concurrent": False}),
+    "S5": ("arena", dict(WKS, **UXS), HEAVY_SCOPED, CONCS, {"isServerGC": False, "concurrent": False}),
+    "S6": ("arena", dict(WKS, **GEN0_MAX), HEAVY_ONLY, CONCS, {"isServerGC": False, "concurrent": False}),
+    "S6g": ("arena", dict(WKS, **GEN0_SIZE), HEAVY_ONLY, CONCS, {"isServerGC": False, "concurrent": False}),
+    # Unsafe reuse (U X, no safe reset): known to crash; run once only to record that (--configs S5u --reps 1).
+    "S5u": ("arena", dict(WKS, **UX), ["/heavy-sync-scoped", "/heavy-json-scoped"], [64], {"isServerGC": False, "concurrent": False}),
+}
+HEAVY_DEFAULT = "S1,S2,S3,S4,S5,S6,S6g"
+HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped"]
 
 
 class Lock:
@@ -148,7 +175,7 @@ def get(d, key):
     for part in key.split("."):
         if d is None:
             return None
-        d = d.get(part)
+        d = d[int(part)] if isinstance(d, list) else d.get(part)
     return d
 
 
@@ -178,6 +205,11 @@ METRICS = [
     "server.arena.foldReasons.closeCheckSkipped_51", "server.arena.foldReasons.regionsFoldedAtGc_8",
     "server.arena.escapesByPath.store_43", "server.arena.escapesByPath.handle_44", "server.arena.escapesByPath.syncblock_45",
     "server.arena.checkMisses_52", "server.arena.safeMisses_53",
+    "server.peakCommittedBytes", "server.allocatedBytes", "server.requests", "server.pauseTotalMs", "server.wallMs",
+    "server.promotedShareOfAlloc", "server.m2DeadShare", "server.promotedAndDeadShareOfAlloc", "server.m2Intervals",
+    "server.gcMissed", "server.gcRecorded", "server.pausePerGcP50Ms", "server.pausePerGcP99Ms", "server.pausePerGcMaxMs",
+    "server.promotedPerEphemeralMean", "server.inFlightAtGcMean", "server.arena.bytesAllocated", "server.arena.scopesClosed",
+    "server.arena.counters.54", "server.gcConfig.heapCount",
 ]
 
 
@@ -253,6 +285,71 @@ def write_md(out, cells, failures, a):
     open(os.path.join(out, "results.md"), "w").write("\n".join(L) + "\n")
 
 
+HEAVY_FAMILIES = [("heavy-work", ["/heavy-work"]), ("heavy-sync", ["/heavy-sync", "/heavy-sync-scoped"]),
+                  ("heavy-json", ["/heavy-json", "/heavy-json-scoped"]), ("json (light reference)", ["/json-buf", "/json-scoped"]),
+                  ("sync (light reference)", ["/sync-buf", "/sync-scoped"])]
+
+
+def write_heavy_md(out, cells, failures, a):
+    I = lambda x: fmt(x, 1, 0)
+    P = lambda x: fmt(x, 100, 2)
+    P1 = lambda x: fmt(x, 100, 1)
+    MS = lambda x: fmt(x, 1 / 1000, 2)
+    MB = lambda x: fmt(x, 1 / (1024 * 1024), 0)
+    KB = lambda x: fmt(x, 1 / 1024, 1)
+    L = ["# Arena ASP.NET heavy-request matrix\n",
+         f"Each cell: {a.warmup:g} s warm-up, {a.duration:g} s measured, {a.reps} reps; median (min–max). "
+         f"Server on cores {SERVER_CPUS}, client on {CLIENT_CPUS} (dotnet-stock). Latency is client-side.\n",
+         "S1: stock, wks non-concurrent. S2: stock, wks concurrent. S3: stock, server GC (DATAS default). "
+         "S4: arena build, switches off. S5: arena, U X S (safe reset), -scoped twins. "
+         "S6: arena, switches off, GCgen0MaxBudget=256 MB. S6g: arena, switches off, GCgen0size=256 MB. "
+         "S4, S6 and S6g run wks non-concurrent.\n",
+         "promoted % = gen0 survivors as a share of bytes allocated; dead % = share of the bytes that entered gen1 "
+         "that were dead at the next gen1 GC (M2); prom+dead % = their product, the share of allocation promoted and then dead.\n"]
+    cols = [("req/s", "client.rps", I), ("p50 ms", "client.latP50Us", MS), ("p99 ms", "client.latP99Us", MS),
+            ("p99.9 ms", "client.latP999Us", MS), ("max ms", "client.latMaxUs", MS),
+            ("% reqs hit by gen0", "server.gen0DuringShare", P1), ("pause share %", "server.pauseShareWall", P),
+            ("gen0 GCs", "server.gen0Count", I), ("gen1", "server.gen1Count", I), ("gen2", "server.gen2Count", I),
+            ("peak RSS MB", "server.peakRssBytes", MB), ("peak committed MB", "server.peakCommittedBytes", MB),
+            ("KB/req", "server.bytesPerRequest", KB), ("KB/scope", "server.arena.bytesPerScope", KB),
+            ("promoted %", "server.promotedShareOfAlloc", P1), ("dead % (M2)", "server.m2DeadShare", P1),
+            ("prom+dead %", "server.promotedAndDeadShareOfAlloc", P1), ("% scopes reset", "server.arena.resetShare", P)]
+    for title, eps in HEAVY_FAMILIES:
+        rows = [c for c in cells if c["endpoint"] in eps]
+        if not rows:
+            continue
+        L.append(f"\n## {title}\n")
+        L.append("| cfg | endpoint | conc | n | " + " | ".join(c[0] for c in cols) + " |")
+        L.append("|---|---|---:|---:|" + "---:|" * len(cols))
+        for c in sorted(rows, key=lambda c: (c["conc"], list(CONFIGS).index(c["cfg"]))):
+            L.append(f"| {c['cfg']} | {c['endpoint']} | {c['conc']} | {c['n']} | " + " | ".join(col[2](c["metrics"][col[1]]) for col in cols) + " |")
+    L.append("\n## Arena scopes (S5)\n")
+    acols = [("opened", "server.arena.scopesOpened", I), ("reset", "server.arena.scopesReset", I), ("folded", "server.arena.scopesFolded", I),
+             ("escaped at close (42)", "server.arena.foldReasons.escapedAtClose_42", I),
+             ("escaped, folded at GC (46)", "server.arena.foldReasons.escapedFoldedAtGc_46", I),
+             ("close-check folds (47)", "server.arena.foldReasons.closeCheckFolds_47", I),
+             ("root folds (50)", "server.arena.foldReasons.closeCheckRootFolds_50", I),
+             ("check skipped (51)", "server.arena.foldReasons.closeCheckSkipped_51", I),
+             ("c52/c53", None, None),
+             ("check ns/close (54/closes)", "server.arena.checkNanosPerClose", I), ("KB/scope", "server.arena.bytesPerScope", KB)]
+    L.append("| endpoint | conc | " + " | ".join(c[0] for c in acols) + " |")
+    L.append("|---|---:|" + "---:|" * len(acols))
+    for c in cells:
+        if c["cfg"] != "S5":
+            continue
+        m = c["metrics"]
+        vals = ["/".join(I(m[k]).split(" ")[0] for k in ("server.arena.checkMisses_52", "server.arena.safeMisses_53")) if col[1] is None
+                else col[2](m[col[1]]) for col in acols]
+        L.append(f"| {c['endpoint']} | {c['conc']} | " + " | ".join(vals) + " |")
+    if failures:
+        L.append("\n## Failures\n")
+        for f in failures:
+            L.append(f"### {f['name']}\n\n{f['error']}\n\nserver log, last 20 lines:\n\n```\n{f.get('serverTail', '')}```\n")
+            if f.get("clientTail"):
+                L.append(f"client log, last 20 lines:\n\n```\n{f['clientTail']}```\n")
+    open(os.path.join(out, "results.md"), "w").write("\n".join(L) + "\n")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(ROOTS, "matrix"))
@@ -263,7 +360,22 @@ def main():
     ap.add_argument("--concs", default=None)
     ap.add_argument("--safety", action="store_true")
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--heavy", action="store_true")
+    ap.add_argument("--roots", default=None)
     a = ap.parse_args()
+    if a.heavy:
+        global STOCK, ARENA, SAFETY_ENDPOINTS
+        roots = a.roots or HEAVY_ROOTS
+        STOCK = os.path.join(roots, "dotnet-stock/dotnet")
+        ARENA = os.path.join(roots, "dotnet-arena/dotnet")
+        CONFIGS.clear()
+        for k, (root, env, eps, concs, expect) in HEAVY_CONFIGS.items():
+            CONFIGS[k] = (STOCK if root == "stock" else ARENA, env, eps, concs, expect)
+        SAFETY_ENDPOINTS = HEAVY_SAFETY_ENDPOINTS
+        if a.configs == "A,B,C,D,E,F":
+            a.configs = HEAVY_DEFAULT
+        if a.out == os.path.join(ROOTS, "matrix"):
+            a.out = os.path.join(roots, "matrix")
     os.makedirs(os.path.join(a.out, "runs"), exist_ok=True)
     os.makedirs(os.path.join(a.out, "logs"), exist_ok=True)
     for f in (STOCK, ARENA, SERVER, CLIENT):
@@ -273,7 +385,7 @@ def main():
     if a.safety:
         out = []
         ok = True
-        for ep in ["/json-scoped", "/sync-scoped"]:
+        for ep in SAFETY_ENDPOINTS:
             name = "safety" + ep.replace("/", "_")
             res, fail = run_one(a.out, name, ARENA, SAFETY_ENV, ep, 64, a.warmup, a.duration, {"isServerGC": False, "concurrent": False})
             if fail:
@@ -301,7 +413,8 @@ def main():
                     print(json.dumps(fail, indent=1))
                     continue
                 ar = res["server"]["arena"]
-                print(f"{cfg} {ep}: rps={res['client']['rps']:.0f} non200={res['client']['non200']} arena present={ar['present']} "
+                print(f"{cfg} {ep}: rps={res['client']['rps']:.0f} non200={res['client']['non200']} bytes/req={res['server']['bytesPerRequest']:.0f} "
+                      f"arena present={ar['present']} "
                       f"opened={ar['scopesOpened']} reset={ar['scopesReset']} folded={ar['scopesFolded']} inert={ar['inertEnters']} "
                       f"log={res['serverLogHead'].splitlines()[0] if res['serverLogHead'] else ''}")
         return 1 if fails else 0
@@ -336,7 +449,7 @@ def main():
     results = {"started": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(started)), "elapsedS": time.time() - started,
                "params": vars(a), "cells": cells, "failures": failures, "raw": raw}
     json.dump(results, open(os.path.join(a.out, "results.json"), "w"), indent=1)
-    write_md(a.out, cells, failures, a)
+    (write_heavy_md if a.heavy else write_md)(a.out, cells, failures, a)
     print(os.path.join(a.out, "results.md"))
     return 0
 
