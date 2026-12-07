@@ -987,9 +987,13 @@ namespace
                 {
                     holder.AppendUTF8("@threadstatic-table");
                 }
-                else if (pHolderMT != NULL && (pHolderMT->IsValueType() || e->flags == 4 /* poh */))
+                else if (pHolderMT != NULL &&
+                         (pHolderMT->IsValueType() ||
+                          ((e->flags == 2 || e->flags == 4) && pHolderMT->IsArray() &&
+                           pHolderMT->GetArrayElementTypeHandle() == TypeHandle(g_pObjectClass))))
                 {
-                    // A static box (any generation) or a statics table (pinned heap).
+                    // A static box (any generation) or a statics table (an
+                    // object[] of the pinned handle table, gen2 or pinned heap).
                     FieldDesc* pFD;
                     MethodTable* pOwner = ArenaFindStaticOwner(
                         pHolderMT->IsValueType() ? 0 : (TADDR)e->slot,
@@ -999,10 +1003,7 @@ namespace
                         holder.AppendUTF8(pHolderMT->IsValueType() ? "@static-box:" : "@static:");
                         ArenaAppendStatic(holder, pOwner, pFD);
                     }
-                    else if (!pHolderMT->IsValueType())
-                    {
-                        holder.AppendUTF8("@pinned-unresolved");
-                    }
+
                 }
                 const char* gen;
                 switch (e->flags)

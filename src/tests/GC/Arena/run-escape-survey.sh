@@ -133,8 +133,8 @@ out.append("- Phases are measured iterations per thread: 1, 2-10, 11-100, 101-1,
            "thread (each line carries the closing thread's managed id and is followed by that thread's `ARENA ITER` marker). The JSON "
            "`violationsPhase*` fields read the process-wide counter 37 around each iteration and are approximate with 12 threads.")
 out.append("- Triple = (obj, holder, kind): obj is the type of the scope object referred to; holder is, for heap, the type of the referring object "
-           "(with `@static:Class::field`, `@static-box:...`, `@threadstatic:Class` when it is a statics table, static box or thread static base; "
-           "`@pinned-unresolved` for a pinned-heap object that is not a resolvable statics table), for stack the method of the frame "
+           "(with `@static:Class::field`, `@static-box:...`, `@threadstatic:Class` when it is a statics table, static box or thread static base; an `object[]` in gen2 or the pinned heap is looked up as a statics table of a "
+           "non-collectible type), for stack the method of the frame "
            "(`<thread-static-table-root>` / `<non-stack-root>` when the root is not a frame slot of the closing thread), for handle the handle type, "
            "for syncblock the object type.")
 if quick:
