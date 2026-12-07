@@ -1696,19 +1696,34 @@ enum arena_counter_id
     arena_cnt_violations_stack = 39,
     arena_cnt_violations_handle = 40,
     arena_cnt_violations_syncblock = 41,
-    // Safe reset (GCArenaSafeReset): closes folded because an escape was
-    // recorded, escaped regions by the path that recorded the first escape
-    // (counted when the region is folded), scopes folded at the start of a
-    // GC because they had escaped, and closes the oracle found a missed
-    // escape at (resets only).
+    // Safe reset (GCArenaSafeReset), escape tracking (write barrier and
+    // escape hooks): closes folded because an escape was recorded (the close
+    // check does not run for them), escaped regions by the path that recorded
+    // the first escape (counted when the region is folded), scopes folded at
+    // the start of a GC because they had escaped.
     arena_cnt_safe_escaped_closes = 42,
     arena_cnt_safe_escapes_store = 43,
     arena_cnt_safe_escapes_handle = 44,
     arena_cnt_safe_escapes_syncblock = 45,
     arena_cnt_safe_escaped_gc_folds = 46,
-    // 47 to 52 are reserved for the close-time root checks.
+    // Safe reset at close, the EE's check of the closing thread's own roots:
+    // closes it folded (any reason), closes with a conservative stack hit, of
+    // those the ones the precise walk cleared (reset), closes folded because
+    // a root outside the stack frames refers into the scope, closes whose
+    // check the per-site back-off skipped (they fold), resets the oracle
+    // found a root of the closing thread referring into (misses of the
+    // check), and the total time spent in the check in nanoseconds.
+    arena_cnt_check_folds = 47,
+    arena_cnt_check_stack_hits = 48,
+    arena_cnt_check_stack_cleared = 49,
+    arena_cnt_check_root_folds = 50,
+    arena_cnt_check_skipped = 51,
+    arena_cnt_check_misses = 52,
+    // Resets the oracle found any other reference into (missed escapes:
+    // heap, handle, sync block, or a root of another thread).
     arena_cnt_safe_misses = 53,
-    arena_cnt_count = 54
+    arena_cnt_check_nanos = 54,
+    arena_cnt_count = 55
 };
 
 // Kinds of violation the counting oracle records (counters 38 to 41).
@@ -2639,7 +2654,9 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_start_scope (arena_state* arena, alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD size_t arena_block_size (arena_state* arena, heap_segment* region, size_t size_hint);
     PER_HEAP_ISOLATED_METHOD void arena_hand_out_block (arena_state* arena, alloc_context* acontext, heap_segment* region, size_t limit);
-    PER_HEAP_ISOLATED_METHOD void arena_exit (alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_exit (alloc_context* acontext, bool checked_reset_p = false);
+    PER_HEAP_ISOLATED_METHOD size_t arena_get_close_ranges (alloc_context* acontext, uint8_t** ranges, size_t max_ranges);
+    PER_HEAP_ISOLATED_METHOD void arena_exit_checked (alloc_context* acontext, uint32_t flags, uint64_t check_nanos);
     PER_HEAP_ISOLATED_METHOD bool arena_exit_locked (arena_state* arena, alloc_context* acontext, bool reuse_p);
     PER_HEAP_ISOLATED_METHOD void arena_reset_scope (arena_state* arena, alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_release_region (heap_segment* region);
@@ -2667,7 +2684,7 @@ private:
     PER_HEAP_ISOLATED_METHOD bool arena_note_violation (int kind);
     PER_HEAP_ISOLATED_METHOD bool arena_count_violation ();
     PER_HEAP_ISOLATED_METHOD void arena_verify_suspend ();
-    PER_HEAP_ISOLATED_METHOD bool arena_verify_suspended (arena_state* arena, bool closing_p);
+    PER_HEAP_ISOLATED_METHOD bool arena_verify_suspended (arena_state* arena, bool closing_p, bool checked_reset_p = false);
     PER_HEAP_ISOLATED_METHOD void arena_check_strict (arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_violation (int violation_kind, const char* kind, void* where, uint8_t* target);
     static void arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32_t flags);
@@ -2711,17 +2728,26 @@ private:
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_pace_at_close_p;
     // GCArenaReuseAtClose: reset and cache a closing scope's region instead of folding it.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_reuse_p;
-    // GCArenaSafeReset with reuse: escapes are recorded in the escape table
+    // GCArenaSafeReset (with reuse): a scope is reset only when no escape
+    // was recorded and the EE's check of the closing thread's roots found no
+    // reference into it; it is folded otherwise.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_safe_reset_p;
+    // Safe reset, escape tracking: escapes are recorded in the escape table
     // (g_gc_arena_escape_table) and an escaped scope is folded, at close or at
-    // the start of the next GC.
+    // the start of the next GC. Set when the table exists (x64 Unix).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_safe_p;
     // Safe reset only: every store path records escapes, so a scope with no
     // recorded escape may be reset. False when the EE could not install the
     // escape-recording write barrier; every close then folds.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_safe_reset_covered_p;
     // Set while the oracle checks a close that safe reset decided to reset: a
-    // violation found then is an escape the barriers missed.
+    // violation found then is an escape safe reset missed.
     PER_HEAP_ISOLATED_FIELD_SINGLE_GC bool arena_safe_check_p;
+    // Set while the oracle checks a close safe reset decided to reset: the
+    // closing thread, and whether the oracle found a root of that thread
+    // referring into the scope (a miss of the close check).
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC Thread* arena_verify_check_thread;
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC bool arena_verify_miss_p;
     // Allocated bytes handed out (or retired) by arena code that may run
     // without more_space_lock_soh. total_alloc_bytes_soh is only changed under
     // that lock, so these are kept apart and added to GetTotalAllocatedBytes.

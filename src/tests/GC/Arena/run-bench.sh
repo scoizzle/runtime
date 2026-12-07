@@ -124,7 +124,8 @@ declare -A shape_args=(
 # reuse-scope under the counting oracle (DOTNET_GCArenaVerifyClose=2: every
 # close is checked, a violation is counted in counter 37 and the scope folded).
 # reuse-scope-safe: reuse-scope with DOTNET_GCArenaSafeReset=1 (escapes are
-# recorded; a scope with a recorded escape is folded, the rest are reset).
+# recorded and each close checks the closing thread's roots; a scope with a
+# recorded escape or a root hit is folded, the rest are reset).
 all_configs=(off-plain off-scope on-scope on-scope-nopace on-scope-q8k forcegen0-scope biggen0-plain wb3-plain wb3-scope sized-scope reuse-scope reuse-scope-nosize reuse-scope-count reuse-scope-safe)
 declare -A config_env=(
     [off-plain]=""

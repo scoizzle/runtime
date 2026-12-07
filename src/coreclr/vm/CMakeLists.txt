@@ -309,6 +309,7 @@ set(GC_HEADERS_DAC
 set(VM_SOURCES_WKS
     ${VM_SOURCES_DAC_AND_WKS_COMMON}
     appdomainnative.cpp
+    arenaclosecheck.cpp
     arraynative.cpp
     assemblynative.cpp
     assemblyprobeextension.cpp
@@ -428,6 +429,7 @@ set(VM_HEADERS_WKS
     ${VM_HEADERS_DAC_AND_WKS_COMMON}
     ../inc/jithelpers.h
     appdomainnative.hpp
+    arenaclosecheck.h
     arraynative.h
     arraynative.inl
     assemblynative.hpp

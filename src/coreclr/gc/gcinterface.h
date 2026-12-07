@@ -11,7 +11,7 @@
 // The minor version of the IGCHeap interface. Non-breaking changes are required
 // to bump the minor version number. GCs and EEs with minor version number
 // mismatches can still interoperate correctly, with some care.
-#define GC_INTERFACE_MINOR_VERSION 12
+#define GC_INTERFACE_MINOR_VERSION 13
 
 // The major version of the IGCToCLR interface. Breaking changes to this interface
 // require bumps in the major version number.
@@ -1110,9 +1110,37 @@ public:
     // block is charged only when it is retired, by the bytes used). Valid
     // with the EE suspended; GetTotalAllocatedBytesPrecise adds it per context.
     virtual int64_t GetArenaCounter(gc_alloc_context* acontext, int id) PURE_VIRTUAL
+
+    // Safe reset at close (GCArenaSafeReset). The EE checks the closing
+    // thread's own roots before the close and passes the outcome to
+    // ExitArenaScopeChecked. Both are called on the owning thread in
+    // cooperative mode, with no GC-safe point in between.
+    //
+    // GetArenaScopeRanges writes the address ranges [ranges[2i], ranges[2i+1])
+    // that hold every object of the context's open scope and returns their
+    // number. It returns 0 when this close cannot reset the scope (safe reset
+    // off, no scope open, the scope spilled or holds no region), so no check
+    // is needed, and a number larger than maxRanges when they do not fit (the
+    // caller then folds).
+    virtual size_t GetArenaScopeRanges(gc_alloc_context* acontext, uint8_t** ranges, size_t maxRanges) PURE_VIRTUAL
+    // Closes the scope like ExitArenaScope. flags are GC_ARENA_CLOSE_* bits:
+    // with GC_ARENA_CLOSE_FOLD the scope is folded into gen0 instead of being
+    // reset; the others only record what the check saw. checkNanos is the
+    // time the check took.
+    virtual void ExitArenaScopeChecked(gc_alloc_context* acontext, uint32_t flags, uint64_t checkNanos) PURE_VIRTUAL
 };
 
 #define GC_ARENA_UNCHARGED_BYTES (-1)
+// GetArenaCounter id (not a counter): 1 if GCArenaSafeReset is in effect
+// (reuse at close is on and arena scopes are enabled), 0 otherwise.
+#define GC_ARENA_SAFE_RESET_ENABLED (-2)
+
+// Flags of IGCHeap::ExitArenaScopeChecked.
+#define GC_ARENA_CLOSE_FOLD           0x1   // fold instead of resetting
+#define GC_ARENA_CLOSE_STACK_HIT      0x2   // the conservative stack scan found a word in the scope
+#define GC_ARENA_CLOSE_STACK_CLEARED  0x4   // ... and the precise walk cleared every hit
+#define GC_ARENA_CLOSE_ROOT_HIT       0x8   // a root outside the stack frames refers into the scope
+#define GC_ARENA_CLOSE_SKIPPED        0x10  // the per-site back-off skipped the check
 
 #ifdef WRITE_BARRIER_CHECK
 void updateGCShadow(Object** ptr, Object* val);
