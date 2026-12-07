@@ -36,10 +36,11 @@
 //      (an older frame reports such a register at the slot a younger frame
 //      saved it to). The scope is
 //      reset only if no reported slot refers into it and every hit lies in a
-//      managed frame the walk visited: an unreported slot of a managed frame
-//      is dead (a GC here would not update it, so it can never be used as a
-//      reference again without being redefined). A hit anywhere else (a native
-//      frame, a gap the walk skipped) folds.
+//      managed frame the walk visited or above the outermost managed frame of
+//      a walk that reached the end of the stack: an unreported slot is dead
+//      (a GC here would not update it, so it can never be used as a reference
+//      again without being redefined). A hit anywhere else (a native frame
+//      between managed frames, a gap the walk skipped) folds.
 //
 // No GC can start between the check and the close: the thread stays in
 // cooperative mode from the check through the GC's close call and reaches no
@@ -61,6 +62,7 @@
 #include "frames.h"
 #include "stackwalk.h"
 #include <minipal/time.h>
+#include <dlfcn.h>
 
 int ArenaCloseCheck::s_enabled = -1;
 
@@ -114,6 +116,9 @@ namespace
         size_t hitCount;
         size_t nextHit;
         bool uncovered;
+        TADDR outerCallerSp;    // caller SP of the outermost managed frame walked
+        int64_t* prof;          // GCArenaCheckLog=3: phase timestamps (roots, scan, walk)
+        size_t outerHits;       // hits cleared above the outermost managed frame (diagnostic)
         ScanContext sc;
         GCCONTEXT gcctx;
 
@@ -161,6 +166,7 @@ namespace
                 return SWA_ABORT;
             }
             TADDR callerSp = pCF->GetCallerSp();
+            check->outerCallerSp = max(check->outerCallerSp, callerSp);
             while ((check->nextHit < check->hitCount) && (check->hits[check->nextHit] < callerSp))
             {
                 check->nextHit++;
@@ -192,6 +198,295 @@ namespace
         return SWA_CONTINUE;
     }
 
+    // ---------------------------------------------------------------------
+    // Diagnostic (DOTNET_GCArenaCheckLog), to stderr: 1 prints every close
+    // the check folds because of a stack hit, 2 also every close whose hits
+    // were cleared. For each hit: its address, offset from the call-site SP,
+    // the frame that holds it (managed method and bounds, or its neighbours
+    // and the nearest module word below it for a native frame) and what a
+    // full precise walk reported in that frame. 3 instead prints one line per
+    // check with the stack depth and the time of each phase. Inert (a load
+    // and a branch per checked close) when unset.
+
+    int s_logLevel = -1;
+
+    int LogLevel()
+    {
+        LIMITED_METHOD_CONTRACT;
+        int level = s_logLevel;
+        if (level < 0)
+        {
+            static const CLRConfig::ConfigDWORDInfo info = { W("GCArenaCheckLog"), 0, CLRConfig::LookupOptions::Default };
+            level = (int)CLRConfig::GetConfigValue(info);
+            s_logLevel = level;
+        }
+        return level;
+    }
+
+    const size_t ARENA_LOG_FRAMES = 256;
+    const size_t ARENA_LOG_SLOTS = 1024;
+
+    struct ArenaLogFrame
+    {
+        TADDR sp;           // frameless: SP; else the Frame's address
+        TADDR callerSp;     // frameless only
+        MethodDesc* pMD;
+        Frame* pFrame;
+        bool frameless;
+        bool funclet;
+        uint32_t relOffset;
+    };
+
+    struct ArenaLogSlot
+    {
+        TADDR addr;
+        TADDR value;
+        uint32_t frame;
+    };
+
+    struct ArenaLog
+    {
+        ArenaCheck* check;
+        ArenaLogFrame frames[ARENA_LOG_FRAMES];
+        size_t frameCount;
+        ArenaLogSlot slots[ARENA_LOG_SLOTS];
+        size_t slotCount;
+        bool truncated;
+        ScanContext sc;
+        GCCONTEXT gcctx;
+    };
+
+    void ArenaLogPromote(PTR_PTR_Object ppObj, ScanContext* sc, uint32_t flags)
+    {
+        LIMITED_METHOD_CONTRACT;
+        ArenaLog* log = (ArenaLog*)sc->_unused1;
+        if (log->slotCount < ARENA_LOG_SLOTS)
+        {
+            ArenaLogSlot* slot = &log->slots[log->slotCount++];
+            slot->addr = (TADDR)ppObj;
+            slot->value = (TADDR)*ppObj;
+            slot->frame = (uint32_t)(log->frameCount - 1);
+        }
+        else
+        {
+            log->truncated = true;
+        }
+    }
+
+    StackWalkAction ArenaLogCrawl(CrawlFrame* pCF, VOID* pData)
+    {
+        WRAPPER_NO_CONTRACT;
+        ArenaLog* log = (ArenaLog*)pData;
+        if (log->frameCount == ARENA_LOG_FRAMES)
+        {
+            log->truncated = true;
+            return SWA_ABORT;
+        }
+        ArenaLogFrame* f = &log->frames[log->frameCount++];
+        f->frameless = pCF->IsFrameless();
+        f->pMD = pCF->GetFunction();
+        f->pFrame = pCF->GetFrame();
+        f->funclet = f->frameless && pCF->IsFunclet();
+        f->relOffset = f->frameless ? pCF->GetRelOffset() : 0;
+        if (f->frameless)
+        {
+            f->sp = GetRegdisplaySP(pCF->GetRegisterSet());
+            f->callerSp = pCF->GetCallerSp();
+        }
+        else
+        {
+            f->sp = (TADDR)f->pFrame;
+            f->callerSp = 0;
+        }
+        GcStackCrawlCallBack(pCF, &log->gcctx);
+        return SWA_CONTINUE;
+    }
+
+    const char* LogFrameName(const ArenaLogFrame* f)
+    {
+        LIMITED_METHOD_CONTRACT;
+        if (!f->frameless && (f->pFrame != NULL))
+        {
+            LPCSTR name = Frame::GetFrameTypeName(f->pFrame->GetFrameIdentifier());
+            return (name != NULL) ? name : "Frame?";
+        }
+        if (f->pMD != NULL)
+        {
+            LPCUTF8 name = f->pMD->GetName();
+            return (name != NULL) ? name : "?";
+        }
+        return "?";
+    }
+
+    // The nearest word at or below addr (up to 64 words) that is a return
+    // address into a native module: a hint at the native frame holding addr.
+    void LogNativeHint(TADDR addr, TADDR scanStart)
+    {
+        LIMITED_METHOD_CONTRACT;
+        for (TADDR* p = (TADDR*)addr; (p >= (TADDR*)scanStart) && (p > (TADDR*)addr - 64); p--)
+        {
+            Dl_info info;
+            if ((*p > 0x10000) && (dladdr((void*)*p, &info) != 0) && (info.dli_fname != NULL))
+            {
+                fprintf(stderr, "        nearest module word below at %p (-0x%zx): %s+0x%zx (%s)\n",
+                    (void*)p, (size_t)(addr - (TADDR)p), (info.dli_sname != NULL) ? info.dli_sname : "",
+                    (size_t)(*p - (TADDR)info.dli_fbase), info.dli_fname);
+                return;
+            }
+        }
+        fprintf(stderr, "        no module word within 64 words below\n");
+    }
+
+    void LogFold(Thread* pThread, ArenaCheck* check, uint32_t flags, TADDR scanStart, TADDR stackBase)
+    {
+        CONTRACTL
+        {
+            NOTHROW;
+            GC_NOTRIGGER;
+            MODE_COOPERATIVE;
+        }
+        CONTRACTL_END;
+
+        // GetName must not load anything here, as in the walk.
+        ENABLE_FORBID_GC_LOADER_USE_IN_THIS_SCOPE();
+
+        ArenaLog* log = new (nothrow) ArenaLog;
+        if (log == NULL)
+        {
+            return;
+        }
+        log->check = check;
+        log->frameCount = 0;
+        log->slotCount = 0;
+        log->truncated = false;
+        log->sc = ScanContext();
+        log->sc.thread_under_crawl = pThread;
+        log->sc.stack_limit = scanStart;
+        log->sc.promotion = TRUE;
+        log->sc._unused1 = log;
+        log->gcctx.f = &ArenaLogPromote;
+        log->gcctx.sc = &log->sc;
+        log->gcctx.cf = NULL;
+        log->gcctx.pScannedSlots = NULL;
+        pThread->StackWalkFrames(&ArenaLogCrawl, log,
+            ALLOW_ASYNC_STACK_WALK | ALLOW_INVALID_OBJECTS | GC_FUNCLET_REFERENCE_REPORTING | GC_ROOT_SCAN);
+        delete log->gcctx.pScannedSlots;
+
+        const char* reason = "cleared";
+        if ((flags & GC_ARENA_CLOSE_FOLD) != 0)
+        {
+            reason = check->hit ? "reported-slot" : check->uncovered ? "uncovered" :
+                (check->hits == NULL) ? "too-many-hits" : "walk-ended";
+        }
+        fprintf(stderr, "ARENA CHECK %s tid=%u callsite_sp=%p stack_base=%p span=[%p,%p] frames=%zu slots=%zu outer_hits_cleared=%zu%s\n",
+            reason, (unsigned)pThread->GetOSThreadId(), (void*)scanStart, (void*)stackBase, check->lo, check->lo + check->span,
+            log->frameCount, log->slotCount, check->outerHits, log->truncated ? " (truncated)" : "");
+
+        TADDR outermost = 0;
+        for (size_t k = 0; k < log->frameCount; k++)
+        {
+            if (log->frames[k].frameless)
+            {
+                outermost = max(outermost, log->frames[k].callerSp);
+            }
+        }
+
+        size_t hitCount = 0;
+        for (TADDR* p = (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR)); p < (TADDR*)stackBase; p++)
+        {
+            uint8_t* v = (uint8_t*)*p;
+            if (!check->InScope(v))
+            {
+                continue;
+            }
+            hitCount++;
+            TADDR a = (TADDR)p;
+            fprintf(stderr, "  hit %p (sp+0x%zx) value=%p\n", (void*)a, (size_t)(a - scanStart), v);
+
+            bool found = false;
+            for (size_t k = 0; k < log->frameCount; k++)
+            {
+                ArenaLogFrame* f = &log->frames[k];
+                if (f->frameless && (a >= f->sp) && (a < f->callerSp))
+                {
+                    size_t reported = 0, inScope = 0;
+                    bool exact = false;
+                    for (size_t i = 0; i < log->slotCount; i++)
+                    {
+                        if (log->slots[i].frame == k)
+                        {
+                            reported++;
+                            if (check->InScope((uint8_t*)log->slots[i].value))
+                            {
+                                inScope++;
+                                fprintf(stderr, "        reported in-scope slot %p = %p\n", (void*)log->slots[i].addr, (void*)log->slots[i].value);
+                            }
+                            if (log->slots[i].addr == a)
+                            {
+                                exact = true;
+                            }
+                        }
+                    }
+                    fprintf(stderr, "    in managed frame #%zu %s%s [%p,%p) off=0x%x frame+0x%zx: walk reported %zu slots (%zu in scope), this slot %s\n",
+                        k, LogFrameName(f), f->funclet ? " (funclet)" : "", (void*)f->sp, (void*)f->callerSp, f->relOffset,
+                        (size_t)(a - f->sp), reported, inScope, exact ? "REPORTED" : "not reported");
+                    found = true;
+                    break;
+                }
+            }
+            if (found)
+            {
+                continue;
+            }
+
+            // Not in a managed frame: name the neighbours.
+            const ArenaLogFrame* below = NULL;
+            const ArenaLogFrame* above = NULL;
+            size_t belowK = 0, aboveK = 0;
+            for (size_t k = 0; k < log->frameCount; k++)
+            {
+                const ArenaLogFrame* f = &log->frames[k];
+                TADDR top = f->frameless ? f->callerSp : f->sp;
+                TADDR bottom = f->sp;
+                if ((top <= a) && ((below == NULL) || (top > (below->frameless ? below->callerSp : below->sp))))
+                {
+                    below = f;
+                    belowK = k;
+                }
+                if ((bottom > a) && ((above == NULL) || (bottom < above->sp)))
+                {
+                    above = f;
+                    aboveK = k;
+                }
+            }
+            fprintf(stderr, "    %s: below it #%zu %s %s %p, above it #%zu %s %s %p\n",
+                (a >= outermost) ? "above the outermost managed frame" : "between frames",
+                belowK, (below != NULL) ? LogFrameName(below) : "-", (below != NULL && below->frameless) ? "callerSp" : "frame",
+                (below != NULL) ? (void*)(below->frameless ? below->callerSp : below->sp) : NULL,
+                aboveK, (above != NULL) ? LogFrameName(above) : "-", (above != NULL && above->frameless) ? "sp" : "frame",
+                (above != NULL) ? (void*)above->sp : NULL);
+            LogNativeHint(a, scanStart);
+        }
+
+        fprintf(stderr, "  %zu hits; frames:\n", hitCount);
+        for (size_t k = 0; k < log->frameCount; k++)
+        {
+            const ArenaLogFrame* f = &log->frames[k];
+            if (f->frameless)
+            {
+                fprintf(stderr, "    #%zu %s%s [%p,%p) off=0x%x\n", k, LogFrameName(f), f->funclet ? " (funclet)" : "",
+                    (void*)f->sp, (void*)f->callerSp, f->relOffset);
+            }
+            else
+            {
+                fprintf(stderr, "    #%zu Frame %s at %p%s%s\n", k, LogFrameName(f), (void*)f->sp,
+                    (f->pMD != NULL) ? " for " : "", (f->pMD != NULL) ? f->pMD->GetName() : "");
+            }
+        }
+        fflush(stderr);
+        delete log;
+    }
+
     // Returns GC_ARENA_CLOSE_* flags.
     uint32_t RunCheck(Thread* pThread, ArenaCheck* check, TADDR scanStart, TADDR stackBase)
     {
@@ -212,23 +507,48 @@ namespace
         {
             return GC_ARENA_CLOSE_FOLD | GC_ARENA_CLOSE_ROOT_HIT;
         }
+        if (check->prof != NULL)
+        {
+            check->prof[0] = minipal_hires_ticks();
+        }
 
         // 2. Conservative scan of [scanStart, stackBase).
+        // Four words per step with one branch: most words are far outside
+        // [lo, lo + span], and the scan is most of a check without hits.
         TADDR hits[ARENA_MAX_HITS];
         size_t hitCount = 0;
-        uint8_t* lo = check->lo;
+        TADDR lo = (TADDR)check->lo;
         size_t span = check->span;
-        for (TADDR* p = (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR)); p < (TADDR*)stackBase; p++)
+        TADDR* p = (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR));
+        TADDR* end = (TADDR*)stackBase;
+        while (p < end)
         {
-            uint8_t* v = (uint8_t*)*p;
-            if (((size_t)(v - lo) <= span) && check->InScope(v))
+            TADDR* next = p + 1;
+            if (end - p >= 4)
             {
-                if (hitCount == ARENA_MAX_HITS)
+                size_t d = min(min(p[0] - lo, p[1] - lo), min(p[2] - lo, p[3] - lo));
+                next = p + 4;
+                if (d > span)
                 {
-                    return GC_ARENA_CLOSE_FOLD | GC_ARENA_CLOSE_STACK_HIT;
+                    p = next;
+                    continue;
                 }
-                hits[hitCount++] = (TADDR)p;
             }
+            for (; p < next; p++)
+            {
+                if (((size_t)(*p - lo) <= span) && check->InScope((uint8_t*)*p))
+                {
+                    if (hitCount == ARENA_MAX_HITS)
+                    {
+                        return GC_ARENA_CLOSE_FOLD | GC_ARENA_CLOSE_STACK_HIT;
+                    }
+                    hits[hitCount++] = (TADDR)p;
+                }
+            }
+        }
+        if (check->prof != NULL)
+        {
+            check->prof[1] = minipal_hires_ticks();
         }
         if (hitCount == 0)
         {
@@ -240,20 +560,47 @@ namespace
         check->hitCount = hitCount;
         check->nextHit = 0;
         check->uncovered = false;
+        check->outerCallerSp = 0;
         check->gcctx.f = &ArenaCheckPromote;
         check->gcctx.sc = &check->sc;
         check->gcctx.cf = NULL;
         check->gcctx.pScannedSlots = NULL;
+        StackWalkAction walk;
         {
             ENABLE_FORBID_GC_LOADER_USE_IN_THIS_SCOPE();
-            pThread->StackWalkFrames(&ArenaCheckCrawl, check,
+            walk = pThread->StackWalkFrames(&ArenaCheckCrawl, check,
                 ALLOW_ASYNC_STACK_WALK | ALLOW_INVALID_OBJECTS | GC_FUNCLET_REFERENCE_REPORTING | GC_ROOT_SCAN);
         }
         delete check->gcctx.pScannedSlots;
+        if (check->prof != NULL)
+        {
+            check->prof[2] = minipal_hires_ticks();
+        }
 
-        if (check->hit || check->uncovered || (check->nextHit != check->hitCount))
+        if (check->hit || check->uncovered)
         {
             return GC_ARENA_CLOSE_FOLD | GC_ARENA_CLOSE_STACK_HIT;
+        }
+        if (check->nextHit != check->hitCount)
+        {
+            // The remaining hits lie above the outermost managed frame, in the
+            // native frames that called into this thread's managed code. The
+            // callback never aborts while hits remain, so the walk went
+            // through every frame and Frame of the thread and reported every
+            // slot a GC would report here (the exit QCall is a GC-safe point),
+            // none of them in the scope. A GC here would neither keep alive
+            // nor update an object referenced only by such a word, so no code
+            // can use the word as a reference to a scope object (the argument
+            // for an unreported slot of a managed frame). They are stale:
+            // seen as words of the process's startup frames that point to
+            // startup objects in the first gen0 region, which a GC emptied
+            // and the arena then took. Fold unless the walk reached the end
+            // of the stack.
+            if ((walk != SWA_DONE) || (check->outerCallerSp == 0) || (check->hits[check->nextHit] < check->outerCallerSp))
+            {
+                return GC_ARENA_CLOSE_FOLD | GC_ARENA_CLOSE_STACK_HIT;
+            }
+            check->outerHits = check->hitCount - check->nextHit;
         }
         return GC_ARENA_CLOSE_STACK_HIT | GC_ARENA_CLOSE_STACK_CLEARED;
     }
@@ -327,8 +674,26 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
             check.hit = false;
             check.hits = NULL;
             check.hitCount = 0;
+            check.outerHits = 0;
+            int64_t prof[3] = { 0, 0, 0 };
+            int logLevel = LogLevel();
+            check.prof = (logLevel >= 3) ? prof : NULL;
 
             flags = RunCheck(pThread, &check, scanStart, stackBase);
+
+            if (logLevel >= 3)
+            {
+                int64_t now = minipal_hires_ticks();
+                int64_t freq = minipal_hires_tick_frequency();
+                auto ns = [freq](int64_t t) { return (long long)(t * 1000000000 / freq); };
+                fprintf(stderr, "ARENA PROF depth=%zu flags=0x%x ranges+roots=%lld scan=%lld walk=%lld total=%lld\n",
+                    (size_t)(stackBase - scanStart), flags, ns(prof[0] - start),
+                    (prof[1] != 0) ? ns(prof[1] - prof[0]) : -1LL, (prof[2] != 0) ? ns(prof[2] - prof[1]) : -1LL, ns(now - start));
+            }
+            else if (((flags & GC_ARENA_CLOSE_STACK_HIT) != 0) && (logLevel >= (((flags & GC_ARENA_CLOSE_FOLD) != 0) ? 1 : 2)))
+            {
+                LogFold(pThread, &check, flags, scanStart, stackBase);
+            }
 
             if ((flags & GC_ARENA_CLOSE_FOLD) != 0)
             {
