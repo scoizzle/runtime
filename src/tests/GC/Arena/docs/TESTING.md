@@ -194,6 +194,16 @@ Close-check shortcuts: scan start at the exit call's frame, proven from the JIT 
 
 Not attacked: native threads and reverse P/Invoke opening a scope, explicit tail calls, collectible load contexts, GC and JIT stress, precompiled CoreLib, a small cap, a thread dying with a scope open, debugger and profiler.
 
+### 7.2 Audit of unbarriered reference stores (`c973b274c58`)
+
+A code audit of the runtime and libraries for stores that carry a reference into the GC heap without a hooked barrier, and for code that hands a stack reference to another thread; full tables in `docs/unsafe-code-audit.md`. The integrator re-ran the extended attack suite on the Release runtime (78 attacks: 72 held, 6 broken, the same six as reported) and re-counted one library figure (11 block-copy call sites, as reported). The Checked run and the remaining counts are the worker's.
+
+- **No break reachable from safe code.** Six safe-code attacks on destinations that live outside the arena during a scope (large-object arrays through `Array.Copy` and `Array.Resize`, boxing an 88 KB struct, a pinned-heap array, a finalizable holder, an object in another thread's open scope) all folded through a recorded escape.
+- **Runtime:** 8 unhooked store sites or groups. One can reach a destination outside the arena, and only from unsafe code: raw block copies (`cpblk`, `Unsafe.CopyBlock*`, `Buffer.MemoryCopy`, `NativeMemory.Copy`). Four more variants of that break were added (finalizable, pinned, other thread's object, large-object array); the large-object one is already incorrect under today's GC.
+- **Libraries:** 1,804 call sites of raw-copy and reinterpreting APIs. 1,303 cannot carry a reference, 501 can and go through a barrier, 0 can and do not. The classification is a script plus hand review of 167 sites.
+- **Stack references handed to another thread:** none found in the runtime or libraries.
+- Not covered: the interpreter, precompiled CoreLib, Windows-only code (COM interop, thread pool, varargs), source-generated code, native shims, debugger and profiler callbacks.
+
 ## 8. Running or reported, not yet verified
 
 | Work | Branch | State |
@@ -203,6 +213,7 @@ Not attacked: native threads and reverse P/Invoke opening a scope, explicit tail
 | Regex creates its runner in the scope | `t3/arena-regex-scope-runner` | Running |
 | Poison and quarantine mode; GC stress, JIT stress and tiering matrix; misuse tests; repo GC tests on the current tree | `t3/arena-poison-stress` | Running |
 | Generative fuzzer with a shadow model; campaign of at least 2,500 seeds | `t3/arena-fuzz` | Running |
+| Second red team on a different model family (DeepSeek), deriving its own claims first and attacking what the first team did not | `t3/arena-red-team-3` | Running; 15 attacks written, runs queued |
 | Repo `src/tests/GC` and `src/tests/JIT` trees, Checked runtime: base `6d574553e55` (twice), arena runtime with switches off, arena runtime with the barrier active (U X S, no scope opened); every test compared with base | `t3/arena-repo-suites` | Running |
 | Auto-scope stress mode (`GCArenaAutoScope`): every managed thread runs inside scopes that close at allocation points the test does not choose; the same GC and JIT trees under it, plain and with the oracle | `t3/arena-repo-suites` | Running |
 | Design study: what server GC and background GC support would take (code reading only), `docs/server-gc-design.md` | `t3/arena-server-gc-study` `bb4016b8a01` | Reported; six of its code citations spot-checked by the integrator. Verdict: no fundamental obstacle; resetting a scope while a background GC is marking is the hardest part. It also found that the oracle scans only threads homed on heap 0, so it would under-report under server GC until fixed |
