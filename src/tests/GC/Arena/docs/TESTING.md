@@ -185,7 +185,22 @@ Runtime `80d3d5383c1`, app `17cdd7e66cb`, integrator's run, median of 3 (range f
 | 256 | Workstation GC, 256 MB gen0 | 31,650 (28,647–31,762) | 17.3 ms | 25.2 ms | 4.6% | 369 / 0 | 431 MB |
 | 256 | Arena, safe reset | 38,231 (37,061–38,457) | 14.5 ms | 22.7 ms | 2.6% | 263 / 0 | 192 MB |
 
-100% of scopes reset; close cost 926–946 ns. Against server GC the arena is +35% at 64 in flight and +62% at 256, at lower peak memory. The worker's run of the same cells on the earlier runtime gave +43% and +56%. Heavy JSON, the awaiting endpoint and the safety run are still being re-run.
+100% of scopes reset; close cost 926–946 ns. Against server GC the arena is +35% at 64 in flight and +62% at 256, at lower peak memory. The worker's run of the same cells on the earlier runtime gave +43% and +56%.
+
+**Heavy JSON (147 KB per request) and the awaiting endpoint**, same run:
+
+| Endpoint, in flight | Configuration | Requests/s | p99 | Pause share | Peak RSS |
+|---|---|--:|--:|--:|--:|
+| Heavy JSON, 64 | Server GC | 9,342 | 25.1 ms | 10.4% | 211 MB |
+| Heavy JSON, 64 | Workstation GC, 256 MB gen0 | 9,611 | 46.1 ms | 1.1% | 430 MB |
+| Heavy JSON, 64 | Arena, safe reset | 10,283 | 24.4 ms | 1.3% | 184 MB |
+| Heavy JSON, 256 | Server GC | 9,560 | 64.2 ms | 11.7% | 279 MB |
+| Heavy JSON, 256 | Workstation GC, 256 MB gen0 | 10,538 | 54.2 ms | 2.0% | 469 MB |
+| Heavy JSON, 256 | Arena, safe reset | 10,465 | 55.4 ms | 2.1% | 234 MB |
+| Awaiting (146 KB across a 5 ms await), 256 | Workstation GC | 14,719 | 56.5 ms | 43.8% | 397 MB |
+| Awaiting, 256 | Server GC | 11,623 | 40.8 ms | 53.4% | 363 MB |
+
+Heavy JSON: 100% of scopes reset, close cost 1.5 µs (6.8–7.3 µs on the runtime without the per-site cache). The awaiting endpoint has no arena configuration. Under server GC it promotes and then loses 76% of what it allocates (the worker measured 77%); that figure uses the harness's sentinel method, which scales for collections the sentinel missed, and the scaling has not been reviewed. The safety run under the oracle is still in progress.
 
 ## 7. Negative results and things not merged
 
@@ -206,6 +221,8 @@ A fresh-context reviewer attacked every claim the reset decision rests on: 68 at
 |---|---|---|---|
 | `store-cpblk-gen0` | `Unsafe.CopyBlockUnaligned` copies a reference into a gen0 object outside the scope | No write barrier runs, so no escape is recorded. Today's GC tolerates this only when the destination is in gen0 | **Open.** Not closable by fixing the instance |
 | `xthread-stack-read` | A second thread copies a scope reference out of the owner's stack slot through a pointer | The close check scans only the closing thread's roots | **Open.** Not closable without scanning every thread at close |
+
+A second team on a different model family (DeepSeek, `7e742d731e1`, `redteam2/`, `docs/safety-case-2.md`) derived its own claims list before reading the first team's, then wrote 15 further attacks, 12 of them in safe code: static constructors, thread-static growth, large-object and pinned-heap destinations, a native thread opening a scope, a dynamic method holding the exit, a thread dying with a scope open, struct returns and pending arguments at the exit. The integrator recompiled and re-ran them on Release, Checked and Release with the oracle: none broke safe reset. The small-cap case ran only in the worker's own configurations.
 
 Close-check shortcuts: scan start at the exit call's frame, proven from the JIT sources; per-site cache, proven for today's code (it would need re-proving if `_ExitArenaScope` were ever inlined); ignoring words above the outermost managed frame, **plausible but not proven and not attacked**.
 
@@ -230,7 +247,6 @@ A code audit of the runtime and libraries for stores that carry a reference into
 | Regex creates its runner in the scope | `t3/arena-regex-scope-runner` | Running |
 | Poison and quarantine mode; GC stress, JIT stress and tiering matrix; misuse tests; repo GC tests on the current tree | `t3/arena-poison-stress` | Running |
 | Generative fuzzer with a shadow model; campaign of at least 2,500 seeds | `t3/arena-fuzz` | Running |
-| Second red team on a different model family (DeepSeek), deriving its own claims first and attacking what the first team did not | `t3/arena-red-team-3` `7e742d731e1` | Reported: 15 new attacks (12 in safe code) on five configurations, none succeeded; the two known breaks still reproduce as a positive control. Integrator's re-run queued |
 | Repo `src/tests/GC` and `src/tests/JIT` trees, Checked runtime: base `6d574553e55` (twice), arena runtime with switches off, arena runtime with the barrier active (U X S, no scope opened); every test compared with base | `t3/arena-repo-suites` | Running |
 | Auto-scope stress mode (`GCArenaAutoScope`): every managed thread runs inside scopes that close at allocation points the test does not choose; the same GC and JIT trees under it, plain and with the oracle | `t3/arena-repo-suites` | Running |
 | Server GC support, stage 1 (background GC off): oracle fixed for multiple heaps, arena tests and red-team suite under server GC, heap-count changes, repo GC tests, and scopes on server GC against stock server GC on heavy requests | `t3/arena-server-gc-stage1` | Running |
