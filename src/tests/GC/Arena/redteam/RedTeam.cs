@@ -221,6 +221,7 @@ internal static partial class Program
     static partial void RegisterStack();
     static partial void RegisterStores();
     static partial void RegisterMisc();
+    static partial void RegisterAudit();
 
     private static void Register()
     {
@@ -229,6 +230,7 @@ internal static partial class Program
         RegisterRuntime();
         RegisterStack();
         RegisterMisc();
+        RegisterAudit();
     }
 
     internal static void Add(string name, string tier, string claim, Func<Outcome> run) =>
