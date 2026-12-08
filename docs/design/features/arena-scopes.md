@@ -183,13 +183,17 @@ No testing proves the absence of a memory-safety bug. This section lists what wa
 | Poison mode: each of nine deliberate escapes under the unchecked design must fault | 9 of 9 fault with exactly one use-after-reset report, on Release and Checked; under safe reset the same 9 fold. The six known unsafe-code breaks also fault under it | Verified |
 | Stress matrix on Checked: tiering off, PGO off, MinOpts, forced OSR, JitStress 1 and 2, JitStressRegs, ReadyToRun off and a precompiled CoreLib, HeapVerify, GCStress 0x3 and 0xC; three suites and six workloads, each plain, with the oracle and with poison mode | No miss, no use after reset, no assert. One accounting sub-test fails under GCStress with or without any arena switch | Full matrix reported; a sample (tiering off, MinOpts, JitStress 2, JitStressRegs, GCStress 0xC; plain and poison) verified, 30 of 30 cells clean |
 | 33 misuse and interaction cases (unbalanced and wrong-thread exits, exceptions through a scope, finalizers, pinning, weak and dependent handles, `ConditionalWeakTable`, interning, size hints up to `nuint.MaxValue`) | Reachable objects always fold; passes plain, with the oracle, with poison mode and with HeapVerify | Verified |
-| Generative fuzzer with a shadow model of reachability | Campaign in progress | Running |
+| Generative fuzzer with a shadow model of reachability: random object graphs stored into 19 kinds of place outside the scope, contents checked after later scopes and GCs, same seed compared with scopes off | 2,500 seeds on Release (1 and 8 threads), 600 on other JIT modes, 400 on Checked with the oracle: no reachable object freed or reused; 54–62% of scopes reset. Under the unchecked design every kind is detected at the first seed. **It found one runtime bug** (below) | Reported; repeat in progress |
 
 Three shortcuts in the close check carry the most risk, because each skips work on the strength of an argument:
 
 1. *Starting the scan at the exit call's frame.* Two independent reviews traced this to the JIT sources: a method with an inlined P/Invoke frame saves all callee-saved registers and keeps no GC reference in one across the call.
 2. *The per-call-site cache.* Traced to the code for today's shape: the cache holds only words that the frame's GC info never reports, for code that is never replaced in place.
 3. *Ignoring conservative hits above the outermost managed frame when the precise walk reported nothing.* This follows from the same argument as the rest of the check (a word no GC would report cannot keep an object alive, and any other root would have been found), but it has not been attacked with native code holding a raw pointer. It should be treated as unproven.
+
+## A bug the fuzzer found
+
+With a size hint above the large-object threshold (about 85 KB), the scope's first block is handed to the thread's allocation context whole, and the JIT's array fast path, which relies on an allocation context never being large enough for a large object, bump-allocates a large array into the scope's region as a small-heap object. Checked builds assert; Release builds keep going with an object the GC does not expect in gen0. It is not a wrong reset, and the size hint is outside the proposed minimum, but it is a real bug in this branch and in the measurements' configuration (they used a 128 KB hint; none of the measured workloads allocates a large object inside a scope). The fix, to never expose a context that could hold a large object, is being made on the branch that follows this one.
 
 ## What the repository's suites found
 

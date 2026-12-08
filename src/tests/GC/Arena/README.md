@@ -14,6 +14,10 @@ This folder belongs to an experimental, off-by-default GC feature. Start with th
 | `docs/stress-results.md`, `docs/repo-suites-results.md` | The stress matrix, and the repository's own `GC` and `JIT` trees run against the prototype |
 | `docs/server-gc-design.md`, `docs/arch-support-plan.md`, `docs/flow-arena-design.md` | Design studies for server GC, other architectures, and scopes across `await` |
 
+## Known bug in this branch
+
+- With a scope size hint above about 85 KB, a large array allocated inside the scope can be placed in the scope's region instead of the large object heap (found by the fuzzer; Checked builds assert in `Object::ValidateInner`). Do not pass a hint above 80 KB until the fix lands. See "A bug the fuzzer found" in the design document.
+
 ## Limits of this branch
 
 - Linux x64 and workstation non-concurrent GC only. With server GC or background GC the scope entry points do nothing.
