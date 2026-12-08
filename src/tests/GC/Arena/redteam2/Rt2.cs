@@ -77,7 +77,7 @@ internal readonly struct Snap
 
     public static Snap Take() => new Snap(Harness.Counters);
 
-    public string Delta(Snap a)
+    public string Delta(Snap after)
     {
         var s = new StringBuilder();
         void Add(string name, long from, long to)
@@ -89,21 +89,21 @@ internal readonly struct Snap
                 s.Append(name).Append('=').Append(d);
             }
         }
-        Add("32", a.Reset, Reset);
-        Add("42", a.Escaped, Escaped);
-        Add("43", a.EscStore, EscStore);
-        Add("44", a.EscHandle, EscHandle);
-        Add("45", a.EscSync, EscSync);
-        Add("46", a.EscGcFold, EscGcFold);
-        Add("47", a.Folded, Folded);
-        Add("48", a.StackHits, StackHits);
-        Add("49", a.StackClear, StackClear);
-        Add("50", a.RootFold, RootFold);
-        Add("51", a.Skipped, Skipped);
-        Add("52", a.MissRoot, MissRoot);
-        Add("53", a.MissOther, MissOther);
-        Add("58", a.Cached, Cached);
-        Add("59", a.Fills, Fills);
+        Add("32", Reset, after.Reset);
+        Add("42", Escaped, after.Escaped);
+        Add("43", EscStore, after.EscStore);
+        Add("44", EscHandle, after.EscHandle);
+        Add("45", EscSync, after.EscSync);
+        Add("46", EscGcFold, after.EscGcFold);
+        Add("47", Folded, after.Folded);
+        Add("48", StackHits, after.StackHits);
+        Add("49", StackClear, after.StackClear);
+        Add("50", RootFold, after.RootFold);
+        Add("51", Skipped, after.Skipped);
+        Add("52", MissRoot, after.MissRoot);
+        Add("53", MissOther, after.MissOther);
+        Add("58", Cached, after.Cached);
+        Add("59", Fills, after.Fills);
         return s.Length == 0 ? "-" : s.ToString();
     }
 }
@@ -175,8 +175,23 @@ internal sealed class Node
     public Node(long value, int dataLen, byte fill)
     {
         Value = value;
+        Next = this;
         Data = new byte[dataLen];
         Data[0] = fill;
+    }
+}
+
+// A victim with no array field: the only reference stored while a scope is
+// open is the one in the frame, so a cross-region escape cannot mask the
+// close check.
+internal sealed class DynNode
+{
+    public long Value;
+    public DynNode Next;
+
+    public DynNode()
+    {
+        Next = this;
     }
 }
 
@@ -184,8 +199,7 @@ internal sealed class Filler
 {
     public long Value;
     public Filler Next;
-    public byte[] Data;
-}
+    public byte[] Data;}
 
 internal static class Victim
 {

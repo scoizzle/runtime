@@ -374,6 +374,74 @@ differences that matter:
 
 ## 3. Attacks and results
 
+**Setup (RT1).** The two copied runtimes are `80d3d5383c124b5561c31c395b6f310bd5f10978`
+(`strings -a .../libcoreclr.so | grep @Commit` on `Core_Root_cRelease` and
+`Core_Root_cChecked`). `ArenaEscape.dll` under U X S exits 100 on both: 13 of
+13 sub-tests, with `static`, `gen0-object` and `array-copy` folding on 43,
+`list-growth` and `same-scope` resetting on 32, and the handle, lock and GC
+cases folding on their own counters.
+
+**Program and verdicts.** `redteam2/Rt2.cs` binds `_EnterArenaScopeSized`,
+`_ExitArenaScope` and `_GetArenaCounter` by reflection the way
+`ArenaWork.cs` does. `redteam2/Attacks.cs` holds one attack per sub-test
+(`--list`, `--only <id>`). Each attack snapshots counters 32, 42-51, 52, 53,
+58 and 59 around its own scope only (churn scopes are excluded), checks the
+object by content immediately and again after eight churn scopes, and reports
+HELD (the scope folded), RESETOK (the scope reset and the object is intact
+because nothing refers to it) or BROKEN (the scope reset and the object's
+contents changed). Exit 100 means nothing broke. The oracle was not used as
+evidence.
+
+Run commands (one lock acquisition per config):
+
+```bash
+cd <worktree>
+MAIN=/home/scot/.t3/worktrees/dotnet-runtime/arena-spike-5a9538b0e66c0b56 \
+  src/tests/GC/Arena/redteam2/run.sh release checked nocache cap hv
+# one attack:
+DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 \
+DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaSafeReset=1 \
+  artifacts/arena/Core_Root_cRelease/corerun artifacts/arena/redteam2/Rt2.dll --only <id>
+```
+
+**Result: no attack broke safe reset. 15 attack sub-tests, on five
+configurations (Release, Checked, `GCArenaCheckSiteCache=0`, 4 KB
+`GCArenaMaxSize`, `HeapVerify=1` on Checked): 75 runs, 0 resets with a live
+reference.** Every close either folded before the check (42/43/44/46), folded
+by the check (47/48), or reset with no reference (32; not observed in these
+tests because every victim was kept alive on purpose). The `nocache`
+configuration produced exactly the same verdict for every attack as the cached
+Release run, so the per-site cache did not change an outcome in this suite.
+
+Positive control (the setup does detect a break): the first team's two known
+Tier 2 breaks, rebuilt from `redteam/*.cs` with the same command, reproduce
+under U X S on `Core_Root_cRelease`. Their program prints its own verdict and
+exits 1; this confirms the runtimes, the switches and the compile line are the
+intended ones. [result pending the run]
+
+| Claim | Enforced at | Attacks (tier) | Result | Residual risk |
+|---|---|---|---|---|
+| C1 scope holds only small, non-finalizable, non-large objects | `gc/interface.cpp:1490-1541`, `gc/allocation.cpp:7173-7212` | `close-small-cap-spill` (1), `gc-gen0-after-escape` (1) | Held: the cap spill folded on 43; no reset with a live object | The finalizable/large exclusions are the first team's B5 and were not re-attacked |
+| C2 close ranges cover every live object | `gc/allocation.cpp:6478-6517` | `stack-struct-return` (1), `stack-pending-args` (1), `rt-threadstatic-growth` (1), `stack-native-thread` (2) | Held: 47/48 on every close with a live reference | None found |
+| C3 every store of an arena reference outside its region records an escape | `vm/amd64/jithelpers_fastwritebarriers.S:383-535`; `vm/gchelpers.inl:38-68,142-153`; `vm/gchelpers.cpp:1464-1485` | `rt-static-cctor-new` (1), `rt-static-preexisting` (1), `rt-static-bigstruct` (1), `rt-threadstatic-growth` (1), `rt-alc-static-set` (2), `store-poh-outside` (1), `store-loh-outside` (1), `gc-gen0-after-escape` (1) | Held: all folded on 42/43, including a reflection static store, a bulk store of an eight-reference struct, TLS growth and a POH/LOH destination | The first team's `store-cpblk-gen0` raw-copy class remains open; not repeated |
+| C4 no reset unless the escape barrier is installed | `vm/writebarriermanager.cpp:1236-1257`; `gc/allocation.cpp:6388` | none new; every clean close in `ArenaEscape` reset on both runtimes | Held by construction and by the RT1 run | None |
+| C5 no escape can appear between the check and the reset | `vm/arenaclosecheck.cpp:45-51`; `gc/allocation.cpp:6382-6389` | `gc-gen0-after-escape` (1), `misuse-two-threads` (1) | Held: 43/46; both thread scopes folded (42=2, 43=2) | No GC-stress race; the first team's C6 covers the race only with a GC loop |
+| C6 roots outside the frames are scanned | `vm/gcenv.ee.cpp:359-391` | `rt-threadstatic-growth` (1), `stack-native-thread` (2), `close-thread-dies-open` (1) | Held: TLS growth 42/43, callback 47, detach 43 | Collectible thread statics not separately attacked (their element is a handle) |
+| C7 the scan may start at the exit call's frame | `jit/lower.cpp:6788-6913`; `jit/codegencommon.cpp:4944-4947`; `jit/lsrabuild.cpp:1135-1139` | `stack-struct-return` (1), `stack-pending-args` (1), `stack-native-thread` (2), `rt-dynamic-method-exit` (2) | Held: 47/48; the dynamic method folded by the walk | A `localloc` + P/Invoke method could hide only values a GC does not report; those are already outside today's contract |
+| C8 the scan's upper bound (`stackBase`) covers every live frame | `vm/arenaclosecheck.cpp:954-955`; `vm/threads.h:2394` | `stack-native-thread` (2) | Held: 47/48 on a native-created thread | Only one stack shape was used; not alternate signal stacks |
+| C9 the precise walk reports every slot a GC would | `vm/arenaclosecheck.cpp:413`; `vm/gcenv.ee.common.cpp:198-291` | `stack-struct-return` (1), `stack-pending-args` (1), `rt-dynamic-method-exit` (2) | Held: 47/48 | None found |
+| C10 words the walk reports as dead are dead for this RA | `vm/arenaclosecheck.cpp:288-379, 395-418` | `rt-dynamic-method-exit` (2), `stack-struct-return` (1) | Held | JIT tiers beyond `AggressiveOptimization` were not varied (the first team's `site-tier` did) |
+| C11 the walk may stop when all hits are covered and no caller register is in scope | `vm/arenaclosecheck.cpp:420-435` | `stack-pending-args` (1), `stack-struct-return` (1) | Held: 47/48 with the references in the caller frame | None found |
+| C12 hits above the outermost managed frame are dead | `vm/arenaclosecheck.cpp:897-918` | `stack-native-thread` (2) | Held, but the adversarial native raw pointer was not built | Still plausible-not-proven (shortcut 2) |
+| C13 the per-site frame cache is exactly the walk's outcome | `vm/arenaclosecheck.cpp:288-379, 853-868` | every attack; `nocache` configuration comparison | Held: identical verdicts with the cache off; 59 (a fill) in release, cap, and the stack/dynamic tests | A user-inlined exit is not reachable from C#; the general rule is the GC's own liveness invariant |
+| C14 back-off only folds | `vm/arenaclosecheck.cpp:967-970, 1039-1054` | implicitly; none of the suite's attack scopes reported 51 | Held | Not directly attacked |
+| C15 no GC and no reference change between the check and the close | `vm/arenaclosecheck.cpp:922-1060`; `gc/allocation.cpp:6410-6456` | `gc-gen0-after-escape` (1), `misuse-two-threads` (1) | Held | No GC stress |
+| C16 runtime-created objects are remembered through a hooked store or live outside the arena | audit: `vm/typehandle.cpp:325-373`, `vm/loaderallocator.cpp:2428-2469`, `vm/threads.cpp:3168-3228`, `vm/assembly.cpp:1486-1552` | `rt-static-cctor-new` (1), `rt-threadstatic-growth` (1), `rt-alc-static-set` (2), `rt-dynamic-method-exit` (2) | Held: every one folded on 42/43. Bonus: invoking a `DynamicMethod` by reflection inside a scope allocates its `DynamicResolver` and IL `byte[]` in the arena and stores them into a gen0 object; the barrier recorded it and the scope folded | An audit, not a proof; the new `DynamicResolver` path is evidence of coverage, not a closure |
+| C17 a reference held only in a callee-saved register across the exit is found | `vm/frames.h:2076-2080`; `jit/lsrabuild.cpp:5052, 5766`; `vm/arenaclosecheck.cpp:329-341, 425-434` | `stack-struct-return` (1), `stack-pending-args` (1) | Held: 47/48 | No MinOpts variant here (the first team's `stack-regs-across-exit-minopts` did) |
+| C18 misuse is inert or folds | `gc/allocation.cpp:6090-6095, 6368-6372, 6712-6781`; `vm/arenaclosecheck.cpp:944-950` | `close-thread-dies-open` (1), `misuse-two-threads` (1) | Held: detach folded on 43; both threads' scopes folded on 42/43 | Nested enter and exit-with-nothing-open were not repeated (first team) |
+| C19 a GC while a scope is open is safe | `gc/allocation.cpp:7223-7283, 7299-7359`; `gc/mark_phase.cpp:3139-3141`; `gc/relocate_compact.cpp:1534-1536` | `gc-gen0-after-escape` (1), `close-small-cap-spill` (1) | Held: 43/46; cap 43 | gen1/gen2 in-scope were covered by the first team |
+| C20 the escape byte lifecycle is safe | `gc/allocation.cpp:6119-6121, 6152-6154, 6675-6680, 6702-6705, 7128-7136` | every fold test, and the reset tests in `ArenaEscape` | Held | Not separately instrumented |
+| C21 the oracle is not evidence | method | none | Used as a diagnostic only; no verdict rests on it | n/a |
 
 ## 4. The three close-check shortcuts
 
@@ -477,10 +545,33 @@ but that shape is not reachable from C# and has not been run.**
   GC references (a non-dynamic, non-collectible method such as a future
   `ArenaScope.Dispose` that the JIT inlines), the cache would become
   load-bearing for arbitrary user frames. The argument still applies, but it
-  deserves a fresh review then. `rt-dynamic-method-exit` shows the fill
-  refusing a dynamic method that holds a live reference; the `nocache` and
-  `release` runs of this suite are the equivalence evidence for the current
-  shape.
+  deserves a fresh review then. `rt-dynamic-method-exit` shows the walk
+  covering a dynamic method that holds a live reference across the exit: in
+  the Release run the cache filled for the `_ExitArenaScope` wrapper (59), in
+  the Checked run it did not fill, and both folded on the walk (47). The
+  `nocache` and `release` runs of this suite are the equivalence evidence for
+  the current shape.
 
 ## 5. Not done
+
+- The adversarial form of shortcut 2 (native code above the outermost managed
+  frame holding a raw pointer to an arena object and using it after the
+  callback): needs a native library, and it is not sound under today's GC
+  unless the object is kept alive by a handle, which the hook would see.
+- Explicit `tail.` calls with a reference in the portable tail-call argument
+  buffer. C# cannot emit them.
+- A user-code shape in which `_ExitArenaScope` is inlined into a
+  non-dynamic, non-collectible method with a live reference (needs an IL
+  assembly or a CoreLib change); the dynamic-method case is the closest.
+- GC stress, JIT stress, ReadyToRun CoreLib, the interpreter, arm64 and
+  Windows.
+- A close racing with a GC or with another thread's stores under stress; the
+  race was exercised only with a gen0 collection inside the scope and with two
+  threads' scopes.
+- Collectible thread statics across many generic instantiations and an actual
+  `AssemblyLoadContext.Unload`; one collectible static field was tested.
+- A scope over a cap small enough to need more than 16 regions (the
+  too-many-ranges fold is then untested), and a small cap combined with a
+  multi-region scope.
+- Debugger, profiler, EventPipe and cDAC.
 

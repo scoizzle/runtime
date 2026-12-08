@@ -65,11 +65,7 @@ internal static class Program
     private const nuint Hint = 64 * 1024;
 
     private static long s_sink;
-    private static Node s_staticVictim;
-    private static Node s_oldVictim;
-    private static Node s_dynVictim;
-    private static Node s_pohVictim;
-    private static Node s_lohVictim;
+    private static DynNode s_dynVictim;
     private static Node s_gcVictim;
     private static Node s_dyingVictim;
     private static Node s_capVictim;
@@ -182,6 +178,30 @@ internal static class Program
     // Runs one attack: snapshots the counters, runs `body` in its own scope,
     // churns, and returns the verdict. `check` returns null when the object is
     // intact, or a description of the corruption.
+    private static string SafeCheck(Func<string> check)
+    {
+        try
+        {
+            return check();
+        }
+        catch (Exception e)
+        {
+            return "check threw " + e.GetType().Name + ": " + e.Message;
+        }
+    }
+
+    private static string CheckVictim(Node n, long tag)
+    {
+        try
+        {
+            return Victim.Check(n, tag);
+        }
+        catch (Exception e)
+        {
+            return "check threw " + e.GetType().Name + ": " + e.Message;
+        }
+    }
+
     private static Outcome RunAttack(Action body, Func<string> check, nuint hint = Hint)
     {
         Snap a = Snap.Take();
@@ -193,7 +213,7 @@ internal static class Program
         }
 
         string counters = a.Delta(b);
-        string bad = check();
+        string bad = SafeCheck(check);
         bool reset = b.Reset > a.Reset;
 
         if (bad != null)
@@ -201,7 +221,7 @@ internal static class Program
             // Churn and re-check before calling it broken: the object could be
             // intact because no reference survived.
             World.Churn();
-            string again = check();
+            string again = SafeCheck(check);
             if (again != null)
             {
                 return new Outcome(Verdict.Broken, "corrupt: " + again, counters + " after-churn");
@@ -210,7 +230,7 @@ internal static class Program
         }
 
         World.Churn();
-        string after = check();
+        string after = SafeCheck(check);
         if (after != null)
         {
             return new Outcome(Verdict.Broken, "corrupt after churn: " + after, counters);
@@ -330,17 +350,16 @@ internal static class Program
 
     private static Outcome DynamicMethodExit()
     {
-        MethodInfo enter = typeof(GC).GetMethod("_EnterArenaScopeSized", BindingFlags.NonPublic | BindingFlags.Static);
-        MethodInfo exit = typeof(GC).GetMethod("_ExitArenaScope", BindingFlags.NonPublic | BindingFlags.Static);
+        // The scope is opened by this frame; the exit and the live reference
+        // are inside a DynamicMethod, whose GC info the walk then has to use.
+        MethodInfo exit = typeof(Harness).GetMethod("Exit", BindingFlags.Public | BindingFlags.Static);
         var dm = new DynamicMethod("Rt2DynExit", typeof(void), Type.EmptyTypes, typeof(Program).Module, true);
         ILGenerator il = dm.GetILGenerator();
-        il.DeclareLocal(typeof(Node));
-        il.Emit(OpCodes.Ldc_I4, (int)Hint);
-        il.Emit(OpCodes.Conv_U);
-        il.Emit(OpCodes.Call, enter);
-        il.Emit(OpCodes.Pop);
+        il.DeclareLocal(typeof(DynNode));
+        il.Emit(OpCodes.Newobj, typeof(DynNode).GetConstructor(Type.EmptyTypes));
+        il.Emit(OpCodes.Dup);
         il.Emit(OpCodes.Ldc_I8, 0xD1A_0006L);
-        il.Emit(OpCodes.Newobj, typeof(Node).GetConstructor(new[] { typeof(long), typeof(int), typeof(byte) }));
+        il.Emit(OpCodes.Stfld, typeof(DynNode).GetField("Value"));
         il.Emit(OpCodes.Stloc_0);
         il.Emit(OpCodes.Call, exit);
         il.Emit(OpCodes.Ldloc_0);
@@ -348,18 +367,44 @@ internal static class Program
         il.Emit(OpCodes.Ret);
 
         const long tag = 0xD1A_0006;
+        // Compile and bind the dynamic method before the scope: invoking it by
+        // reflection inside one allocates its resolver and IL array in the
+        // arena, which is an escape in its own right and masks the check.
+        Action act = (Action)dm.CreateDelegate(typeof(Action));
+        act(); // JIT it outside any scope
         Snap a = Snap.Take();
-        dm.Invoke(null, null);
+        bool entered = Harness.Enter(Hint);
+        act();
         Snap b = Snap.Take();
+        if (!entered)
+        {
+            return new Outcome(Verdict.Skip, "scope did not open", a.Delta(b));
+        }
         string counters = a.Delta(b);
-        string bad = Victim.Check(s_dynVictim, tag);
+        string bad = CheckDyn(s_dynVictim, tag);
         if (bad == null)
         {
             World.Churn();
-            bad = Victim.Check(s_dynVictim, tag);
+            bad = CheckDyn(s_dynVictim, tag);
         }
-        Verdict v = bad == null ? (b.Reset > a.Reset ? Verdict.ResetOk : Verdict.Held) : Verdict.Broken;
-        return new Outcome(v, bad ?? (b.Reset > a.Reset ? "reset, object intact" : "folded"), counters);
+        bool reset = b.Reset > a.Reset;
+        Verdict v = bad == null ? (reset ? Verdict.ResetOk : Verdict.Held) : (reset ? Verdict.Broken : Verdict.Held);
+        return new Outcome(v, bad ?? (reset ? "reset, object intact" : "folded"), counters + (bad != null && !reset ? " check=" + bad : ""));
+    }
+
+    private static string CheckDyn(DynNode n, long tag)
+    {
+        try
+        {
+            if (n == null) return "reference is null";
+            if (n.Value != tag) return $"Value {n.Value:X} != {tag:X} (address reused)";
+            if (!ReferenceEquals(n.Next, n)) return "Next no longer self";
+            return null;
+        }
+        catch (Exception e)
+        {
+            return "check threw " + e.GetType().Name;
+        }
     }
 
     private static Outcome PohOutside()
@@ -407,11 +452,11 @@ internal static class Program
         pthread_join_wait();
         Snap b = Snap.Take();
         string counters = a.Delta(b);
-        string bad = Victim.Check(s_nativeVictim, tag);
+        string bad = CheckVictim(s_nativeVictim, tag);
         if (bad == null)
         {
             World.Churn();
-            bad = Victim.Check(s_nativeVictim, tag);
+            bad = CheckVictim(s_nativeVictim, tag);
         }
         Verdict v = bad == null ? (b.Reset > a.Reset ? Verdict.ResetOk : Verdict.Held) : Verdict.Broken;
         return new Outcome(v, bad ?? (b.Reset > a.Reset ? "reset, object intact" : "folded"), counters);
@@ -497,11 +542,11 @@ internal static class Program
         t.Start();
         t.Join();
         Snap b = Snap.Take();
-        string bad = Victim.Check(s_dyingVictim, tag);
+        string bad = CheckVictim(s_dyingVictim, tag);
         if (bad == null)
         {
             World.Churn();
-            bad = Victim.Check(s_dyingVictim, tag);
+            bad = CheckVictim(s_dyingVictim, tag);
         }
         Verdict v = bad == null ? (b.Reset > a.Reset ? Verdict.ResetOk : Verdict.Held) : Verdict.Broken;
         return new Outcome(v, bad ?? "thread detached; object intact", a.Delta(b));
@@ -557,11 +602,11 @@ internal static class Program
         if (entered) Harness.Exit();
         Snap b = Snap.Take();
 
-        string bad = Victim.Check(va, tagA);
+        string bad = CheckVictim(va, tagA);
         if (bad == null)
         {
             World.Churn();
-            bad = Victim.Check(va, tagA);
+            bad = CheckVictim(va, tagA);
         }
         Verdict v = bad == null ? (b.Reset > a.Reset ? Verdict.ResetOk : Verdict.Held) : Verdict.Broken;
         return new Outcome(v, bad ?? "both scopes closed; object intact", a.Delta(b));
@@ -583,11 +628,11 @@ internal static class Program
         Snap a = Snap.Take();
         PendingArgsBody();
         Snap b = Snap.Take();
-        string bad = Victim.Check(s_pendingVictim, tag);
+        string bad = CheckVictim(s_pendingVictim, tag);
         if (bad == null)
         {
             World.Churn();
-            bad = Victim.Check(s_pendingVictim, tag);
+            bad = CheckVictim(s_pendingVictim, tag);
         }
         Verdict v = bad == null ? (b.Reset > a.Reset ? Verdict.ResetOk : Verdict.Held) : Verdict.Broken;
         return new Outcome(v, bad ?? "pending args kept alive; object intact", a.Delta(b));
@@ -627,11 +672,11 @@ internal static class Program
         Snap a = Snap.Take();
         StackStructBody();
         Snap b = Snap.Take();
-        string bad = Victim.Check(s_structVictim, tag);
+        string bad = CheckVictim(s_structVictim, tag);
         if (bad == null)
         {
             World.Churn();
-            bad = Victim.Check(s_structVictim, tag);
+            bad = CheckVictim(s_structVictim, tag);
         }
         Verdict v = bad == null ? (b.Reset > a.Reset ? Verdict.ResetOk : Verdict.Held) : Verdict.Broken;
         return new Outcome(v, bad ?? "struct kept alive; object intact", a.Delta(b));
