@@ -280,17 +280,207 @@ Doubt: n/a.
 
 ## 2. Differences from the first team
 
-*(filled in after reading `safety-case.md`; section 1 was committed before it
-was read)*
+I wrote section 1 before reading `safety-case.md`, so the overlap is real. The
+differences that matter:
+
+**Claims I derived that their table does not state:**
+
+- **C8, the scan's upper bound.** They cover the lower bound (the call-site SP)
+  in C2 but say nothing about `stackBase = Thread::GetCachedStackBase()`
+  (`vm/arenaclosecheck.cpp:954-955`, `vm/threads.h:2394`). A stale or lower
+  cached base would leave live frames unscanned, so I made it a claim.
+- **C9 and C11, the precise walk's stop rule.** Their C2 covers "the walk
+  continues while a caller register is in the scope"; I make explicit that the
+  walk's only license to stop is `nextHit == hitCount` *plus* none of the six
+  caller callee-saved values in the scope (`vm/arenaclosecheck.cpp:420-435`),
+  and that a slot reported as an interior pointer passes through
+  `PromoteCarefully`, whose "value is in the crawling thread's stack" filter
+  (`vm/siginfo.cpp:5146-5156`) cannot drop a scope reference because arena
+  regions are never inside a stack. Their C3 argument is about slots being
+  dead; it does not mention the filter.
+- **C16 as an obligation per retained object, not a list of first uses.** I
+  frame it as: every runtime-retained raw pointer must be paired with either a
+  GC-scanned location or a handle, and every handle store must have run after
+  the object was in the arena. Their B4 is a list of first uses that were
+  tried; that cannot establish the claim.
+- **C20, the escape byte lifecycle, as its own claim** (their B7): CLEAN is
+  set before any object exists in a newly joined region; reset asserts and
+  re-sets CLEAN; release/fold set NONE after the region stops being an arena.
+- **C21**: the oracle shares the checked code's view of roots and is not
+  evidence; I state this as a claim about the method.
+
+**Claims they have that I did not state:**
+
+- **B0**: no scope resets at all unless the EE's startup check found the
+  escape-recording barrier installed (`vm/writebarriermanager.cpp:1236-1257`).
+  I had this inside C4, but they are right to make "the fallback is fold"
+  explicit.
+- **B1's JIT elision rule with citations** (`jit/gcinfo.cpp:227-262`,
+  `jit/assertionprop.cpp:5453-5590`). My C3 says "every store path"; theirs
+  names the only legal elisions (null, frozen constants, provably non-heap
+  targets).
+- **B2's C++ store list** (`vm/object.cpp:328-342`,
+  `vm/comutilnative.cpp:2041-2067`, `vm/threadstatics.cpp:398`,
+  `vm/methodtable.cpp:3477-3499`, `vm/loaderallocator.cpp:970-1000,1022-1037`,
+  `vm/object.cpp:1519-1537`).
+- **B3's dependent-handle secondaries** (`gc/objecthandle.cpp:816-823`,
+  `gc/gchandletable.cpp:106`).
+- **G2** (cap/spill) and **C7** (the fold-only failure modes) as claims.
+
+**Their "held" verdicts I do not fully believe:**
+
+1. **B2, "every C++ runtime store and bulk copy records the escape".** The
+   evidence is a spot read plus a grep for raw `Object**` stores that found
+   only the interpreter. Stores of managed references in the VM are written as
+   `OBJECTREF*`, `void*`, `TADDR`, `Object*`, through `memcpy`, or through a
+   macro; a grep for one spelling cannot close the class. This is the claim my
+   `rt-alc-static-set`, `rt-static-bigstruct` and `rt-static-cctor-new` probe.
+2. **B4's `rt-cctor-statics` "reset with statics intact (storage is outside
+   the arena)".** The test stores `OutsideMarker`, an object allocated outside
+   the scope, into the statics (`redteam/AttacksRuntime.cs:86-93, 95-101`). It
+   therefore tests that *the static storage* survives a reset, not that a
+   *scope object* stored in a static is kept alive. My `rt-static-cctor-new`
+   and `rt-static-bigstruct` put a scope object into fresh and pre-existing
+   static storage, including a bulk store of a struct with eight references.
+3. **M1's `misuse-wrong-thread-exit` reason ("43, the exiting thread's
+   closure").** A wrong-thread exit against another thread's open scope should
+   be a no-op on the exiting thread, not a fold. The recorded 43 suggests the
+   exiting thread had its own closure. My `misuse-two-threads` gives each
+   thread its own scope, exits both, and checks the owner's object.
+4. **C4 (words above the outermost managed frame) was not attacked.** I run a
+   native thread created with `pthread_create` whose first managed frame is an
+   `UnmanagedCallersOnly`-style callback; the callback opens and closes a
+   scope with a live reference in its own frame (`stack-native-thread`). This
+   does not create the adversarial case (native code above holding a raw
+   pointer), but it is the closest a program that is sound today can get, and
+   it tests the walk's termination on a native-thread stack.
+5. **Not attacked by them, attacked here:** a small `GCArenaMaxSize`
+   (`close-small-cap-spill`), a thread dying with a scope open
+   (`close-thread-dies-open`), thread-static array growth inside a scope
+   (`rt-threadstatic-growth`), a collectible ALC static field set inside a
+   scope (`rt-alc-static-set`), a `DynamicMethod` that holds the exit and a
+   live reference (`rt-dynamic-method-exit`), a POH/LOH destination outside
+   the scope (`store-poh-outside`, `store-loh-outside`), a large struct with
+   references live across the exit (`stack-struct-return`), and references
+   already in a pending call's outgoing argument area when the exit runs
+   (`stack-pending-args`).
+
+**Claims of mine I no longer believe after reading their table:**
+
+- None of the code claims. C10's "hits the walk processes and no reported slot
+  covers are dead for the code at the return address" is the same rule their
+  C3 states, and their longer argument for it (a GC here would not update the
+  slot) is the right one.
 
 ## 3. Attacks and results
 
-*(one row per claim attacked)*
 
 ## 4. The three close-check shortcuts
 
-*(verdicts with file:line)*
+### 1. The scan starts at the exit call's frame (the `InlinedCallFrame` call-site SP)
+
+**Verdict: proven by the cited code, for the code shape that exists today
+(JIT and crossgen-compiled managed code with an inlined P/Invoke).**
+
+- The exit is `GC._ExitArenaScope`, a `LibraryImport(QCall)` method
+  (`src/coreclr/System.Private.CoreLib/src/System/GC.CoreCLR.cs:115-116`). The
+  tests reach it through a delegate; the top managed frame is the generated
+  `_ExitArenaScope` wrapper (`GCArenaCheckLog=4` prints `method=_ExitArenaScope`,
+  18 words, no frame register).
+- `jit/lower.cpp:6800-6913` stores `m_pCallSiteSP = RSP` in the method's first
+  block (the prolog). The comment at `lower.cpp:6806-6808` states SP remains
+  constant after the prolog in a method with a P/Invoke; `codegencommon.cpp:4944-4947`
+  asserts a frame pointer (`noway_assert(isFramePointerUsed())`) and marks every
+  integer callee-saved register modified for a method with a P/Invoke frame.
+- `jit/lsrabuild.cpp:1135-1139` inserts `RefTypeKillGCRefs` kills, so the
+  method that calls out cannot keep a live GC reference in a callee-saved
+  register across the unmanaged call; the caller's values are in the caller's
+  frame or in the callee's save slots, both scanned.
+- The GC itself starts its stack scan at the same SP when the top frame is an
+  active `InlinedCallFrame` (`vm/gcenv.ee.cpp:146-152`), so the check and a GC
+  have the same lower bound for this frame.
+- Caveat: with `localloc` in the same method the prolog SP is above the
+  current SP at the call. The range the check misses then holds the localloc
+  buffer and the exit call's own outgoing arguments, neither of which the JIT
+  reports as a managed reference. Safe C# cannot put a reference in either;
+  `Unsafe` can, and that program is already outside today's GC contract.
+- Not covered by this proof: the interpreter (not enabled by default),
+  ReadyToRun CoreLib (a different code shape; every run here used IL-only
+  CoreLib), and a P/Invoke shape that is not inlined at all. In the last case
+  the top managed frame is the IL stub; the cache refuses it (a dynamic
+  method), and the JIT rule above applies to its managed caller.
+
+### 2. Words above the outermost managed frame may be ignored
+
+**Verdict: plausible but not proven. The residual risk is bounded to native
+code that holds a raw pointer into an arena object, which is already outside
+today's GC contract unless something keeps the object alive.**
+
+- The crawl callback never aborts while hits remain
+  (`vm/arenaclosecheck.cpp:395-411`), so a walk that reaches `SWA_DONE` has
+  visited every managed frame and every explicit `Frame` of the thread, and a
+  reported slot that refers into the scope sets `check->hit` and folds
+  (`415-418`). The remaining hits are above the outermost managed frame only
+  if no such slot was reported (`897-918`).
+- Native code above the outermost managed frame can keep a managed object
+  alive and up to date only through a `GCFrame` (scanned in step 1,
+  `vm/gcenv.ee.cpp:371-376`), a handle (hooked, B3), a pinned slot of a
+  managed frame (walked), or the tail-call argument buffer (scanned,
+  `vm/gcenv.ee.cpp:385`). All are covered.
+- What is not proven is that no native caller holds a raw pointer to an object
+  that is immobile for another reason and uses it after the close. Nothing
+  enforces that; a native frame holding a bare object pointer is not a root
+  under today's GC either, unless the object is kept alive by a handle, and
+  the handle store records the escape.
+- Empirical attempt: `stack-native-thread` (Tier 2) creates a native thread
+  with `pthread_create` and a managed callback; the callback's first managed
+  frame opens and closes a scope with a live reference in its own frame and
+  uses the reference after the exit. This exercises the walk's termination on
+  a native-thread stack (the outer frames are `start_thread`, not managed
+  code). Result: see section 3. It cannot plant a raw pointer in those native
+  frames, which is the adversarial case the shortcut is really about.
+
+### 3. The per-site frame cache
+
+**Verdict: proven by the cited code for the code shape that exists today; the
+general argument also holds for any non-dynamic, non-collectible top frame,
+but that shape is not reachable from C# and has not been run.**
+
+- Key: the exit call's return address plus `RBP - call-site SP` when the frame
+  has a frame register (`vm/arenaclosecheck.cpp:148-155, 172-176, 857`). In
+  today's shape the return address is inside `_ExitArenaScope`, so the bitmap
+  always describes the same 18-word frame, whichever caller is above it.
+  Callers are deliberately not in the key, so "same site, different caller"
+  is not a hazard: the caller cannot be inside the top frame's frame.
+- The fill only happens when `sp == scanStart` and `PC == RA`
+  (`arenaclosecheck.cpp:298-303`), the frame is not a funclet, does not use
+  unwind-target GC reporting, is not a dynamic method, is not collectible
+  (`304-314`), its caller SP is aligned and at most `stackBase` (`315-319`),
+  all six callee-saved save slots lie inside the frame and are marked live
+  (`329-341`), and no reported slot is a register (`345-348`).
+- The dead set is "not a slot the GC info reports at this RA, whatever its
+  value" and "not a save slot" (`343-344, 350-361`). `SiteFrameClears` only
+  clears hits inside the bitmap (`367-379`), and `FillSiteFrame` refuses
+  frames larger than 128 words (`350`) and off-stack register slots (`270`).
+- Older frames cannot report a slot inside the top frame: a managed frame's
+  slots lie in `[sp, callerSp)`, and an older frame's range starts at its own
+  SP, above the top frame's caller SP. The only older-frame report that can
+  land below its own SP is a callee-saved register save slot, and the fill
+  excludes those from the dead set.
+- Code at a cached address is immutable: only non-collectible, non-dynamic
+  methods are cached, and a new tier or rejit publishes new code at a new
+  address (the RA key changes), so the address can never hold other code
+  while an entry exists (`309-314`).
+- Residual: the dead-word rule is exactly the GC's "liveness at a return
+  address is complete and fixed for the code" invariant, which the GC itself
+  relies on. If user code ever calls the exit directly in a method with live
+  GC references (a non-dynamic, non-collectible method such as a future
+  `ArenaScope.Dispose` that the JIT inlines), the cache would become
+  load-bearing for arbitrary user frames. The argument still applies, but it
+  deserves a fresh review then. `rt-dynamic-method-exit` shows the fill
+  refusing a dynamic method that holds a live reference; the `nocache` and
+  `release` runs of this suite are the equivalence evidence for the current
+  shape.
 
 ## 5. Not done
 
-*(one line each)*
