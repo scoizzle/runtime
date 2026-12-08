@@ -17,6 +17,10 @@ run z4-release-1t      --cfg Release --mode UXS  --seeds 1-2000
 run z4-release-8t      --cfg Release --mode UXS  --seeds 1-500 --threads 8
 run z4-checked-1t      --cfg Checked --mode UXSV --seeds 1-300
 run z4-checked-8t      --cfg Checked --mode UXSV --seeds 1-100 --threads 8
+# The same with --no-loh (no 96 KB array inside scopes), so failure F1 does not
+# end most Checked seeds before the oracle gets to run.
+run z4-checked-1t-noloh --cfg Checked --mode UXSV --seeds 1-300 -- --no-loh
+run z4-checked-8t-noloh --cfg Checked --mode UXSV --seeds 1-100 --threads 8 -- --no-loh
 run z4-release-tc0     --cfg Release --mode UXS  --seeds 1-200 --env DOTNET_TieredCompilation=0
 run z4-release-minopts --cfg Release --mode UXS  --seeds 1-200 --env DOTNET_JitMinOpts=1
 run z4-release-pgo0    --cfg Release --mode UXS  --seeds 1-200 --env DOTNET_TieredPGO=0

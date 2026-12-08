@@ -1007,6 +1007,7 @@ internal sealed class Options
     public int EscapePct = 35;
     public int StackPct = 12;
     public bool Warmup;
+    public bool NoLoh;
 
     public bool Allowed(PK k) => (Only < 0) || (Only == (int)k);
 }
@@ -1175,7 +1176,10 @@ internal sealed class Gen
         op.P = _r.L();
         switch ((K)op.B)
         {
-            case K.ObjArr: op.D = _r.P(3) ? 12000 : 2 + _r.N(8); break;
+            // --no-loh: 10000 elements (80 KB) stays under the LOH threshold;
+            // 12000 (96 KB) is a large object, which a big size hint lets the
+            // allocation fast path place in the scope's region (failure F1).
+            case K.ObjArr: op.D = _r.P(3) ? (_o.NoLoh ? 10000 : 12000) : 2 + _r.N(8); break;
             case K.StructArr: op.D = 1 + _r.N(4); break;
             case K.Dict: op.D = _r.N(4); break;
             case K.Gen: op.C = _r.N(_o.Warmup ? 4 : GenVal.Variants); break;
@@ -2733,6 +2737,7 @@ internal sealed class Runner
 internal static class Program
 {
     private static Options s_opts;
+    private static int s_reduceBudget = 250;
     private static string[] s_args;
 
     public static string ReplayArgs(Options o)
@@ -2744,6 +2749,7 @@ internal static class Program
         if (o.EscapePct != 35) sb.Append($" --escape-pct {o.EscapePct}");
         if (o.StackPct != 12) sb.Append($" --stack-pct {o.StackPct}");
         if (o.NoScopes) sb.Append(" --no-scopes");
+        if (o.NoLoh) sb.Append(" --no-loh");
         return sb.ToString();
     }
 
@@ -2789,6 +2795,7 @@ internal static class Program
                     case "--scopes": o.Scopes = int.Parse(Next()); break;
                     case "--threads": o.Threads = int.Parse(Next()); break;
                     case "--no-scopes": o.NoScopes = true; break;
+                    case "--no-loh": o.NoLoh = true; break;
                     case "--only":
                         o.Only = Places.Parse(Next());
                         if (o.Only < 0) throw new ArgumentException("unknown kind; kinds: " + string.Join(", ", Places.Names));
@@ -2802,6 +2809,7 @@ internal static class Program
                         break;
                     }
                     case "--reduce": reduce = true; break;
+                    case "--reduce-budget": s_reduceBudget = int.Parse(Next()); break;
                     case "--quiet": o.Quiet = true; break;
                     case "--print-all": printAll = true; break;
                     case "--no-warmup": warmup = false; break;
@@ -2831,6 +2839,26 @@ internal static class Program
 
         Console.WriteLine($"ArenaFuzz seeds {first}-{last} threads={o.Threads} scopes={o.Scopes} only={(o.Only < 0 ? "all" : Places.Names[o.Only])} noScopes={o.NoScopes} " +
             $"U={Env("DOTNET_GCArenaUnsafeNoBarrier")} X={Env("DOTNET_GCArenaReuseAtClose")} S={Env("DOTNET_GCArenaSafeReset")} V={Env("DOTNET_GCArenaVerifyClose")}");
+
+        if (reduce)
+        {
+            // Driver mode: plan the replay in-process without scopes (plans do
+            // not depend on execution) and shrink it through child processes,
+            // which also survive crashes and runtime asserts.
+            if (replayScope < 0)
+            {
+                Console.WriteLine("FAIL: args: --reduce needs --replay seed:scope");
+                return 1;
+            }
+            Api.NoScopes = true;
+            bool childNoScopes = o.NoScopes;
+            o.NoScopes = true;
+            Runner.Fail = null;
+            Runner[] planned = RunSeed(o, first, out _);
+            o.NoScopes = childNoScopes;
+            Reduce(o, first, replayScope, planned[0]);
+            return 100;
+        }
 
         if (warmup)
         {
@@ -2907,10 +2935,6 @@ internal static class Program
         if (failure != null)
         {
             Console.WriteLine(failure);
-            if (reduce && replayScope >= 0)
-            {
-                Reduce(o, first, replayScope, lastRunner);
-            }
             return 1;
         }
         Console.WriteLine($"PASS seeds={seeds}");
@@ -2984,9 +3008,9 @@ internal static class Program
         var dropScopes = new SortedSet<int>(o.DropScopes);
         var dropOps = new SortedSet<long>(o.DropOps);
         int runs = 0;
-        const int Budget = 250;
+        int Budget = s_reduceBudget;
 
-        bool Fails()
+        string Child(string extra, out int exit)
         {
             runs++;
             string ds = string.Join(",", dropScopes);
@@ -2994,17 +3018,42 @@ internal static class Program
             var psi = new ProcessStartInfo(corerun)
             {
                 RedirectStandardOutput = true,
+                RedirectStandardError = true,
                 UseShellExecute = false,
             };
             psi.ArgumentList.Add(dll);
-            foreach (string a in $"--replay {seed}:{scope}{ReplayArgs(o)} --quiet".Split(' ', StringSplitOptions.RemoveEmptyEntries)) psi.ArgumentList.Add(a);
+            foreach (string a in $"--replay {seed}:{scope}{ReplayArgs(o)} --quiet {extra}".Split(' ', StringSplitOptions.RemoveEmptyEntries)) psi.ArgumentList.Add(a);
             if (ds.Length > 0) { psi.ArgumentList.Add("--drop-scopes"); psi.ArgumentList.Add(ds); }
             if (dop.Length > 0) { psi.ArgumentList.Add("--drop-ops"); psi.ArgumentList.Add(dop); }
             using Process p = Process.Start(psi);
+            var err = p.StandardError.ReadToEndAsync();
             string output = p.StandardOutput.ReadToEnd();
             p.WaitForExit();
-            return p.ExitCode != 100;
+            exit = p.ExitCode;
+            return output + err.Result;
         }
+
+        // The failure's signature: a runtime assert's expression, a fatal
+        // error, or the fuzzer's own check (its location kind).
+        string Signature(string output, int exit)
+        {
+            if (exit == 100) return null;
+            foreach (string line in output.Split('\n'))
+            {
+                if (line.Contains("Expression:") || line.Contains("ARENA SAFE RESET MISS") || line.StartsWith("System.") || line.Contains("Fatal error")) return line.Trim();
+            }
+            return (exit == 1) ? "FAIL" : "exit " + exit;
+        }
+
+        string want = Signature(Child("", out int exit0), exit0);
+        Console.WriteLine($"REDUCE: the full replay fails with: {want ?? "(passes)"}");
+        if (want == null)
+        {
+            Console.WriteLine("REDUCE: nothing to reduce");
+            return;
+        }
+
+        bool Fails() => Signature(Child("", out int e), e) == want;
 
         Console.WriteLine("REDUCE: dropping scopes");
         for (int s = scope - 1; s >= 0 && runs < Budget; s--)
@@ -3028,6 +3077,13 @@ internal static class Program
         string dsFinal = string.Join(",", dropScopes);
         string dopFinal = string.Join(",", dropOps.Select(k => $"{k >> 20}:{k & 0xFFFFF}"));
         Console.WriteLine($"REDUCED after {runs} runs: --replay {seed}:{scope}{ReplayArgs(o)}" +
-            (dsFinal.Length > 0 ? $" --drop-scopes {dsFinal}" : "") + (dopFinal.Length > 0 ? $" --drop-ops {dopFinal}" : "") + " --print-all");
+            (dsFinal.Length > 0 ? $" --drop-scopes {dsFinal}" : "") + (dopFinal.Length > 0 ? $" --drop-ops {dopFinal}" : ""));
+        // The reduced operation list (planned without scopes, so it prints).
+        string plan = Child("--no-scopes --print-all", out _);
+        Console.WriteLine("REDUCED TRACE:");
+        foreach (string line in plan.Split('\n'))
+        {
+            if (line.StartsWith("  ")) Console.WriteLine(line);
+        }
     }
 }

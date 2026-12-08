@@ -5,7 +5,8 @@
 set -euo pipefail
 CRR=${CRR:-artifacts/arena/Core_Root_Release}
 MAIN=${MAIN:-$PWD}
-mkdir -p artifacts/arena/out
+OUT=${OUT:-artifacts/arena/out/ArenaFuzz.dll}
+mkdir -p "$(dirname "$OUT")"
 refs=$(for f in $CRR/System.Private.CoreLib.dll $CRR/System.Runtime.dll $CRR/System.*.dll; do echo -r:$f; done | sort -u)
 "$MAIN/.dotnet/dotnet" "$(ls "$MAIN"/.dotnet/sdk/*/Roslyn/bincore/csc.dll | head -1)" -nologo -nostdlib -noconfig -o+ -unsafe \
-    $refs -out:artifacts/arena/out/ArenaFuzz.dll src/tests/GC/Arena/ArenaFuzz.cs
+    $refs -out:$OUT src/tests/GC/Arena/ArenaFuzz.cs
