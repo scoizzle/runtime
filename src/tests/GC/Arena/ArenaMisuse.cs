@@ -148,7 +148,7 @@ internal static unsafe class Program
     // Run after the checks (frees what the case allocated).
     private static Action s_cleanup;
 
-    private static readonly int[] s_ids = { 1, 2, 3, 6, 7, 8, 32, 42, 46, 47, 60 };
+    private static readonly int[] s_ids = { 1, 2, 3, 6, 7, 8, 32, 42, 46, 47, 64 };
 
     private static long[] Snapshot()
     {
