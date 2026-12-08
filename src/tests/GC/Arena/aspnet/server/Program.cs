@@ -1,0 +1,978 @@
+// GC / request-flow measurement server, copied from flow-measure (M1-M4) and retargeted to
+// net12.0 for the arena runtime build. Ordinary ASP.NET Core minimal API.
+// Env:
+//   INSTR=0   -> instrumentation middleware reduced to a request counter (ablation: middleware cost)
+//   M3=1      -> after each request the middleware forces a blocking gen0 GC and records its promoted bytes
+// Arena additions (src/tests/GC/Arena/aspnet):
+//   /json-buf, /sync-buf       the work of /json and /sync, serialised into a buffer rented from
+//                              ArrayPool<byte>.Shared, then written with Response.Body.WriteAsync
+//   /json-scoped, /sync-scoped the same, with the work and the serialisation inside an arena scope
+//                              (GC._EnterArenaScope / GC._ExitArenaScope, bound by reflection);
+//                              the scope is closed before the first await
+//   /ctl/dump                  also reports the arena counters (deltas over the measured window)
+using System.Buffers;
+using System.Diagnostics;
+using System.Reflection;
+using System.Runtime;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
+using Microsoft.Extensions.Options;
+
+var builder = WebApplication.CreateBuilder(args);
+builder.Logging.ClearProviders();
+builder.Logging.AddProvider(new DiscardLoggerProvider());
+builder.Logging.SetMinimumLevel(LogLevel.Information);
+builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
+builder.Logging.AddFilter("System", LogLevel.Warning);
+builder.Services.AddScoped<OrderService>();
+
+var app = builder.Build();
+
+ArenaApi.Bind();
+Console.WriteLine($"ARENA API: _EnterArenaScope {(ArenaApi.Present ? "found" : "NOT found")}; " +
+    $"probe enter={ArenaApi.Probe()} switches=[{ArenaApi.Switches()}] runtime={System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory()}");
+
+// The same serializer options and type metadata the minimal-API result writer uses, resolved
+// at startup as RequestDelegateFactory does when it builds the endpoint.
+var jsonOptions = app.Services.GetRequiredService<IOptions<Microsoft.AspNetCore.Http.Json.JsonOptions>>().Value.SerializerOptions;
+Buffered.Init(
+    (JsonTypeInfo<List<Item>>)jsonOptions.GetTypeInfo(typeof(List<Item>)),
+    (JsonTypeInfo<Order>)jsonOptions.GetTypeInfo(typeof(Order)));
+Heavy.Init((JsonTypeInfo<Order>)jsonOptions.GetTypeInfo(typeof(Order)));
+
+Instr.Init();
+app.Use(static (ctx, next) => Instr.Invoke(ctx, next));
+
+// /json: a few dozen small objects, returned as JSON (TechEmpower-style).
+app.MapGet("/json", static () =>
+{
+    var list = new List<Item>(40);
+    for (int i = 0; i < 40; i++)
+        list.Add(new Item(i, "item-" + i.ToString(), i * 1.5, (i & 1) == 0));
+    return list;
+});
+
+// /work: scoped service, structured logging, a real suspension, then JSON.
+app.MapGet("/work", static async (OrderService svc, ILogger<OrderService> log) =>
+{
+    var order = svc.Build(customerId: 42);
+    log.LogInformation("Built order {OrderId} with {Count} lines for customer {Customer}", order.OrderId, order.Lines.Count, order.Customer);
+    await Task.Delay(2); // simulated I/O: genuinely suspends (timer completion on another thread)
+    order.Status = "reserved";
+    log.LogInformation("Reserved inventory for order {OrderId} total {Total}", order.OrderId, order.Total);
+    return order;
+});
+
+// /sync: identical work without the suspension.
+app.MapGet("/sync", static (OrderService svc, ILogger<OrderService> log) =>
+{
+    var order = svc.Build(customerId: 42);
+    log.LogInformation("Built order {OrderId} with {Count} lines for customer {Customer}", order.OrderId, order.Lines.Count, order.Customer);
+    order.Status = "reserved";
+    log.LogInformation("Reserved inventory for order {OrderId} total {Total}", order.OrderId, order.Total);
+    return order;
+});
+
+// The same work with the rent-serialise-write shape. The only difference between a -buf endpoint
+// and its -scoped twin is the scope enter and exit around the synchronous part.
+app.MapGet("/json-buf", static (HttpContext ctx) => Buffered.Json(ctx, scoped: false));
+app.MapGet("/json-scoped", static (HttpContext ctx) => Buffered.Json(ctx, scoped: true));
+app.MapGet("/sync-buf", static (HttpContext ctx, OrderService svc, ILogger<OrderService> log) => Buffered.Sync(ctx, svc, log, scoped: false));
+app.MapGet("/sync-scoped", static (HttpContext ctx, OrderService svc, ILogger<OrderService> log) => Buffered.Sync(ctx, svc, log, scoped: true));
+
+// Heavy requests (results/heavy-matrix.md): about 140 KB of small objects (Heavy.Build) reachable
+// for the whole request. The unscoped endpoints take the same rent-serialise-write path as their
+// -scoped twins; the scope enter and exit are the only difference.
+//   /heavy-work   build, await Task.Delay(5) with the order held, then touch every line and write a summary
+//   /heavy-sync   the same without the await
+//   /heavy-json   build, touch, and serialise the whole order with System.Text.Json (no await)
+app.MapGet("/heavy-work", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Work(ctx, log));
+app.MapGet("/heavy-sync", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: false));
+app.MapGet("/heavy-sync-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: true));
+app.MapGet("/heavy-json", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: false));
+app.MapGet("/heavy-json-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: true));
+
+app.MapGet("/ctl/ping", static () => "ok");
+app.MapGet("/ctl/reset", static () => { Instr.Reset(); return "reset"; });
+app.MapGet("/ctl/dump", static () => Results.Text(Instr.Dump(), "application/json"));
+
+app.Run();
+
+public sealed record Item(int Id, string Name, double Value, bool Flag);
+
+// Rent-serialise-write endpoints. The buffer is rented before the scope opens (so the pool never
+// hands out, or takes back, an array allocated in the scope); the body runs in its own
+// non-inlined frame, so when the scope closes no local of the closing thread refers into it;
+// only the pooled array and the byte count cross the boundary; the response is written after the
+// scope has closed. Nothing is awaited while a scope is open.
+static class Buffered
+{
+    public const int BufferSize = 16 * 1024; // responses are about 2.5-3.5 KB
+    static JsonTypeInfo<List<Item>> s_listInfo = null!;
+    static JsonTypeInfo<Order> s_orderInfo = null!;
+
+    public static void Init(JsonTypeInfo<List<Item>> listInfo, JsonTypeInfo<Order> orderInfo)
+    {
+        s_listInfo = listInfo;
+        s_orderInfo = orderInfo;
+    }
+
+    public static Task Json(HttpContext ctx, bool scoped)
+    {
+        byte[] buf = ArrayPool<byte>.Shared.Rent(BufferSize);
+        int len;
+        if (scoped)
+        {
+            ArenaApi.Enter();
+            try { len = JsonBody(buf); }
+            finally { ArenaApi.Exit(); }
+        }
+        else
+        {
+            len = JsonBody(buf);
+        }
+        return Write(ctx, buf, len);
+    }
+
+    public static Task Sync(HttpContext ctx, OrderService svc, ILogger<OrderService> log, bool scoped)
+    {
+        byte[] buf = ArrayPool<byte>.Shared.Rent(BufferSize);
+        int len;
+        if (scoped)
+        {
+            ArenaApi.Enter();
+            try { len = SyncBody(buf, svc, log); }
+            finally { ArenaApi.Exit(); }
+        }
+        else
+        {
+            len = SyncBody(buf, svc, log);
+        }
+        return Write(ctx, buf, len);
+    }
+
+    // The work of /json.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int JsonBody(byte[] buf)
+    {
+        var list = new List<Item>(40);
+        for (int i = 0; i < 40; i++)
+            list.Add(new Item(i, "item-" + i.ToString(), i * 1.5, (i & 1) == 0));
+        return Serialize(buf, list, s_listInfo);
+    }
+
+    // The work of /sync.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int SyncBody(byte[] buf, OrderService svc, ILogger<OrderService> log)
+    {
+        var order = svc.Build(customerId: 42);
+        log.LogInformation("Built order {OrderId} with {Count} lines for customer {Customer}", order.OrderId, order.Lines.Count, order.Customer);
+        order.Status = "reserved";
+        log.LogInformation("Reserved inventory for order {OrderId} total {Total}", order.OrderId, order.Total);
+        return Serialize(buf, order, s_orderInfo);
+    }
+
+    internal static int Serialize<T>(byte[] buf, T value, JsonTypeInfo<T> info)
+    {
+        var sink = new FixedBufferWriter(buf);
+        using (var w = new Utf8JsonWriter(sink))
+        {
+            JsonSerializer.Serialize(w, value, info);
+        }
+        return sink.Written;
+    }
+
+    internal static async Task Write(HttpContext ctx, byte[] buf, int len)
+    {
+        try
+        {
+            var resp = ctx.Response;
+            resp.StatusCode = 200;
+            resp.ContentType = "application/json; charset=utf-8";
+            resp.ContentLength = len;
+            await resp.Body.WriteAsync(buf.AsMemory(0, len));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buf);
+        }
+    }
+}
+
+// Heavy requests: an order of Lines small objects (an OrderLine and its description string each,
+// about 125 bytes per line), built in the OrderService.Build shape and held for the whole request.
+// The output is deterministic (fixed id, timestamp and tags), so a -scoped twin returns the same
+// bytes as its unscoped endpoint.
+static class Heavy
+{
+    public static readonly int Lines = int.TryParse(Environment.GetEnvironmentVariable("HEAVY_LINES"), out int n) ? n : 1080;
+    public const int SummaryBufferSize = 4 * 1024;
+    public const int JsonBufferSize = 256 * 1024; // the whole order as JSON is about 90 KB
+    static readonly Guid s_orderId = new("6f1c2b0e-4d1a-4c6b-9a57-1e2d3c4b5a69");
+    static readonly DateTimeOffset s_created = new(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+    static JsonTypeInfo<Order> s_orderInfo = null!;
+
+    public static void Init(JsonTypeInfo<Order> orderInfo) => s_orderInfo = orderInfo;
+
+    public static Order Build(int customerId)
+    {
+        var o = new Order
+        {
+            OrderId = s_orderId,
+            Customer = "customer-" + customerId.ToString(),
+            Created = s_created,
+            Status = "new",
+            Lines = new List<OrderLine>(Lines),
+        };
+        decimal total = 0;
+        for (int i = 0; i < Lines; i++)
+        {
+            var line = new OrderLine { Sku = 1000 + i, Description = $"Widget {i} for {o.Customer}", Quantity = 1 + (i % 4), Price = 9.99m + (i % 50) };
+            total += line.Price * line.Quantity;
+            o.Lines.Add(line);
+        }
+        o.Total = total;
+        o.Tags["scope"] = "request";
+        o.Tags["region"] = "eu-west";
+        o.Tags["channel"] = "web";
+        return o;
+    }
+
+    // Reads every line (so the whole order must still be reachable), recomputes the total and
+    // marks the order reserved. Returns a checksum over the lines.
+    static long Touch(Order o)
+    {
+        long sum = 0;
+        decimal total = 0;
+        foreach (var l in o.Lines)
+        {
+            sum += l.Sku * (long)l.Quantity + l.Description.Length;
+            total += l.Price * l.Quantity;
+        }
+        if (total != o.Total)
+            throw new InvalidOperationException("order total changed");
+        o.Status = "reserved";
+        return sum;
+    }
+
+    // The summary response of /heavy-work and /heavy-sync, about 200 bytes.
+    static int Summarise(byte[] buf, Order o, long checksum)
+    {
+        var sink = new FixedBufferWriter(buf);
+        using (var w = new Utf8JsonWriter(sink))
+        {
+            w.WriteStartObject();
+            w.WriteString("orderId", o.OrderId);
+            w.WriteString("customer", o.Customer);
+            w.WriteString("status", o.Status);
+            w.WriteNumber("lines", o.Lines.Count);
+            w.WriteNumber("total", o.Total);
+            w.WriteNumber("checksum", checksum);
+            w.WriteEndObject();
+        }
+        return sink.Written;
+    }
+
+    static void LogBuilt(ILogger log, Order o) =>
+        log.LogInformation("Built order {OrderId} with {Count} lines for customer {Customer}", o.OrderId, o.Lines.Count, o.Customer);
+
+    static void LogReserved(ILogger log, Order o) =>
+        log.LogInformation("Reserved inventory for order {OrderId} total {Total}", o.OrderId, o.Total);
+
+    // /heavy-work: the order is a local used after the await, so it is held by the state machine
+    // across the suspension.
+    public static async Task Work(HttpContext ctx, ILogger<OrderService> log)
+    {
+        var order = Build(customerId: 42);
+        LogBuilt(log, order);
+        await Task.Delay(5);
+        long checksum = Touch(order);
+        LogReserved(log, order);
+        byte[] buf = ArrayPool<byte>.Shared.Rent(SummaryBufferSize);
+        int len = Summarise(buf, order, checksum);
+        await Buffered.Write(ctx, buf, len);
+    }
+
+    public static Task Sync(HttpContext ctx, ILogger<OrderService> log, bool scoped)
+    {
+        byte[] buf = ArrayPool<byte>.Shared.Rent(SummaryBufferSize);
+        int len;
+        if (scoped)
+        {
+            ArenaApi.Enter();
+            try { len = SyncBody(buf, log); }
+            finally { ArenaApi.Exit(); }
+        }
+        else
+        {
+            len = SyncBody(buf, log);
+        }
+        return Buffered.Write(ctx, buf, len);
+    }
+
+    public static Task Json(HttpContext ctx, ILogger<OrderService> log, bool scoped)
+    {
+        byte[] buf = ArrayPool<byte>.Shared.Rent(JsonBufferSize);
+        int len;
+        if (scoped)
+        {
+            ArenaApi.Enter();
+            try { len = JsonBody(buf, log); }
+            finally { ArenaApi.Exit(); }
+        }
+        else
+        {
+            len = JsonBody(buf, log);
+        }
+        return Buffered.Write(ctx, buf, len);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int SyncBody(byte[] buf, ILogger log)
+    {
+        var order = Build(customerId: 42);
+        LogBuilt(log, order);
+        long checksum = Touch(order);
+        LogReserved(log, order);
+        return Summarise(buf, order, checksum);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int JsonBody(byte[] buf, ILogger log)
+    {
+        var order = Build(customerId: 42);
+        LogBuilt(log, order);
+        Touch(order);
+        LogReserved(log, order);
+        return Buffered.Serialize(buf, order, s_orderInfo);
+    }
+}
+
+// An IBufferWriter over one pre-rented array. It never grows: growing would rent (and later
+// return) an array allocated inside the scope.
+sealed class FixedBufferWriter : IBufferWriter<byte>
+{
+    readonly byte[] _buf;
+    int _pos;
+    public FixedBufferWriter(byte[] buf) => _buf = buf;
+    public int Written => _pos;
+    public void Advance(int count) => _pos += count;
+    public Memory<byte> GetMemory(int sizeHint = 0) { Check(sizeHint); return _buf.AsMemory(_pos); }
+    public Span<byte> GetSpan(int sizeHint = 0) { Check(sizeHint); return _buf.AsSpan(_pos); }
+    void Check(int sizeHint)
+    {
+        if (_buf.Length - _pos < Math.Max(sizeHint, 1))
+            throw new InvalidOperationException($"response larger than the {_buf.Length}-byte buffer");
+    }
+}
+
+// Internal arena API, bound by reflection as src/tests/GC/Arena/ArenaWork.cs (ArenaApi.Bind) does.
+static class ArenaApi
+{
+    public static bool Present;
+    public static Func<bool> Enter = static () => false;
+    public static Action Exit = static () => { };
+    public static Func<int, long> Counter = static _ => 0;
+    public const int CounterCount = 55; // arena_cnt_count in src/coreclr/gc/gcpriv.h
+
+    public static void Bind()
+    {
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        MethodInfo? enter = typeof(GC).GetMethod("_EnterArenaScope", flags);
+        MethodInfo? exit = typeof(GC).GetMethod("_ExitArenaScope", flags);
+        MethodInfo? counter = typeof(GC).GetMethod("_GetArenaCounter", flags);
+        if (enter != null && exit != null && counter != null)
+        {
+            Enter = (Func<bool>)enter.CreateDelegate(typeof(Func<bool>));
+            Exit = (Action)exit.CreateDelegate(typeof(Action));
+            Counter = (Func<int, long>)counter.CreateDelegate(typeof(Func<int, long>));
+            RuntimeHelpers.PrepareMethod(enter.MethodHandle);
+            RuntimeHelpers.PrepareMethod(exit.MethodHandle);
+            RuntimeHelpers.PrepareMethod(counter.MethodHandle);
+            Present = true;
+        }
+    }
+
+    // Whether a scope actually opens on this thread (false when the API is missing, the switches
+    // are off, or the GC configuration makes scopes inert, e.g. concurrent GC).
+    public static bool Probe()
+    {
+        bool opened = Enter();
+        Exit();
+        return opened;
+    }
+
+    public static string Switches() => string.Join(" ",
+        Environment.GetEnvironmentVariables().Keys.Cast<string>()
+            .Where(k => k.StartsWith("DOTNET_GC", StringComparison.OrdinalIgnoreCase) || k.StartsWith("DOTNET_gc", StringComparison.Ordinal))
+            .OrderBy(k => k).Select(k => $"{k}={Environment.GetEnvironmentVariable(k)}"));
+
+    public static long[] Snapshot()
+    {
+        var a = new long[CounterCount];
+        if (Present)
+            for (int i = 0; i < CounterCount; i++) a[i] = Counter(i);
+        return a;
+    }
+}
+
+public sealed class OrderLine
+{
+    public int Sku { get; set; }
+    public string Description { get; set; } = "";
+    public int Quantity { get; set; }
+    public decimal Price { get; set; }
+}
+
+public sealed class Order
+{
+    public Guid OrderId { get; set; }
+    public string Customer { get; set; } = "";
+    public DateTimeOffset Created { get; set; }
+    public string Status { get; set; } = "";
+    public decimal Total { get; set; }
+    public List<OrderLine> Lines { get; set; } = new();
+    public Dictionary<string, string> Tags { get; set; } = new();
+}
+
+public sealed class OrderService
+{
+    private readonly ILogger<OrderService> _log;
+    private readonly Guid _scopeId = Guid.NewGuid();
+    public OrderService(ILogger<OrderService> log) => _log = log;
+
+    public Order Build(int customerId)
+    {
+        var o = new Order
+        {
+            OrderId = Guid.NewGuid(),
+            Customer = "customer-" + customerId.ToString(),
+            Created = DateTimeOffset.UtcNow,
+            Status = "new",
+        };
+        decimal total = 0;
+        for (int i = 0; i < 24; i++)
+        {
+            var line = new OrderLine { Sku = 1000 + i, Description = $"Widget {i} for {o.Customer}", Quantity = 1 + (i % 4), Price = 9.99m + i };
+            total += line.Price * line.Quantity;
+            o.Lines.Add(line);
+        }
+        o.Total = total;
+        o.Tags["scope"] = _scopeId.ToString("N");
+        o.Tags["region"] = "eu-west";
+        o.Tags["channel"] = "web";
+        _log.LogDebug("not enabled {X}", 1); // filtered out (min level Information)
+        return o;
+    }
+}
+
+// Formats every message, then discards it.
+public sealed class DiscardLoggerProvider : ILoggerProvider
+{
+    public ILogger CreateLogger(string categoryName) => new DiscardLogger();
+    public void Dispose() { }
+}
+
+public sealed class DiscardLogger : ILogger
+{
+    public static int Sink;
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Information;
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+    {
+        if (!IsEnabled(logLevel)) return;
+        string s = formatter(state, exception);
+        Volatile.Write(ref Sink, s.Length);
+    }
+}
+
+// Sentinel: a fresh unreachable finalizable object; its finalizer runs after the next GC of any generation,
+// records that GC (and any others since the previous callback) and allocates the next sentinel.
+sealed class GcSentinel
+{
+    ~GcSentinel()
+    {
+        if (Environment.HasShutdownStarted) return;
+        Instr.OnGc();
+        _ = new GcSentinel();
+    }
+}
+
+struct GcRec
+{
+    public long Index;
+    public int Gen;
+    public int Kind; // 0 ephemeral, 1 full blocking, 2 background
+    public int InFlight;
+    public long Promoted;
+    public double PauseMs;
+    public long Gen1SizeBefore, Gen1SizeAfter, Gen1FragBefore, Gen1FragAfter;
+}
+
+static class Instr
+{
+    const int ReqCap = 8 * 1024 * 1024;
+    const int GcCap = 1024 * 1024;
+    const int M3Cap = 1024 * 1024;
+
+    static bool s_enabled;
+    static bool s_m3;
+    static bool s_m3Release = Environment.GetEnvironmentVariable("M3REL") == "1";
+    static volatile bool s_measuring;
+
+    static int s_inFlight;
+    static int s_n;            // requests recorded in measured window
+    static long s_reqTotal;    // all non-ctl requests completed since start
+    static long[] s_lat = null!;
+    static byte[] s_flags = null!; // bit0: gen0 GC during request, bit1: finished on another thread
+
+    // per-GC
+    static readonly object s_gcLock = new();
+    static GcRec[] s_gc = null!;
+    static int s_gcN;
+    static long s_lastSeenIndex;
+    static long s_missed;
+    static long s_lastEph, s_lastFull, s_lastBg;
+    static long s_peakCommitted; // largest GCMemoryInfo.TotalCommittedBytes seen at a GC in the measured window
+
+    // baselines
+    static long s_t0, s_alloc0, s_pause0Ticks, s_req0;
+    static int s_c0, s_c1, s_c2;
+    static TimeSpan s_cpu0;
+    static long[] s_arena0 = new long[ArenaApi.CounterCount];
+
+    // M3
+    static long[] s_m3Prom = null!, s_m3AllocWin = null!, s_m3AllocBetween = null!, s_m3Gen = null!;
+    static int s_m3N;
+    static readonly long[] s_m3StartProm = new long[50], s_m3StartAllocWin = new long[50], s_m3StartAllocBetween = new long[50], s_m3StartGen = new long[50];
+    static int s_m3StartN;
+    static long s_m3EntryAlloc, s_m3LastAfterGc;
+    // v2 diagnostics: gen0 live after the forced GC, gen1 growth during it, and new survivors
+    // (promoted minus what was already live in gen0 after the previous forced GC)
+    static long[] s_m3Gen0Live = null!, s_m3Gen1Growth = null!, s_m3New = null!;
+    static readonly long[] s_m3StartGen0Live = new long[50], s_m3StartGen1Growth = new long[50], s_m3StartNew = new long[50];
+    static long s_m3PrevGen0Live;
+
+    public static void Init()
+    {
+        s_enabled = Environment.GetEnvironmentVariable("INSTR") != "0";
+        s_m3 = Environment.GetEnvironmentVariable("M3") == "1";
+        s_lat = new long[ReqCap];
+        s_flags = new byte[ReqCap];
+        s_gc = new GcRec[GcCap];
+        Array.Fill(s_lat, 0); Array.Fill(s_flags, (byte)0);
+        if (s_m3)
+        {
+            s_m3Prom = new long[M3Cap]; s_m3Gen = new long[M3Cap]; s_m3Gen0Live = new long[M3Cap]; s_m3Gen1Growth = new long[M3Cap]; s_m3New = new long[M3Cap]; s_m3AllocWin = new long[M3Cap]; s_m3AllocBetween = new long[M3Cap];
+            s_m3LastAfterGc = GC.GetTotalAllocatedBytes(true);
+        }
+        s_lastSeenIndex = GC.GetGCMemoryInfo(GCKind.Any).Index;
+        // In M3 mode the sentinel is off: its finalizable object would itself be promoted by every forced GC.
+        if (!s_m3) _ = new GcSentinel();
+    }
+
+    public static Task Invoke(HttpContext ctx, RequestDelegate next)
+    {
+        if (ctx.Request.Path.StartsWithSegments("/ctl"))
+            return next(ctx);
+        if (!s_enabled)
+        {
+            Interlocked.Increment(ref s_reqTotal);
+            return next(ctx);
+        }
+        long t0 = Stopwatch.GetTimestamp();
+        int g0 = GC.CollectionCount(0);
+        int th = Environment.CurrentManagedThreadId;
+        if (s_m3) s_m3EntryAlloc = GC.GetTotalAllocatedBytes(true);
+        Interlocked.Increment(ref s_inFlight);
+        Task t;
+        try { t = next(ctx); }
+        catch { Interlocked.Decrement(ref s_inFlight); throw; }
+        if (t.IsCompletedSuccessfully)
+        {
+            Complete(t0, g0, th);
+            return Task.CompletedTask;
+        }
+        return Awaited(t, t0, g0, th);
+    }
+
+    static async Task Awaited(Task t, long t0, int g0, int th)
+    {
+        try { await t.ConfigureAwait(false); }
+        finally
+        {
+            // M3REL=1: drop this frame's reference to the completed inner task before measuring,
+            // so the forced GC does not see the endpoint's completed state machine through the middleware.
+            if (s_m3Release) t = null!;
+            Complete(t0, g0, th);
+        }
+    }
+
+    static void Complete(long t0, int g0, int th)
+    {
+        long t1 = Stopwatch.GetTimestamp();
+        int g1 = GC.CollectionCount(0);
+        int th1 = Environment.CurrentManagedThreadId;
+        Interlocked.Decrement(ref s_inFlight);
+        Interlocked.Increment(ref s_reqTotal);
+        if (s_measuring)
+        {
+            int i = Interlocked.Increment(ref s_n) - 1;
+            if (i < ReqCap)
+            {
+                s_lat[i] = t1 - t0;
+                s_flags[i] = (byte)((g1 != g0 ? 1 : 0) | (th1 != th ? 2 : 0));
+            }
+        }
+        if (s_m3) M3Collect();
+    }
+
+    static void M3Collect()
+    {
+        long before = GC.GetTotalAllocatedBytes(true);
+        GC.Collect(0, GCCollectionMode.Forced, blocking: true);
+        var mi = GC.GetGCMemoryInfo(GCKind.Ephemeral);
+        long prom = mi.PromotedBytes;
+        int gen = mi.Generation; // the GC may escalate a requested gen0 collection to gen1
+        var gi = mi.GenerationInfo;
+        long gen0Live = gi[0].SizeAfterBytes - gi[0].FragmentationAfterBytes;
+        long gen1Growth = (gi[1].SizeAfterBytes - gi[1].FragmentationAfterBytes) - (gi[1].SizeBeforeBytes - gi[1].FragmentationBeforeBytes);
+        long newSurv = Math.Max(0, prom - s_m3PrevGen0Live);
+        s_m3PrevGen0Live = gen0Live;
+        long win = before - s_m3EntryAlloc;
+        long between = before - s_m3LastAfterGc;
+        s_m3LastAfterGc = GC.GetTotalAllocatedBytes(true);
+        if (s_m3StartN < 50)
+        {
+            s_m3StartProm[s_m3StartN] = prom; s_m3StartGen[s_m3StartN] = gen; s_m3StartGen0Live[s_m3StartN] = gen0Live; s_m3StartGen1Growth[s_m3StartN] = gen1Growth; s_m3StartNew[s_m3StartN] = newSurv; s_m3StartAllocWin[s_m3StartN] = win; s_m3StartAllocBetween[s_m3StartN] = between;
+            s_m3StartN++;
+        }
+        if (s_measuring && s_m3N < M3Cap)
+        {
+            s_m3Prom[s_m3N] = prom; s_m3Gen[s_m3N] = gen; s_m3Gen0Live[s_m3N] = gen0Live; s_m3Gen1Growth[s_m3N] = gen1Growth; s_m3New[s_m3N] = newSurv; s_m3AllocWin[s_m3N] = win; s_m3AllocBetween[s_m3N] = between;
+            s_m3N++;
+        }
+    }
+
+    public static void OnGc()
+    {
+        int inFlight = Volatile.Read(ref s_inFlight);
+        var eph = GC.GetGCMemoryInfo(GCKind.Ephemeral);
+        var full = GC.GetGCMemoryInfo(GCKind.FullBlocking);
+        var bg = GC.GetGCMemoryInfo(GCKind.Background);
+        if (s_measuring)
+        {
+            long committed = Math.Max(eph.TotalCommittedBytes, Math.Max(full.TotalCommittedBytes, bg.TotalCommittedBytes));
+            if (committed > Volatile.Read(ref s_peakCommitted)) Volatile.Write(ref s_peakCommitted, committed);
+        }
+        lock (s_gcLock)
+        {
+            long maxIndex = Math.Max(eph.Index, Math.Max(full.Index, bg.Index));
+            long newSeen = 0;
+            Span<(long idx, int kind)> cand = stackalloc (long, int)[3];
+            int nc = 0;
+            if (eph.Index > s_lastEph) { cand[nc++] = (eph.Index, 0); s_lastEph = eph.Index; }
+            if (full.Index > s_lastFull) { cand[nc++] = (full.Index, 1); s_lastFull = full.Index; }
+            if (bg.Index > s_lastBg) { cand[nc++] = (bg.Index, 2); s_lastBg = bg.Index; }
+            // sort by index
+            for (int a = 0; a < nc; a++)
+                for (int b = a + 1; b < nc; b++)
+                    if (cand[b].idx < cand[a].idx) (cand[a], cand[b]) = (cand[b], cand[a]);
+            for (int k = 0; k < nc; k++)
+            {
+                if (cand[k].idx <= s_lastSeenIndex) continue;
+                newSeen++;
+                var info = cand[k].kind switch { 0 => eph, 1 => full, _ => bg };
+                if (s_measuring && s_gcN < GcCap)
+                {
+                    var g = info.GenerationInfo;
+                    double pause = 0;
+                    foreach (var p in info.PauseDurations) pause += p.TotalMilliseconds;
+                    s_gc[s_gcN++] = new GcRec
+                    {
+                        Index = info.Index,
+                        Gen = info.Generation,
+                        Kind = cand[k].kind,
+                        InFlight = inFlight,
+                        Promoted = info.PromotedBytes,
+                        PauseMs = pause,
+                        Gen1SizeBefore = g[1].SizeBeforeBytes,
+                        Gen1SizeAfter = g[1].SizeAfterBytes,
+                        Gen1FragBefore = g[1].FragmentationBeforeBytes,
+                        Gen1FragAfter = g[1].FragmentationAfterBytes,
+                    };
+                }
+            }
+            if (maxIndex > s_lastSeenIndex)
+            {
+                if (s_measuring) s_missed += (maxIndex - s_lastSeenIndex) - newSeen;
+                s_lastSeenIndex = maxIndex;
+            }
+        }
+    }
+
+    public static void Reset()
+    {
+        s_measuring = false;
+        lock (s_gcLock) { s_gcN = 0; s_missed = 0; }
+        s_peakCommitted = GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes;
+        s_n = 0; s_m3N = 0;
+        s_c0 = GC.CollectionCount(0); s_c1 = GC.CollectionCount(1); s_c2 = GC.CollectionCount(2);
+        s_pause0Ticks = GC.GetTotalPauseDuration().Ticks;
+        s_cpu0 = Environment.CpuUsage.TotalTime;
+        s_req0 = Interlocked.Read(ref s_reqTotal);
+        s_alloc0 = GC.GetTotalAllocatedBytes(true);
+        s_arena0 = ArenaApi.Snapshot();
+        s_t0 = Stopwatch.GetTimestamp();
+        s_measuring = true;
+    }
+
+    public static string Dump()
+    {
+        s_measuring = false;
+        long t1 = Stopwatch.GetTimestamp();
+        long alloc1 = GC.GetTotalAllocatedBytes(true);
+        long req1 = Interlocked.Read(ref s_reqTotal);
+        int c0 = GC.CollectionCount(0) - s_c0, c1 = GC.CollectionCount(1) - s_c1, c2 = GC.CollectionCount(2) - s_c2;
+        double pauseMs = TimeSpan.FromTicks(GC.GetTotalPauseDuration().Ticks - s_pause0Ticks).TotalMilliseconds;
+        double cpuMs = (Environment.CpuUsage.TotalTime - s_cpu0).TotalMilliseconds;
+        double wallMs = Stopwatch.GetElapsedTime(s_t0, t1).TotalMilliseconds;
+        long requests = req1 - s_req0;
+
+        var cfg = GC.GetConfigurationVariables();
+        var d = new Dictionary<string, object?>
+        {
+            ["gcConfig"] = new Dictionary<string, object?>
+            {
+                ["isServerGC"] = GCSettings.IsServerGC,
+                ["latencyMode"] = GCSettings.LatencyMode.ToString(),
+                ["concurrent"] = cfg.TryGetValue("ConcurrentGC", out var cc) ? cc : null,
+                ["all"] = cfg.ToDictionary(kv => kv.Key, kv => kv.Value.ToString()),
+                ["heapCount"] = cfg.TryGetValue("HeapCount", out var hc) ? hc : null,
+                ["processorCount"] = Environment.ProcessorCount,
+                ["instr"] = s_enabled,
+                ["m3"] = s_m3,
+            },
+            ["wallMs"] = wallMs,
+            ["cpuMs"] = cpuMs,
+            ["requests"] = requests,
+            ["rps"] = requests / (wallMs / 1000.0),
+            ["allocatedBytes"] = alloc1 - s_alloc0,
+            ["bytesPerRequest"] = requests > 0 ? (double)(alloc1 - s_alloc0) / requests : 0,
+            ["gen0Count"] = c0 - c1,          // GCs that condemned gen0 only
+            ["gen1Count"] = c1 - c2,          // GCs that condemned gen1
+            ["gen2Count"] = c2,               // GCs that condemned gen2
+            ["collectionCount0"] = c0,        // GC.CollectionCount(0) delta (all GCs)
+            ["pauseTotalMs"] = pauseMs,
+            ["pauseShareWall"] = pauseMs / wallMs,
+            ["pauseShareCpu"] = cpuMs > 0 ? pauseMs / cpuMs : 0,
+        };
+
+        d["peakRssBytes"] = ProcStatusBytes("VmHWM:");
+        d["peakCommittedBytes"] = Math.Max(Volatile.Read(ref s_peakCommitted), GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes);
+        d["rssBytes"] = ProcStatusBytes("VmRSS:");
+        d["arena"] = ArenaDump();
+
+        // per-GC
+        GcRec[] gcs;
+        long missed;
+        lock (s_gcLock) { gcs = s_gc.AsSpan(0, s_gcN).ToArray(); missed = s_missed; }
+        d["gcRecorded"] = gcs.Length;
+        d["gcMissed"] = missed;
+        var ephProm = gcs.Where(g => g.Kind == 0).Select(g => (double)g.Promoted).ToArray();
+        d["promotedPerEphemeralMean"] = Mean(ephProm);
+        d["promotedPerEphemeralP99"] = Pct(ephProm, 0.99);
+        d["ephemeralRecorded"] = ephProm.Length;
+        d["inFlightAtGcMean"] = Mean(gcs.Select(g => (double)g.InFlight).ToArray());
+        var pauses = gcs.Select(g => g.PauseMs).ToArray();
+        d["pausePerGcP50Ms"] = Pct(pauses, 0.50);
+        d["pausePerGcP99Ms"] = Pct(pauses, 0.99);
+        d["pausePerGcMaxMs"] = pauses.Length > 0 ? pauses.Max() : 0;
+        d["recordedByGen"] = new[] { gcs.Count(g => g.Gen == 0), gcs.Count(g => g.Gen == 1), gcs.Count(g => g.Gen == 2) };
+
+        // M2: transient promotion through gen1, between consecutive observed gen1 GCs with no gap.
+        long dead = 0, enteredFromGen0 = 0; int intervals = 0;
+        bool haveAnchor = false; long anchorLive = 0, gen0Prom = 0, expectIndex = 0;
+        foreach (var g in gcs.OrderBy(x => x.Index))
+        {
+            if (haveAnchor && g.Index != expectIndex) { haveAnchor = false; } // gap: GC not observed
+            if (g.Gen >= 2 || g.Kind != 0) { haveAnchor = false; expectIndex = g.Index + 1; continue; }
+            if (g.Gen == 0)
+            {
+                if (haveAnchor) gen0Prom += g.Promoted;
+                expectIndex = g.Index + 1;
+                continue;
+            }
+            // gen1 GC
+            long liveAfter1 = g.Gen1SizeAfter - g.Gen1FragAfter;   // gen0 survivors now in gen1
+            if (haveAnchor)
+            {
+                long liveBefore1 = g.Gen1SizeBefore - g.Gen1FragBefore; // everything that entered gen1 since last gen1 GC
+                long gen0SurvThisGc = liveAfter1;
+                long gen1Surv = Math.Max(0, g.Promoted - gen0SurvThisGc);
+                long deadHere = Math.Max(0, liveBefore1 - gen1Surv);
+                dead += deadHere;
+                enteredFromGen0 += anchorLive + gen0Prom;
+                intervals++;
+            }
+            haveAnchor = true; anchorLive = liveAfter1; gen0Prom = 0; expectIndex = g.Index + 1;
+        }
+        d["m2Intervals"] = intervals;
+        d["m2DeadInGen1Bytes"] = dead;
+        d["m2PromotedFromGen0Bytes"] = enteredFromGen0;
+        d["m2DeadShare"] = enteredFromGen0 > 0 ? (double)dead / enteredFromGen0 : null;
+
+        // Promotion out of gen0, as a share of the bytes allocated in the window: a gen0 GC's
+        // promoted bytes, or for a gen1 GC the gen0 survivors it leaves in gen1 (the M2 anchor).
+        // Scaled up by the ephemeral GCs the sentinel did not observe. Times the M2 dead share it
+        // is the share of allocation that is promoted and then dies in gen1.
+        long gen0PromRecorded = 0; int ephRec = 0;
+        foreach (var g in gcs)
+        {
+            if (g.Kind != 0 || g.Gen >= 2) continue;
+            ephRec++;
+            gen0PromRecorded += g.Gen == 0 ? g.Promoted : g.Gen1SizeAfter - g.Gen1FragAfter;
+        }
+        int ephTotal = (c0 - c1) + (c1 - c2);
+        long allocated = alloc1 - s_alloc0;
+        double? promShare = ephRec > 0 && allocated > 0 ? gen0PromRecorded * ((double)Math.Max(ephTotal, ephRec) / ephRec) / allocated : null;
+        d["promotedFromGen0RecordedBytes"] = gen0PromRecorded;
+        d["promotedShareOfAlloc"] = promShare;
+        d["promotedAndDeadShareOfAlloc"] = promShare.HasValue && enteredFromGen0 > 0 ? promShare.Value * dead / enteredFromGen0 : null;
+
+        // request level
+        int n = Math.Min(s_n, ReqCap);
+        d["recordedRequests"] = n;
+        if (n > 0)
+        {
+            double tickUs = 1_000_000.0 / Stopwatch.Frequency;
+            var all = new double[n];
+            var withGc = new List<double>(); var without = new List<double>();
+            int moved = 0;
+            for (int i = 0; i < n; i++)
+            {
+                double us = s_lat[i] * tickUs;
+                all[i] = us;
+                if ((s_flags[i] & 1) != 0) withGc.Add(us); else without.Add(us);
+                if ((s_flags[i] & 2) != 0) moved++;
+            }
+            Array.Sort(all);
+            var wg = withGc.ToArray(); Array.Sort(wg);
+            var wo = without.ToArray(); Array.Sort(wo);
+            d["latP50Us"] = SPct(all, 0.50); d["latP99Us"] = SPct(all, 0.99); d["latP999Us"] = SPct(all, 0.999); d["latMaxUs"] = all[^1];
+            d["gen0DuringShare"] = (double)wg.Length / n;
+            d["latWithGcP50Us"] = SPct(wg, 0.50); d["latWithGcP99Us"] = SPct(wg, 0.99);
+            d["latNoGcP50Us"] = SPct(wo, 0.50); d["latNoGcP99Us"] = SPct(wo, 0.99);
+            d["threadSwitchShare"] = (double)moved / n;
+        }
+
+        if (s_m3)
+        {
+            d["m3"] = M3Stats(s_m3Prom, s_m3AllocWin, s_m3AllocBetween, s_m3Gen, s_m3N);
+            d["m3Startup"] = M3Stats(s_m3StartProm, s_m3StartAllocWin, s_m3StartAllocBetween, s_m3StartGen, s_m3StartN);
+            d["m3v2"] = new Dictionary<string, object?>
+            {
+                ["newSurvivors"] = M3Stats(s_m3New, s_m3AllocWin, s_m3AllocBetween, s_m3Gen, s_m3N),
+                ["gen1Growth"] = M3Stats(s_m3Gen1Growth, s_m3AllocWin, s_m3AllocBetween, s_m3Gen, s_m3N),
+                ["gen0LiveAfter"] = M3Stats(s_m3Gen0Live, s_m3AllocWin, s_m3AllocBetween, s_m3Gen, s_m3N),
+                ["startupNewSurvivors"] = M3Stats(s_m3StartNew, s_m3StartAllocWin, s_m3StartAllocBetween, s_m3StartGen, s_m3StartN),
+                ["startupGen1Growth"] = M3Stats(s_m3StartGen1Growth, s_m3StartAllocWin, s_m3StartAllocBetween, s_m3StartGen, s_m3StartN),
+            };
+        }
+        return JsonSerializer.Serialize(d);
+    }
+
+    // /proc/self/status value in bytes (VmHWM is the peak resident set of the process so far).
+    static long ProcStatusBytes(string key)
+    {
+        try
+        {
+            foreach (var line in File.ReadLines("/proc/self/status"))
+                if (line.StartsWith(key, StringComparison.Ordinal))
+                    return long.Parse(line.AsSpan(key.Length).Trim().ToString().Split(' ')[0]) * 1024;
+        }
+        catch (IOException) { }
+        return -1;
+    }
+
+    // Arena counters (ids in src/coreclr/gc/gcpriv.h, arena_counter_id) over the measured window.
+    // Counters 0 and 36 are per allocation context (the dumping thread's), not totals; they are
+    // reported raw. Every scope that opens either resets at close (counter 32, one region per
+    // reset) or folds; the fold reasons below are the counters that record why.
+    static Dictionary<string, object?> ArenaDump()
+    {
+        long[] now = ArenaApi.Snapshot();
+        var delta = new long[now.Length];
+        for (int i = 0; i < now.Length; i++) delta[i] = (i == 0 || i == 36) ? now[i] : now[i] - s_arena0[i];
+        long opened = delta[1], closed = delta[2], reset = delta[32];
+        var r = new Dictionary<string, object?>
+        {
+            ["present"] = ArenaApi.Present,
+            ["scopesOpened"] = opened,
+            ["scopesClosed"] = closed,
+            ["inertEnters"] = delta[3],
+            ["scopesReset"] = reset,
+            ["scopesFolded"] = Math.Max(0, closed - reset),
+            ["resetShare"] = closed > 0 ? (double)reset / closed : null,
+            ["bytesAllocated"] = delta[4],
+            ["bytesPerScope"] = opened > 0 ? (double)delta[4] / opened : null,
+            ["foldReasons"] = new Dictionary<string, long>
+            {
+                ["escapedAtClose_42"] = delta[42],
+                ["escapedFoldedAtGc_46"] = delta[46],
+                ["closeCheckFolds_47"] = delta[47],
+                ["closeCheckRootFolds_50"] = delta[50],
+                ["closeCheckSkipped_51"] = delta[51],
+                ["closeCheckStackHits_48"] = delta[48],
+                ["closeCheckStackCleared_49"] = delta[49],
+                ["regionsFoldedAtExit_6"] = delta[6],
+                ["regionsFoldedAtCap_7"] = delta[7],
+                ["regionsFoldedAtGc_8"] = delta[8],
+                ["oracleViolatingCloses_37"] = delta[37],
+            },
+            ["escapesByPath"] = new Dictionary<string, long>
+            {
+                ["store_43"] = delta[43], ["handle_44"] = delta[44], ["syncblock_45"] = delta[45],
+            },
+            ["checkMisses_52"] = delta[52],
+            ["safeMisses_53"] = delta[53],
+            ["checkNanos_54"] = delta[54],
+            ["checkNanosPerClose"] = closed > 0 ? (double)delta[54] / closed : null,
+            ["gcsInPlace_9"] = delta[9],
+            ["bytesWalked_10"] = delta[10],
+            ["counters"] = delta,
+        };
+        return r;
+    }
+
+    static Dictionary<string, object?> M3Stats(long[] prom, long[] win, long[] between, long[] gens, int n)
+    {
+        var g0 = Enumerable.Range(0, n).Where(i => gens[i] == 0).Select(i => (double)prom[i]).OrderBy(x => x).ToArray();
+        var p = prom.AsSpan(0, n).ToArray().Select(x => (double)x).ToArray();
+        var share = new double[n];
+        for (int i = 0; i < n; i++) share[i] = between[i] > 0 ? (double)prom[i] / between[i] : 0;
+        var ps = (double[])p.Clone(); Array.Sort(ps);
+        var ss = (double[])share.Clone(); Array.Sort(ss);
+        return new Dictionary<string, object?>
+        {
+            ["n"] = n,
+            ["promotedMean"] = Mean(p), ["promotedP50"] = SPct(ps, 0.5), ["promotedP99"] = SPct(ps, 0.99), ["promotedMax"] = n > 0 ? ps[^1] : 0,
+            ["shareMean"] = Mean(share), ["shareP50"] = SPct(ss, 0.5), ["shareP99"] = SPct(ss, 0.99), ["shareMax"] = n > 0 ? ss[^1] : 0,
+            ["shareOfTotals"] = n > 0 ? p.Sum() / between.AsSpan(0, n).ToArray().Sum() : 0,
+            ["allocWindowMean"] = n > 0 ? win.AsSpan(0, n).ToArray().Average() : 0,
+            ["allocBetweenGcMean"] = n > 0 ? between.AsSpan(0, n).ToArray().Average() : 0,
+            ["escalatedToGen1"] = n - g0.Length,
+            ["gen0OnlyPromotedMean"] = Mean(g0), ["gen0OnlyPromotedP99"] = SPct(g0, 0.99), ["gen0OnlyPromotedMax"] = g0.Length > 0 ? g0[^1] : 0,
+        };
+    }
+
+    static double Mean(double[] a) => a.Length == 0 ? 0 : a.Average();
+    static double Pct(double[] a, double q) { if (a.Length == 0) return 0; var s = (double[])a.Clone(); Array.Sort(s); return SPct(s, q); }
+    static double SPct(double[] sorted, double q)
+    {
+        if (sorted.Length == 0) return 0;
+        int i = (int)Math.Ceiling(q * sorted.Length) - 1;
+        return sorted[Math.Clamp(i, 0, sorted.Length - 1)];
+    }
+}
