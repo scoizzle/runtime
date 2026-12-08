@@ -156,7 +156,7 @@ namespace System
             if (mode == 0)
             {
                 // GC_ARENA_REUSE_ENABLED (gcinterface.h): fixed for the life of the process.
-                mode = _GetArenaCounter(-3) != 0 ? 1 : -1;
+                mode = _GetArenaCounter(-4) != 0 ? 1 : -1;
                 s_arenaReuseMode = mode;
             }
             t_inArenaScope = mode > 0;

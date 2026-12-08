@@ -6040,6 +6040,19 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
         return arena_reuse_p ? 1 : 0;
     }
 
+    if (id == GC_ARENA_PARKED_UNUSED_BYTES)
+    {
+        // A parked hinted block is not charged yet (GC_ARENA_UNCHARGED_BYTES
+        // adds its used part), so its unused part is not subtracted either.
+        arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+        if ((arena == nullptr) || (arena->state == arena_closed) || (arena->saved_alloc_ptr == nullptr) ||
+            (arena->diverting && (arena->saved_alloc_limit == arena->block_limit)))
+        {
+            return 0;
+        }
+        return (int64_t)(arena->saved_alloc_limit - arena->saved_alloc_ptr);
+    }
+
     if (id == arena_cnt_cached_on_context)
     {
         arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
@@ -6368,13 +6381,17 @@ void gc_heap::arena_update_busy (arena_state* arena)
 // close check (GCArenaSafeReset) ran for this close and found no reference of
 // the closing thread into the scope. With safe reset a scope is reset only
 // when that check allowed it and no escape was recorded; otherwise it folds.
-void gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
+// Returns an arena_close_outcome.
+int gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
 {
     arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
     if ((arena == nullptr) || (arena->state == arena_closed))
     {
-        return;
+        return arena_close_none;
     }
+    // Nothing to reset or fold: no region (nothing allocated, or a GC folded
+    // the scope), or the scope spilled into gen0.
+    bool empty_p = (arena->state != arena_active) || (arena->head == nullptr);
 
     // Reuse mode: reset the scope instead of folding it. Safe reset resets
     // only a scope with no recorded escape, only when every store path
@@ -6422,7 +6439,7 @@ void gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
         arena->state = arena_closed;
         arena_update_busy (arena);
         arena_count (arena_cnt_scopes_closed, 1);
-        return;
+        return (empty_p ? arena_close_empty : arena_close_reset);
     }
 
     enter_spin_lock_msl (&more_space_lock_soh);
@@ -6434,6 +6451,8 @@ void gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
         arena_count (arena_cnt_safe_escaped_closes, 1);
     }
 
+    // A GC while this thread waited for the lock may have folded the scope.
+    empty_p = empty_p || (arena->state != arena_active) || (arena->head == nullptr);
     bool folded_p;
     // Under safe reset the oracle checks only the closes it decided to reset
     // (attribution mode also checks the folds, to say why they folded).
@@ -6470,6 +6489,7 @@ void gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
     leave_spin_lock (&more_space_lock_soh);
 
     arena_count (arena_cnt_scopes_closed, 1);
+    return (empty_p ? arena_close_empty : (folded_p ? arena_close_folded : arena_close_reset));
 }
 
 // Safe reset at close (GCArenaSafeReset): the address ranges that hold every
@@ -6556,7 +6576,24 @@ void gc_heap::arena_exit_checked (alloc_context* acontext, uint32_t flags, uint6
     }
     arena_count (arena_cnt_check_nanos, (int64_t)check_nanos);
 
-    arena_exit (acontext, !fold_p);
+    int outcome = arena_exit (acontext, !fold_p);
+    if ((flags & GC_ARENA_CLOSE_AUTO) != 0)
+    {
+        switch (outcome)
+        {
+        case arena_close_reset:
+            arena_count (arena_cnt_auto_reset, 1);
+            break;
+        case arena_close_folded:
+            arena_count (arena_cnt_auto_folded, 1);
+            break;
+        case arena_close_empty:
+            arena_count (arena_cnt_auto_empty, 1);
+            break;
+        default:
+            break;
+        }
+    }
 }
 
 // more_space_lock_soh is held. reuse_p: reset the arena for reuse instead of

@@ -39,6 +39,7 @@ All are off by default. With none set, no arena code path is taken.
 | `GCArenaEscapeTrace=1\|2\|4` | Print or count escaping stores |
 | `GCArenaForceGen0=1` | Every scope inert (all allocation stays in gen0) |
 | `GCArenaMaxSize`, `GCArenaQuantum`, `GCArenaPaceAtClose` | Cap, allocation quantum, gen0 pacing at close |
+| `GCArenaAutoScope=N` | Stress mode (needs U X S): every thread allocates inside scopes closed with the safe-reset decision every N slow-path allocations and at thread exit; `GCArenaAutoScopeLog=<path>` appends counters 60–63 per process. See `repo-suites-results.md` |
 
 Shorthand used below: **U X** = `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1` (unsafe reuse); **U X S** adds `GCArenaSafeReset=1` (safe reset); **V1/V2/V3** = `GCArenaVerifyClose`.
 
@@ -247,8 +248,7 @@ A code audit of the runtime and libraries for stores that carry a reference into
 | Regex creates its runner in the scope | `t3/arena-regex-scope-runner` | Running |
 | Poison and quarantine mode; GC stress, JIT stress and tiering matrix; misuse tests; repo GC tests on the current tree | `t3/arena-poison-stress` | Running |
 | Generative fuzzer with a shadow model; campaign of at least 2,500 seeds | `t3/arena-fuzz` | Running |
-| Repo `src/tests/GC` and `src/tests/JIT` trees, Checked runtime: base `6d574553e55` (twice), arena runtime with switches off, arena runtime with the barrier active (U X S, no scope opened); every test compared with base | `t3/arena-repo-suites` | Running |
-| Auto-scope stress mode (`GCArenaAutoScope`): every managed thread runs inside scopes that close at allocation points the test does not choose; the same GC and JIT trees under it, plain and with the oracle | `t3/arena-repo-suites` | Running |
+| Repo GC and JIT suites (priority 0) on base, switches off, U X S, and under the auto-scope stress mode with and without the oracle | `t3/arena-repo-suites` | Reported: `repo-suites-results.md` (no difference from base with scopes unused; under auto-scope one design finding, one accounting bug fixed, one oracle-only accounting gap open, no miss) |
 | Server GC support, stage 1 (background GC off): oracle fixed for multiple heaps, arena tests and red-team suite under server GC, heap-count changes, repo GC tests, and scopes on server GC against stock server GC on heavy requests | `t3/arena-server-gc-stage1` | Running |
 | Plan for arm64 and other architectures and operating systems, `docs/arch-support-plan.md` | `t3/arena-arch-plan` `9bcb35d2479` | Reported; five code citations spot-checked. Recommends an escape-check stub in front of the unchanged barrier (an estimated 40–60 lines of assembly per assembler syntax, no per-architecture C++), with eight x64 experiments to run before any port. Raises one open safety question: an interpreted caller's operand stack is not seen by the close check |
 | Design study: what server GC and background GC support would take (code reading only), `docs/server-gc-design.md` | `t3/arena-server-gc-study` `bb4016b8a01` | Reported; six of its code citations spot-checked by the integrator. Verdict: no fundamental obstacle; resetting a scope while a background GC is marking is the hardest part. It also found that the oracle scans only threads homed on heap 0, so it would under-report under server GC until fixed |

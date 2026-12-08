@@ -1488,6 +1488,7 @@ internal sealed class Run
         foreach (int id in s_oracleCounters) arenaBefore[id] = ArenaApi.Counter(id);
         if (s_safeReset) foreach (int id in s_safeCounters) arenaBefore[id] = ArenaApi.Counter(id);
         if (s_trace) foreach (int id in s_traceCounters) arenaBefore[id] = ArenaApi.Counter(id);
+        if (s_autoScope) foreach (int id in s_autoCounters) arenaBefore[id] = ArenaApi.Counter(id);
         int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
         long allocBefore = GC.GetTotalAllocatedBytes(true);
         TimeSpan pauseBefore = GC.GetTotalPauseDuration();
@@ -1516,6 +1517,7 @@ internal sealed class Run
         foreach (int id in s_oracleCounters) arenaAfter[id] = ArenaApi.Counter(id);
         if (s_safeReset) foreach (int id in s_safeCounters) arenaAfter[id] = ArenaApi.Counter(id);
         if (s_trace) foreach (int id in s_traceCounters) arenaAfter[id] = ArenaApi.Counter(id);
+        if (s_autoScope) foreach (int id in s_autoCounters) arenaAfter[id] = ArenaApi.Counter(id);
         bg?.Stop();
 
         bool listenerCaughtUp = WaitForListener(h0);
@@ -1653,6 +1655,10 @@ internal sealed class Run
         {
             foreach (int id in s_traceCounters) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
         }
+        if (s_autoScope)
+        {
+            foreach (int id in s_autoCounters) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
+        }
         if (o.EscapeStats || !o.Verify)
         {
             j.Bool("cold", o.Cold);
@@ -1684,7 +1690,7 @@ internal sealed class Run
         _ => "compute-hashonly",
     };
 
-    private const int CounterSlots = 60;
+    private const int CounterSlots = 64;
     private static readonly int[] s_reportedCounters = { 1, 2, 3, 9, 10, 13, 31, 32, 34 };
     // Oracle counters (GCArenaVerifyClose=2 or 3), reported with the survey options.
     private static readonly int[] s_oracleCounters = { 37, 38, 39, 40, 41 };
@@ -1694,6 +1700,9 @@ internal sealed class Run
     // Diagnostic counters (DOTNET_GCArenaEscapeTrace set), reported with it.
     private static readonly bool s_trace = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTNET_GCArenaEscapeTrace"));
     private static readonly int[] s_traceCounters = { 55, 56, 57 };
+    // Auto-scope stress mode (DOTNET_GCArenaAutoScope set), reported with it.
+    private static readonly bool s_autoScope = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTNET_GCArenaAutoScope"));
+    private static readonly int[] s_autoCounters = { 60, 61, 62, 63 };
     private static readonly string[] s_counterNames = BuildCounterNames();
 
     private static string[] BuildCounterNames()
@@ -1731,6 +1740,10 @@ internal sealed class Run
         names[57] = "traceMultiRegionEscaped";
         names[58] = "checkSiteCached";
         names[59] = "checkSiteFills";
+        names[60] = "autoOpened";
+        names[61] = "autoReset";
+        names[62] = "autoFolded";
+        names[63] = "autoEmpty";
         return names;
     }
 

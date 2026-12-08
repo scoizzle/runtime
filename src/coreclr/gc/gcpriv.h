@@ -1755,7 +1755,24 @@ enum arena_counter_id
     // (also counted in 48 and 49), and walks that filled a cache entry.
     arena_cnt_check_site_cached = 58,
     arena_cnt_check_site_fills = 59,
-    arena_cnt_count = 60
+    // Auto-scope stress mode (GCArenaAutoScope, vm/arenaclosecheck.cpp): scopes
+    // the EE opened on its own, and of their closes the ones that reset, folded,
+    // or had nothing to reset or fold (no allocation, a GC already folded the
+    // scope, or it spilled into gen0).
+    arena_cnt_auto_opened = 60,
+    arena_cnt_auto_reset = 61,
+    arena_cnt_auto_folded = 62,
+    arena_cnt_auto_empty = 63,
+    arena_cnt_count = 64
+};
+
+// Outcome of gc_heap::arena_exit.
+enum arena_close_outcome
+{
+    arena_close_none = 0,       // no scope was open
+    arena_close_reset = 1,
+    arena_close_folded = 2,
+    arena_close_empty = 3       // nothing left in the scope, or it had spilled
 };
 
 // GC_ARENA_CLOSE_* bits beyond gcinterface.h's (also defined in
@@ -2693,7 +2710,7 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_start_scope (arena_state* arena, alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD size_t arena_block_size (arena_state* arena, heap_segment* region, size_t size_hint);
     PER_HEAP_ISOLATED_METHOD void arena_hand_out_block (arena_state* arena, alloc_context* acontext, heap_segment* region, size_t limit);
-    PER_HEAP_ISOLATED_METHOD void arena_exit (alloc_context* acontext, bool checked_reset_p = false);
+    PER_HEAP_ISOLATED_METHOD int arena_exit (alloc_context* acontext, bool checked_reset_p = false);
     PER_HEAP_ISOLATED_METHOD size_t arena_get_close_ranges (alloc_context* acontext, uint8_t** ranges, size_t max_ranges);
     PER_HEAP_ISOLATED_METHOD void arena_exit_checked (alloc_context* acontext, uint32_t flags, uint64_t check_nanos);
     PER_HEAP_ISOLATED_METHOD bool arena_exit_locked (arena_state* arena, alloc_context* acontext, bool reuse_p);
