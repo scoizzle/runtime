@@ -194,6 +194,16 @@ Runtime `80d3d5383c1` (close-check cache), safe reset against switches off:
 | Auto-scope stress mode (`GCArenaAutoScope`): every managed thread runs inside scopes that close at allocation points the test does not choose; the same GC and JIT trees under it, plain and with the oracle | `t3/arena-repo-suites` | Running |
 | Design study: what server GC and background GC support would take (code reading only), `docs/server-gc-design.md` | `t3/arena-server-gc-study` `bb4016b8a01` | Reported; six of its code citations spot-checked by the integrator. Verdict: no fundamental obstacle; resetting a scope while a background GC is marking is the hardest part. It also found that the oracle scans only threads homed on heap 0, so it would under-report under server GC until fixed |
 
+## 8a. Ready to open the issue when
+
+The owner asked to be told as soon as these hold. Each needs the integrator's own re-run, not only a worker's report.
+
+- [ ] **Safety:** poison mode proven to detect each escape kind; the fuzzer campaign, the stress matrix, the misuse tests and the repo GC and JIT suites (as they are, and under auto-scope) complete; no open memory-safety failure, or each one understood and written up.
+- [ ] **Headline number:** the heavy-request matrix complete, with the 256-in-flight cells re-run.
+- [ ] **Framework code:** the back-off and Regex results in, so the issue can say what Regex-heavy code gets.
+- [x] **Server GC:** stated as unsupported, with the design study to point to.
+- [ ] **`await`:** stated as out of scope, with the awaiting heavy-request numbers as the motivation.
+
 ## 9. Not tested
 
 - Server GC and concurrent GC with scopes active (unsupported).
