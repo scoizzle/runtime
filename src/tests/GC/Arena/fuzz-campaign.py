@@ -92,8 +92,20 @@ while nxt <= last and runs < a.max_runs:
         fail_text = fm.group(1)
     tail = "\n".join(out.splitlines()[-30:])
     kind = "check" if rc == 1 and fail_text else ("timeout" if rc in (124, 137) else f"crash (exit {rc})")
-    summary["failures"].append({"seed": seed, "exit": rc, "kind": kind, "text": fail_text[:6000], "tail": tail})
-    print(f"[{a.name}] seed {seed}: {kind}", flush=True)
+    # Differential: a failure that also happens with scopes disabled is a fuzzer bug.
+    diff_args = ["--seed", str(seed), "--no-scopes", "--quiet"]
+    if a.threads > 1:
+        diff_args += ["--threads", str(a.threads)]
+    if a.only:
+        diff_args += ["--only", a.only]
+    d = subprocess.run([LOCK, "timeout", "-k", "10", "120", "src/tests/GC/Arena/fuzz-run.sh", a.cfg, "none"] + a.env + ["--"] + diff_args + a.extra,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    no_scopes_fails = "EXIT 100" not in d.stdout
+    with open(log_path, "a") as f:
+        f.write(f"### differential --no-scopes for seed {seed}: {'FAILS (fuzzer bug)' if no_scopes_fails else 'passes'}\n{d.stdout[-3000:]}\n")
+    summary["failures"].append({"seed": seed, "exit": rc, "kind": kind, "text": fail_text[:6000], "tail": tail,
+                                "fails_without_scopes": no_scopes_fails})
+    print(f"[{a.name}] seed {seed}: {kind}{' (also without scopes: fuzzer bug)' if no_scopes_fails else ''}", flush=True)
     if a.stop_on_fail:
         break
     nxt = seed + 1

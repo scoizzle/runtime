@@ -889,6 +889,15 @@ internal sealed class Verifier
             return;
         }
         if (a == null) Fail(path, o, "expected an object, found null");
+        if (o.Kind == K.Str)
+        {
+            // Strings are immutable and string operations may return an
+            // existing instance (ToUpperInvariant, Replace, Concat with ""), so
+            // a string is checked by value, not by identity.
+            if (!(a is string str) || str != o.S) Fail(path, o, $"string {(a is string s2 ? "\"" + s2 + "\"" : a.GetType().Name)} != \"{o.S}\"");
+            if (digest) Digest = H.Mix(Digest, Str.Sum(o.S));
+            return;
+        }
         if (_byUid.TryGetValue(uid, out object prev))
         {
             if (!ReferenceEquals(prev, a)) Fail(path, o, "a second object stands for one model object (identity lost)");
@@ -1989,7 +1998,15 @@ internal static class Exec
                         default:
                         {
                             var dst = (object[])regs[op.B];
-                            for (int j = 0; j < op.E; j++) Volatile.Write(ref dst[1 + op.D + j], src[1 + op.C + j]);
+                            // memmove semantics, as the model (the ranges may overlap in one array).
+                            if (ReferenceEquals(src, dst) && op.D > op.C)
+                            {
+                                for (int j = op.E - 1; j >= 0; j--) Volatile.Write(ref dst[1 + op.D + j], src[1 + op.C + j]);
+                            }
+                            else
+                            {
+                                for (int j = 0; j < op.E; j++) Volatile.Write(ref dst[1 + op.D + j], src[1 + op.C + j]);
+                            }
                             break;
                         }
                     }
