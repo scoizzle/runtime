@@ -170,6 +170,23 @@ Runtime `80d3d5383c1` (close-check cache), safe reset against switches off:
 
 100% of scopes reset in every safe-reset cell. Before the cache the close cost was 3.9–4.3 µs. The server was not saturated in this setup (client and server share one machine), so throughput differences are understated or masked. Unsafe reuse crashed in all 24 runs of the worker's matrix.
 
+**Real ASP.NET requests, heavy synchronous (145 KB per request)**
+
+Runtime `80d3d5383c1`, app `17cdd7e66cb`, integrator's run, median of 3 (range for requests/s):
+
+| In flight | Configuration | Requests/s | p99 | p99.9 | Pause share | gen0 / gen1 GCs | Peak RSS |
+|---|---|--:|--:|--:|--:|--:|--:|
+| 64 | Workstation GC | 15,957 (15,902–16,000) | 12.3 ms | 19.1 ms | 39.9% | 1,263 / 4,359 | 204 MB |
+| 64 | Server GC | 25,699 (25,168–25,841) | 7.9 ms | 13.2 ms | 21.1% | 1,472 / 1,066 | 194 MB |
+| 64 | Workstation GC, 256 MB gen0 | 30,234 (29,273–30,585) | 6.8 ms | 11.1 ms | 2.6% | 51 / 301 | 417 MB |
+| 64 | Arena, safe reset | 34,795 (32,479–35,118) | 5.8 ms | 9.5 ms | 1.6% | 239 / 0 | 163 MB |
+| 256 | Workstation GC | 16,148 (15,812–16,376) | 41.1 ms | 68.2 ms | 42.2% | 1,197 / 4,066 | 220 MB |
+| 256 | Server GC | 23,569 (22,387–25,026) | 29.1 ms | 92.9 ms | 23.2% | 1,106 / 852 | 237 MB |
+| 256 | Workstation GC, 256 MB gen0 | 31,650 (28,647–31,762) | 17.3 ms | 25.2 ms | 4.6% | 369 / 0 | 431 MB |
+| 256 | Arena, safe reset | 38,231 (37,061–38,457) | 14.5 ms | 22.7 ms | 2.6% | 263 / 0 | 192 MB |
+
+100% of scopes reset; close cost 926–946 ns. Against server GC the arena is +35% at 64 in flight and +62% at 256, at lower peak memory. The worker's run of the same cells on the earlier runtime gave +43% and +56%. Heavy JSON, the awaiting endpoint and the safety run are still being re-run.
+
 ## 7. Negative results and things not merged
 
 | What | Result | Status |
@@ -213,11 +230,11 @@ A code audit of the runtime and libraries for stores that carry a reference into
 | Regex creates its runner in the scope | `t3/arena-regex-scope-runner` | Running |
 | Poison and quarantine mode; GC stress, JIT stress and tiering matrix; misuse tests; repo GC tests on the current tree | `t3/arena-poison-stress` | Running |
 | Generative fuzzer with a shadow model; campaign of at least 2,500 seeds | `t3/arena-fuzz` | Running |
-| Second red team on a different model family (DeepSeek), deriving its own claims first and attacking what the first team did not | `t3/arena-red-team-3` | Running; 15 attacks written, runs queued |
+| Second red team on a different model family (DeepSeek), deriving its own claims first and attacking what the first team did not | `t3/arena-red-team-3` `7e742d731e1` | Reported: 15 new attacks (12 in safe code) on five configurations, none succeeded; the two known breaks still reproduce as a positive control. Integrator's re-run queued |
 | Repo `src/tests/GC` and `src/tests/JIT` trees, Checked runtime: base `6d574553e55` (twice), arena runtime with switches off, arena runtime with the barrier active (U X S, no scope opened); every test compared with base | `t3/arena-repo-suites` | Running |
 | Auto-scope stress mode (`GCArenaAutoScope`): every managed thread runs inside scopes that close at allocation points the test does not choose; the same GC and JIT trees under it, plain and with the oracle | `t3/arena-repo-suites` | Running |
 | Server GC support, stage 1 (background GC off): oracle fixed for multiple heaps, arena tests and red-team suite under server GC, heap-count changes, repo GC tests, and scopes on server GC against stock server GC on heavy requests | `t3/arena-server-gc-stage1` | Running |
-| Plan for arm64 and other architectures and operating systems, aiming for little or no per-architecture code (code reading only) | `t3/arena-arch-plan` | Running |
+| Plan for arm64 and other architectures and operating systems, `docs/arch-support-plan.md` | `t3/arena-arch-plan` `9bcb35d2479` | Reported; five code citations spot-checked. Recommends an escape-check stub in front of the unchanged barrier (an estimated 40–60 lines of assembly per assembler syntax, no per-architecture C++), with eight x64 experiments to run before any port. Raises one open safety question: an interpreted caller's operand stack is not seen by the close check |
 | Design study: what server GC and background GC support would take (code reading only), `docs/server-gc-design.md` | `t3/arena-server-gc-study` `bb4016b8a01` | Reported; six of its code citations spot-checked by the integrator. Verdict: no fundamental obstacle; resetting a scope while a background GC is marking is the hardest part. It also found that the oracle scans only threads homed on heap 0, so it would under-report under server GC until fixed |
 
 ## 8a. Ready to open the issue when
