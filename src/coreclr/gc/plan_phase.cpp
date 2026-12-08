@@ -487,6 +487,10 @@ void gc_heap::get_total_allocated_since_last_gc (size_t* oh_allocated)
             hp->allocated_since_last_gc[oh_idx] = 0;
         }
     }
+#ifdef ARENA_SCOPES
+    // Bytes used from hinted arena blocks, charged without the allocation lock.
+    oh_allocated[soh] += (size_t)Interlocked::Exchange (&arena_block_alloc_pending, (int64_t)0);
+#endif //ARENA_SCOPES
 }
 
 // Gets what's allocated on both SOH, LOH, etc that hasn't been collected.
@@ -5033,14 +5037,18 @@ void gc_heap::plan_phase (int condemned_gen_number)
             sc.thread_count = n_heaps;
             sc.promotion = FALSE;
             sc.concurrent = FALSE;
+            bool rejuvenate_handles_p = false;
+#ifdef ARENA_SCOPES
+            rejuvenate_handles_p = arena_rejuvenate_handles_p();
+#endif //ARENA_SCOPES
             // new generations bounds are set can call this guy
-            if (settings.promotion && !settings.demotion)
+            if (settings.promotion && !settings.demotion && !rejuvenate_handles_p)
             {
                 dprintf (2, ("Promoting EE roots for gen %d",
                              condemned_gen_number));
                 GCScan::GcPromotionsGranted(condemned_gen_number, max_generation, &sc);
             }
-            else if (settings.demotion)
+            else if (settings.demotion || rejuvenate_handles_p)
             {
                 dprintf (2, ("Demoting EE roots for gen %d",
                              condemned_gen_number));
@@ -5231,8 +5239,17 @@ void gc_heap::plan_phase (int condemned_gen_number)
             if (!special_sweep_p)
 #endif //USE_REGIONS
             {
-                GCScan::GcPromotionsGranted(condemned_gen_number,
-                                                max_generation, &sc);
+#ifdef ARENA_SCOPES
+                if (arena_rejuvenate_handles_p())
+                {
+                    GCScan::GcDemote (condemned_gen_number, max_generation, &sc);
+                }
+                else
+#endif //ARENA_SCOPES
+                {
+                    GCScan::GcPromotionsGranted(condemned_gen_number,
+                                                    max_generation, &sc);
+                }
             }
 
 #ifndef USE_REGIONS

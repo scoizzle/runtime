@@ -162,6 +162,13 @@ inline void FATAL_GC_ERROR()
 //#define STRESS_DYNAMIC_HEAP_COUNT
 #endif //USE_REGIONS && MULTIPLE_HEAPS
 
+#if defined(USE_REGIONS) && !defined(MULTIPLE_HEAPS)
+// Experimental "arena scope" prototype (config GCArenaUnsafeNoBarrier, off by
+// default). It is only implemented for workstation GC with regions; in every
+// other build the arena scope entry points are inert.
+#define ARENA_SCOPES
+#endif //USE_REGIONS && !MULTIPLE_HEAPS
+
 #ifdef USE_REGIONS
 // Currently this -
 // + creates some pins on our own
@@ -1527,6 +1534,248 @@ public:
 
 float median_of_3 (float a, float b, float c);
 
+#ifdef ARENA_SCOPES
+// Arena scope prototype.
+//
+// The contract code inside a scope must obey: while a scope is open, and at the
+// moment it closes, no heap object outside that scope's arena regions may
+// refer to an object inside them. Stack slots, registers and GC handles are
+// fine. Finalizable objects and large objects allocated inside the scope are
+// outside the arena and count as outside. Nothing enforces this (there is no
+// write barrier check); GCArenaVerifyClose checks it when a scope closes or
+// spills. A violation is a dangling reference: once the arena is folded into
+// gen0 the referring older object has no card, and a later gen0 GC frees the
+// target.
+//
+// While a scope is open on a thread (and has not spilled), that thread's small
+// object allocations are served from private regions that are on no
+// generation's region list and are encoded as gen2/plan gen2 in the region
+// table, so ephemeral GCs neither collect nor move them and the gen0 budget is
+// not charged. Closing the scope "folds" the regions into gen0. A scope whose
+// objects were folded while it was still running "spills": from then on it
+// allocates from ordinary gen0 until it is closed.
+//
+// Size hint (EnterArenaScope with sizeHint > 0): the scope's first block is
+// reserved at entry. The scope gets one region, sizeHint bytes of it are
+// committed and handed to the thread's allocation context in one piece (only
+// the part below heap_segment_used is cleared), so allocations up to the hint
+// take the JIT fast path. Allocation beyond the block takes the slow path as
+// before. A hint larger than a region is clamped to the region.
+//
+// Reuse at close (GCArenaReuseAtClose, only with GCArenaUnsafeNoBarrier): an
+// active scope is not folded at close. Its first region is reset to empty
+// (heap_segment_allocated back to heap_segment_mem, heap_segment_used lowered
+// to the end of the scope's objects when nothing above it is dirty) and cached
+// on the arena state; further regions go back to the free region list. Nothing
+// is charged to the gen0 budget and no GC is triggered. The thread's next scope
+// starts in the cached region without taking any lock. An idle cached region is
+// still flagged heap_segment_flags_arena and encoded gen2, on no generation
+// list, and empty: ephemeral GCs do not walk it, committed-bytes accounting
+// counts it, and a blocking gen2 GC, any GC that starts when the thread has not
+// entered a scope since the previous GC, or thread detach returns it to the
+// free list. A scope that spilled (cap or blocking gen2 GC) has nothing to
+// reset.
+//
+// The contract in reuse mode is stricter, because the scope's memory is
+// overwritten by the thread's next scope: at close, no reference of any kind to
+// an object allocated in the scope may exist anywhere. That covers heap
+// objects, thread stacks (including slots the JIT still reports for frames on
+// the stack although the source variable is dead), handles of every kind, the
+// sync block table (an object whose lock or hash code was inflated into a sync
+// block), statics and thread statics, and runtime-internal structures. After
+// the reset any such reference dangles. GCArenaVerifyClose checks the heap,
+// every thread's stack roots (interior ones included), every handle, and the
+// sync block index of every object in the scope (see arena_check_strict).
+// GCArenaVerifyClose=2 runs the same checks but does not terminate: a scope
+// that broke the contract is counted (counters 37 to 41) and folded instead of
+// reset, and the cards of heap slots that refer into it are set, so its
+// objects stay valid. GCArenaVerifyClose=3 is mode 2 that also runs every
+// check (not only up to the first kind found) and records each reference it
+// finds (see gc_arena_escape); the EE prints them after the scope exit.
+//
+// Safe reset (GCArenaSafeReset, with reuse, x64 Unix only) replaces the heap,
+// handle and sync block parts of the reuse contract with detection. Every arena
+// region has a byte in the escape table (g_gc_arena_escape_table, indexed like
+// the region table): GC_ARENA_ESC_CLEAN while it belongs to a scope (or is an
+// idle cached region), 0 otherwise. Every store of a reference to an object in
+// an arena region into a location outside that region sets the byte to an
+// escaped value: the write barrier (a flavour installed at startup, which also
+// sets the destination's card unconditionally, because the arena reads as gen2
+// to the ordinary card logic), the C++ store paths (ErectWriteBarrier, the bulk
+// copy card setter), every non-null handle store (HndWriteBarrierWorker) and
+// sync table entry creation. A scope with an escaped region is never reset: it
+// is folded at close, or at the start of the next GC (any generation, before
+// marking) if one comes first, so the cards the barrier set are still there
+// when its objects become gen0. Such a fold needs no contract at all. The
+// closing thread's own roots (stack, registers, thread statics, exceptions in
+// flight) are checked by the EE at close (vm/arenaclosecheck.cpp), only for a
+// scope with no recorded escape; a scope is reset only when that check finds
+// nothing too. With GCArenaVerifyClose the oracle runs only on closes that
+// safe reset decided to reset; a violation it finds there is a missed escape
+// (ARENA SAFE RESET MISS in mode 1; in modes 2 and 3 counter 52 for roots of
+// the closing thread, 53 for the rest, and the scope folds). Mode 3 also
+// checks the closes safe reset decided to fold and reports what it finds.
+//
+// This state is owned by the GC and hangs off gc_alloc_context::gc_reserved_1
+// (unused in workstation GC). It stays attached to the allocation context
+// across scopes and is freed when the thread's allocation context is torn down.
+// Every arena state is on arena_open_list from its creation until its thread
+// detaches (links changed only under more_space_lock_soh); a state on the list
+// may be closed. The other arena_state fields are mutated only by the owning
+// thread in cooperative mode (under more_space_lock_soh, except for the
+// lock-free enter and exit of reuse mode, which touch only the thread's own
+// state and its own regions), or by the GC while the EE is suspended. Because
+// enter and exit run in cooperative mode, a GC never sees them half done.
+// GCArenaVerifyClose=3: the escapes recorded for one thread (see
+// gc_arena_escape). Written by the oracle with the EE suspended, taken by the
+// owning thread in cooperative mode right after its scope exit.
+struct arena_escape_log
+{
+    int count;
+    int dropped;
+    gc_arena_escape records[GC_ARENA_ESCAPES_MAX];
+};
+
+enum arena_scope_state : uint8_t
+{
+    arena_closed = 0,
+    arena_active = 1,
+    arena_spilled = 2
+};
+
+struct arena_state
+{
+    gc_alloc_context* owner;
+    // Links of arena_open_list (every live arena state, open or closed).
+    arena_state* next_open;
+    arena_state* prev_open;
+    // The scope's regions, linked through heap_segment_next. tail is the
+    // region currently being allocated from.
+    heap_segment* head;
+    heap_segment* tail;
+    // Reuse mode: the empty region kept from the last closed scope, or null.
+    heap_segment* cached;
+    // The allocation quantum that is not currently in the owner's context: the
+    // thread's gen0 quantum while arena allocation is active, or the arena
+    // quantum while a finalizable allocation is diverted to gen0.
+    uint8_t* saved_alloc_ptr;
+    uint8_t* saved_alloc_limit;
+    // The block a size hint handed out (see arena_hand_out_block) while it is
+    // still in a context: its start and the context limit it was handed out
+    // with. It is charged to the allocated-bytes totals, counter 4 and the
+    // allocation tick only when it is retired, by the bytes actually used.
+    uint8_t* block_start;
+    uint8_t* block_limit;
+    // Bytes handed out from the arena during this scope.
+    size_t bytes;
+    uint8_t state;
+    bool diverting;
+    // Counted in arena_busy_count (see arena_update_busy).
+    bool busy;
+    // The owning thread entered a scope since the last GC started. An idle
+    // cached region of a thread that did not is released at GC start.
+    bool entered_since_gc;
+    // GCArenaVerifyClose=3: escapes the oracle found in this thread's scopes
+    // that the EE has not taken yet (allocated at the first one).
+    arena_escape_log* escape_log;
+
+    ~arena_state() { delete escape_log; }
+};
+
+// Ids of the arena counters (a contract with the benchmark; do not renumber).
+enum arena_counter_id
+{
+    arena_cnt_open_on_context = 0,
+    arena_cnt_scopes_opened = 1,
+    arena_cnt_scopes_closed = 2,
+    arena_cnt_inert_enters = 3,
+    arena_cnt_bytes_allocated = 4,
+    arena_cnt_regions_acquired = 5,
+    arena_cnt_regions_folded_exit = 6,
+    arena_cnt_regions_folded_cap = 7,
+    arena_cnt_regions_folded_gc = 8,
+    arena_cnt_ephemeral_gcs_in_place = 9,
+    arena_cnt_bytes_walked = 10,
+    arena_cnt_finalizable_diverted = 11,
+    arena_cnt_promoted_bytes = 12,
+    arena_cnt_verify_checks = 13,
+    arena_cnt_gcs_paced = 14,
+    // Size hint and reuse at close.
+    arena_cnt_sized_enters = 30,
+    arena_cnt_lock_free_enters = 31,
+    arena_cnt_regions_reset_close = 32,
+    arena_cnt_bytes_reclaimed_close = 33,
+    arena_cnt_slow_path_allocs = 34,
+    arena_cnt_bytes_cleared_enter = 35,
+    // Like counter 0, per allocation context: 1 if the context's arena state
+    // holds an idle cached region.
+    arena_cnt_cached_on_context = 36,
+    // Counting oracle (GCArenaVerifyClose=2): checked folds or closes that
+    // found a violation, and the kind found first.
+    arena_cnt_violating_closes = 37,
+    arena_cnt_violations_heap = 38,
+    arena_cnt_violations_stack = 39,
+    arena_cnt_violations_handle = 40,
+    arena_cnt_violations_syncblock = 41,
+    // Safe reset (GCArenaSafeReset), escape tracking (write barrier and
+    // escape hooks): closes folded because an escape was recorded (the close
+    // check does not run for them), escaped regions by the path that recorded
+    // the first escape (counted when the region is folded), scopes folded at
+    // the start of a GC because they had escaped.
+    arena_cnt_safe_escaped_closes = 42,
+    arena_cnt_safe_escapes_store = 43,
+    arena_cnt_safe_escapes_handle = 44,
+    arena_cnt_safe_escapes_syncblock = 45,
+    arena_cnt_safe_escaped_gc_folds = 46,
+    // Safe reset at close, the EE's check of the closing thread's own roots:
+    // closes it folded (any reason), closes with a conservative stack hit, of
+    // those the ones the precise walk cleared (reset), closes folded because
+    // a root outside the stack frames refers into the scope, closes whose
+    // check the per-site back-off skipped (they fold), resets the oracle
+    // found a root of the closing thread referring into (misses of the
+    // check), and the total time spent in the check in nanoseconds.
+    arena_cnt_check_folds = 47,
+    arena_cnt_check_stack_hits = 48,
+    arena_cnt_check_stack_cleared = 49,
+    arena_cnt_check_root_folds = 50,
+    arena_cnt_check_skipped = 51,
+    arena_cnt_check_misses = 52,
+    // Resets the oracle found any other reference into (missed escapes:
+    // heap, handle, sync block, or a root of another thread).
+    arena_cnt_safe_misses = 53,
+    arena_cnt_check_nanos = 54,
+    // Diagnostics (GCArenaEscapeTrace): regions of the scopes closed while
+    // active, closes of a scope with more than one region, and of those the
+    // ones with a recorded escape.
+    arena_cnt_trace_close_regions = 55,
+    arena_cnt_trace_multi_region_closes = 56,
+    arena_cnt_trace_multi_region_escaped = 57,
+    // Safe reset close check, site frame cache (vm/arenaclosecheck.cpp):
+    // closes whose stack hits the cache cleared without the precise walk
+    // (also counted in 48 and 49), and walks that filled a cache entry.
+    arena_cnt_check_site_cached = 58,
+    arena_cnt_check_site_fills = 59,
+    arena_cnt_count = 60
+};
+
+// GC_ARENA_CLOSE_* bits beyond gcinterface.h's (also defined in
+// vm/arenaclosecheck.h): counted in counters 58 and 59.
+#ifndef GC_ARENA_CLOSE_SITE_CACHED
+#define GC_ARENA_CLOSE_SITE_CACHED    0x20
+#define GC_ARENA_CLOSE_SITE_FILLED    0x40
+#endif
+
+// Kinds of violation the counting oracle records (counters 38 to 41).
+enum arena_violation_kind
+{
+    arena_violation_none = 0,
+    arena_violation_heap = 1,
+    arena_violation_stack = 2,
+    arena_violation_handle = 3,
+    arena_violation_syncblock = 4
+};
+#endif //ARENA_SCOPES
+
 //class definition of the internal class
 class gc_heap
 {
@@ -1560,6 +1809,9 @@ class gc_heap
     friend class mark_queue_t;
 
     friend struct ::cdac_data<gc_heap>;
+#ifdef ARENA_SCOPES
+    friend void fix_alloc_context (gc_alloc_context* acontext, void* param);
+#endif //ARENA_SCOPES
 
 #ifdef MULTIPLE_HEAPS
     typedef void (gc_heap::* card_fn) (uint8_t**, int);
@@ -2430,6 +2682,138 @@ private:
     PER_HEAP_METHOD void fix_youngest_allocation_area();
     PER_HEAP_METHOD void fix_allocation_context (alloc_context* acontext, BOOL for_gc_p,
                                  BOOL record_ac_p);
+#ifdef ARENA_SCOPES
+    // Arena scope prototype (see arena_state). Workstation regions only, so
+    // all of these are static.
+    PER_HEAP_ISOLATED_METHOD void arena_initialize ();
+    PER_HEAP_ISOLATED_METHOD bool arena_region_p (uint8_t* o);
+    PER_HEAP_ISOLATED_METHOD void arena_count (arena_counter_id id, int64_t value);
+    PER_HEAP_ISOLATED_METHOD int64_t arena_get_counter (gc_alloc_context* acontext, int id);
+    PER_HEAP_ISOLATED_METHOD bool arena_enter (alloc_context* acontext, size_t size_hint);
+    PER_HEAP_ISOLATED_METHOD void arena_start_scope (arena_state* arena, alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD size_t arena_block_size (arena_state* arena, heap_segment* region, size_t size_hint);
+    PER_HEAP_ISOLATED_METHOD void arena_hand_out_block (arena_state* arena, alloc_context* acontext, heap_segment* region, size_t limit);
+    PER_HEAP_ISOLATED_METHOD void arena_exit (alloc_context* acontext, bool checked_reset_p = false);
+    PER_HEAP_ISOLATED_METHOD size_t arena_get_close_ranges (alloc_context* acontext, uint8_t** ranges, size_t max_ranges);
+    PER_HEAP_ISOLATED_METHOD void arena_exit_checked (alloc_context* acontext, uint32_t flags, uint64_t check_nanos);
+    PER_HEAP_ISOLATED_METHOD bool arena_exit_locked (arena_state* arena, alloc_context* acontext, bool reuse_p);
+    PER_HEAP_ISOLATED_METHOD void arena_reset_scope (arena_state* arena, alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_release_region (heap_segment* region);
+    PER_HEAP_ISOLATED_METHOD void arena_thread_detach (alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_update_busy (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD bool arena_retire_block (arena_state* arena, alloc_context* acontext, bool detach_p);
+    PER_HEAP_ISOLATED_METHOD void arena_account_block (size_t charged, size_t used, uint8_t* block);
+    PER_HEAP_ISOLATED_METHOD bool arena_try_allocate (arena_state* arena, alloc_context* acontext, size_t size,
+                                                      uint32_t flags, int align_const);
+    PER_HEAP_ISOLATED_METHOD heap_segment* arena_get_new_region (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_fix_context (arena_state* arena, alloc_context* acontext, BOOL for_gc_p, BOOL record_ac_p);
+    PER_HEAP_ISOLATED_METHOD bool arena_fix_thread_context (alloc_context* acontext, BOOL for_gc_p);
+    PER_HEAP_ISOLATED_METHOD void arena_trim_quantum (uint8_t* point, uint8_t* limit);
+    PER_HEAP_ISOLATED_METHOD void arena_repair_saved_contexts (BOOL repair_p);
+    PER_HEAP_ISOLATED_METHOD void arena_fix_saved_contexts (BOOL for_gc_p);
+    PER_HEAP_ISOLATED_METHOD size_t arena_fold (arena_state* arena, bool during_gc_p);
+    PER_HEAP_ISOLATED_METHOD arena_state* arena_begin_divert (alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_end_divert (alloc_context* acontext, arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_on_gc_start ();
+    PER_HEAP_ISOLATED_METHOD void arena_walk_objects (card_fn fn, bool relocating);
+    PER_HEAP_ISOLATED_METHOD bool arena_rejuvenate_handles_p ();
+    PER_HEAP_ISOLATED_METHOD bool arena_owns_p (arena_state* arena, uint8_t* o);
+    PER_HEAP_ISOLATED_METHOD bool arena_check_region_objects (heap_segment* region, int align_const, arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_check_contract (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD bool arena_note_violation (int kind);
+    PER_HEAP_ISOLATED_METHOD void arena_record_escape (arena_state* arena, int kind, uint8_t* obj, uint8_t* holder,
+                                                       void* slot, void* method, uint32_t flags);
+    PER_HEAP_ISOLATED_METHOD uint8_t* arena_object_start (uint8_t* addr);
+    PER_HEAP_ISOLATED_METHOD int arena_take_escapes (gc_alloc_context* acontext, gc_arena_escape* escapes, int max_count, int* dropped);
+    PER_HEAP_ISOLATED_METHOD bool arena_count_violation ();
+    PER_HEAP_ISOLATED_METHOD void arena_verify_suspend ();
+    PER_HEAP_ISOLATED_METHOD bool arena_verify_suspended (arena_state* arena, bool closing_p, bool checked_reset_p = false);
+    PER_HEAP_ISOLATED_METHOD void arena_check_strict (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_violation (int violation_kind, const char* kind, void* where, uint8_t* target);
+    static void arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32_t flags);
+    static void arena_check_handle (Object** pRef, Object* pSec, uint32_t flags, ScanContext* sc, bool isDependent);
+    PER_HEAP_ISOLATED_METHOD void arena_verify_restart ();
+    PER_HEAP_ISOLATED_METHOD void arena_pace_gen0 ();
+    PER_HEAP_ISOLATED_METHOD size_t arena_open_used_bytes ();
+    // True when some arena state is not idle (see arena_busy_count).
+    PER_HEAP_ISOLATED_METHOD bool arena_any_busy_p () { return (arena_busy_count != 0); }
+    PER_HEAP_ISOLATED_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
+    // Safe reset (GCArenaSafeReset, see arena_state).
+    PER_HEAP_ISOLATED_METHOD bool arena_initialize_escape_table ();
+    PER_HEAP_ISOLATED_METHOD void arena_note_escape_barrier (bool installed_p, const char* uncovered);
+    PER_HEAP_ISOLATED_METHOD void arena_set_escape_byte (heap_segment* region, uint8_t value);
+    PER_HEAP_ISOLATED_METHOD uint8_t arena_escape_byte (heap_segment* region);
+    PER_HEAP_ISOLATED_METHOD bool arena_escaped_p (arena_state* arena);
+    PER_HEAP_ISOLATED_METHOD void arena_count_escape (heap_segment* region);
+
+    // True if arena scopes can be opened (GCArenaUnsafeNoBarrier and not GCArenaForceGen0).
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_enabled_p;
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_max_size;
+    // GCArenaQuantum: the minimum quantum an arena hands to a context.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_quantum;
+    // GCArenaVerifyClose: check the scope contract when each scope closes or spills.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_close_p;
+    // GCArenaVerifyClose=2: count violations and fold the scope instead of
+    // terminating the process.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_count_p;
+    // GCArenaVerifyClose=3: counting mode that also records every reference
+    // it finds (up to GC_ARENA_ESCAPES_MAX per check) for the EE to report.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_attrib_p;
+    // Attribution mode: sequence number of the last check (arena_check_contract).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED uint64_t arena_verify_seq;
+    // Attribution mode: references recorded by the current check.
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC int arena_verify_recorded;
+    // The kind of the first violation the current check found (counting mode;
+    // an arena_violation_kind), 0 = none.
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC int arena_verify_found;
+    // Arena states on arena_open_list that are not idle (a scope open, or an
+    // idle cached region). With none, the per-GC arena loops are skipped.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_busy_count;
+    // Bytes used from retired hinted blocks, not yet added to
+    // allocated_since_last_gc (updated without more_space_lock_soh).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_block_alloc_pending;
+    // Running amount towards the next allocation tick for hinted blocks.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_block_etw_running;
+    // Start a gen0 GC after a fold outside a GC exhausts the gen0 budget.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_pace_at_close_p;
+    // GCArenaReuseAtClose: reset and cache a closing scope's region instead of folding it.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_reuse_p;
+    // GCArenaEscapeTrace (diagnostics): counters 55 to 57.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_trace_p;
+    // GCArenaSafeReset (with reuse): a scope is reset only when no escape
+    // was recorded and the EE's check of the closing thread's roots found no
+    // reference into it; it is folded otherwise.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_safe_reset_p;
+    // Safe reset, escape tracking: escapes are recorded in the escape table
+    // (g_gc_arena_escape_table) and an escaped scope is folded, at close or at
+    // the start of the next GC. Set when the table exists (x64 Unix).
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_safe_p;
+    // Safe reset only: every store path records escapes, so a scope with no
+    // recorded escape may be reset. False when the EE could not install the
+    // escape-recording write barrier; every close then folds.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_safe_reset_covered_p;
+    // Set while the oracle checks a close that safe reset decided to reset: a
+    // violation found then is an escape safe reset missed.
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC bool arena_safe_check_p;
+    // Set while the oracle checks a close safe reset decided to reset: the
+    // closing thread, and whether the oracle found a root of that thread
+    // referring into the scope (a miss of the close check).
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC Thread* arena_verify_check_thread;
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC bool arena_verify_miss_p;
+    // Allocated bytes handed out (or retired) by arena code that may run
+    // without more_space_lock_soh. total_alloc_bytes_soh is only changed under
+    // that lock, so these are kept apart and added to GetTotalAllocatedBytes.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_unlocked_alloc_bytes;
+    // The arena whose close the oracle is checking (EE suspended).
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC arena_state* arena_verify_target;
+    // Open (active or spilled) scopes. See arena_state for the locking rules.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_state* arena_open_list;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_counters[arena_cnt_count];
+    // Set by arena_on_gc_start for the current GC: it is ephemeral and at
+    // least one open arena with objects was left in place. Only meaningful
+    // while arena_open_list is not empty.
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC bool arena_left_in_place_p;
+#endif //ARENA_SCOPES
     PER_HEAP_METHOD void fix_older_allocation_area (generation* older_gen);
     PER_HEAP_METHOD void set_allocation_heap_segment (generation* gen);
     PER_HEAP_METHOD void reset_allocation_pointers (generation* gen, uint8_t* start);
@@ -6200,6 +6584,9 @@ struct loh_padding_obj
 
 #ifdef USE_REGIONS
 #define heap_segment_flags_demoted       2048
+// The region belongs to an open arena scope: it is on no generation's region
+// list and is encoded as gen2/plan gen2 in the region table (see ARENA_SCOPES).
+#define heap_segment_flags_arena         4096
 
 struct generation_region_info
 {

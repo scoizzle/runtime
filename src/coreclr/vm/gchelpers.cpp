@@ -1334,6 +1334,107 @@ FCIMPLEND
 
 #endif // FEATURE_USE_ASM_GC_WRITE_BARRIERS
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+uint8_t* g_arena_escape_table = nullptr;
+
+void ArenaNoteSyncBlockEntry(Object* obj)
+{
+    STATIC_CONTRACT_NOTHROW;
+    STATIC_CONTRACT_GC_NOTRIGGER;
+
+    uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
+    BYTE* o = (BYTE*)obj;
+    if ((table == nullptr) || (o < g_lowest_address) || (o >= g_highest_address))
+    {
+        return;
+    }
+
+    volatile uint8_t* escapeByte = table + ((size_t)o >> g_region_shr);
+    uint8_t value = *escapeByte;
+    if (value == GC_ARENA_ESC_CLEAN)
+    {
+        *escapeByte = GC_ARENA_ESC_SYNCBLOCK;
+    }
+    if ((g_arena_escape_trace != 0) && (value != GC_ARENA_ESC_NONE))
+    {
+        ArenaEscapeTraceRecord(nullptr, obj, __builtin_return_address(0), value | (ARENA_TRACE_PATH_SYNCBLOCK << 8));
+    }
+}
+
+// Diagnostics (GCArenaEscapeTrace). Set when the arena barrier is installed.
+int g_arena_escape_trace = 0;
+
+int ArenaEscapeTraceConfig()
+{
+    static int s_value = -1;
+    if (s_value < 0)
+    {
+        static const CLRConfig::ConfigDWORDInfo info = { W("GCArenaEscapeTrace"), 0, CLRConfig::LookupOptions::Default };
+        DWORD value = CLRConfig::GetConfigValue(info);
+        // Other values only turn on the GC's counters (55 to 57).
+        s_value = ((value == 1) || (value == 2)) ? (int)value : 0;
+    }
+    return s_value;
+}
+
+namespace
+{
+    PLATFORM_THREAD_LOCAL ArenaEscapeTraceEntry t_arenaTrace[ARENA_ESCAPE_TRACE_MAX];
+    PLATFORM_THREAD_LOCAL int t_arenaTraceCount;
+    PLATFORM_THREAD_LOCAL int t_arenaTraceDropped;
+}
+
+extern "C" void ArenaEscapeTraceRecord(Object** dst, Object* ref, void* ret, uint32_t info)
+{
+    STATIC_CONTRACT_NOTHROW;
+    STATIC_CONTRACT_GC_NOTRIGGER;
+    STATIC_CONTRACT_MODE_COOPERATIVE;
+
+    uint8_t oldEscape = (uint8_t)info;
+    if ((g_arena_escape_trace == 1) && (oldEscape != GC_ARENA_ESC_CLEAN))
+    {
+        return;
+    }
+    if (t_arenaTraceCount >= ARENA_ESCAPE_TRACE_MAX)
+    {
+        t_arenaTraceDropped++;
+        return;
+    }
+
+    ArenaEscapeTraceEntry* e = &t_arenaTrace[t_arenaTraceCount++];
+    e->dst = dst;
+    e->refMT = (void*)ref->GetGCSafeMethodTable();
+    e->ret = ret;
+    e->oldEscape = oldEscape;
+    e->path = (uint8_t)(info >> 8);
+    BYTE* d = (BYTE*)dst;
+    if ((d >= g_lowest_address) && (d < g_highest_address))
+    {
+        e->dstEscape = g_arena_escape_table[(size_t)d >> g_region_shr];
+        e->dstGen = g_region_to_generation_table[(size_t)d >> g_region_shr];
+    }
+    else
+    {
+        e->dstEscape = 0;
+        e->dstGen = 0xFF;
+    }
+}
+
+int ArenaEscapeTraceTake(ArenaEscapeTraceEntry* entries, int max, int* dropped)
+{
+    STATIC_CONTRACT_NOTHROW;
+    STATIC_CONTRACT_GC_NOTRIGGER;
+    STATIC_CONTRACT_MODE_COOPERATIVE;
+
+    int n = min(t_arenaTraceCount, max);
+    memcpy(entries, t_arenaTrace, n * sizeof(ArenaEscapeTraceEntry));
+    *dropped = t_arenaTraceDropped + (t_arenaTraceCount - n);
+    t_arenaTraceCount = 0;
+    t_arenaTraceDropped = 0;
+    return n;
+}
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
 // This function sets the card table with the granularity of 1 byte, to avoid ghost updates
 //    that could occur if multiple threads were trying to set different bits in the same card.
 
@@ -1360,7 +1461,15 @@ void ErectWriteBarrier(OBJECTREF *dst, OBJECTREF ref)
     }
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 
-    if ((BYTE*) OBJECTREFToObject(ref) >= g_ephemeral_low && (BYTE*) OBJECTREFToObject(ref) < g_ephemeral_high)
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    // Before the ephemeral check, which may cover arena regions and must not
+    // skip recording the escape.
+    bool arenaEscape = ArenaNoteStore(dst, OBJECTREFToObject(ref), GC_ARENA_ESC_STORE, ARENA_TRACE_PATH_ERECT);
+#else
+    const bool arenaEscape = false;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+    if (arenaEscape ||
+        ((BYTE*) OBJECTREFToObject(ref) >= g_ephemeral_low && (BYTE*) OBJECTREFToObject(ref) < g_ephemeral_high))
     {
         // VolatileLoadWithoutBarrier() is used here to prevent fetch of g_card_table from being reordered
         // with g_lowest/highest_address check above. See comment in StompWriteBarrier.

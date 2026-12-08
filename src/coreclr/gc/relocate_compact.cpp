@@ -1529,6 +1529,13 @@ void gc_heap::relocate_phase (int condemned_gen_number,
             card_mark_done_uoh = true;
 #endif // MULTIPLE_HEAPS && FEATURE_CARD_MARKING_STEALING
         }
+
+#ifdef ARENA_SCOPES
+        if (arena_rejuvenate_handles_p())
+        {
+            arena_walk_objects (&gc_heap::relocate_address, true);
+        }
+#endif //ARENA_SCOPES
     }
     else
     {

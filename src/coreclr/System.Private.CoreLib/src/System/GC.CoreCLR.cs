@@ -100,6 +100,25 @@ namespace System
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_EndNoGCRegion")]
         internal static safe partial int _EndNoGCRegion();
 
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_EnterArenaScope")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static safe partial bool _EnterArenaScope();
+
+        // sizeHint: bytes the scope is expected to allocate; the GC reserves them at entry (0 = no hint).
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_EnterArenaScopeSized")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static safe partial bool _EnterArenaScopeSized(nuint sizeHint);
+
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_ExitArenaScope")]
+        internal static safe partial void _ExitArenaScope();
+
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_GetArenaCounter")]
+        internal static safe partial long _GetArenaCounter(int id);
+
         // keep in sync with GC_ALLOC_FLAGS in gcinterface.h
         internal enum GC_ALLOC_FLAGS
         {

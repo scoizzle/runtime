@@ -806,6 +806,12 @@ void gc_heap::garbage_collect_pm_full_gc()
     assert (settings.condemned_generation == max_generation);
     assert (settings.reason == reason_pm_full_gc);
     assert (!settings.concurrent);
+#ifdef ARENA_SCOPES
+    if (arena_any_busy_p())
+    {
+        arena_on_gc_start();
+    }
+#endif //ARENA_SCOPES
     gc1();
 }
 
@@ -950,6 +956,15 @@ void gc_heap::garbage_collect (int n)
                 "condemned generation num: %d\n", settings.condemned_generation);
 
         record_gcs_during_no_gc();
+
+#ifdef ARENA_SCOPES
+        // Decide what happens to open arenas before anything looks at the
+        // region lists (heap verification, DiagGCStart walks, the GC proper).
+        if (arena_any_busy_p())
+        {
+            arena_on_gc_start();
+        }
+#endif //ARENA_SCOPES
 
         if (settings.condemned_generation > 1)
             settings.promotion = TRUE;
@@ -1581,6 +1596,12 @@ void gc_heap::do_post_gc()
     size_t total_heap_committed = get_total_committed_size();
     last_gc_info->total_committed = total_heap_committed;
     last_gc_info->promoted = get_total_promoted();
+#ifdef ARENA_SCOPES
+    if (arena_enabled_p)
+    {
+        arena_count (arena_cnt_promoted_bytes, (int64_t)last_gc_info->promoted);
+    }
+#endif //ARENA_SCOPES
     last_gc_info->pinned_objects = get_total_pinned_objects();
     last_gc_info->finalize_promoted_objects = GCHeap::GetFinalizablePromotedCount();
 
@@ -1610,6 +1631,14 @@ void gc_heap::do_post_gc()
 
     update_recorded_gen_data (last_gc_info);
     last_gc_info->heap_size = get_total_heap_size();
+#ifdef ARENA_SCOPES
+    // Open arenas are on no generation list. Reported only; get_total_heap_size
+    // itself also feeds tuning and stays generation-based. EE still suspended.
+    if (arena_any_busy_p())
+    {
+        last_gc_info->heap_size += arena_open_used_bytes();
+    }
+#endif //ARENA_SCOPES
     last_gc_info->fragmentation = get_total_fragmentation();
     if (settings.exit_memory_load != 0)
         last_gc_info->memory_load = settings.exit_memory_load;
