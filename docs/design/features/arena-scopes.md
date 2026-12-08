@@ -1,0 +1,215 @@
+# Arena scopes: scope-bounded allocation that the GC can reset
+
+**Status:** experimental prototype, off by default, Linux x64 and workstation non-concurrent GC only. This document describes what was built, what was measured, and what is not proven. It is written to support a design discussion, not to claim the work is finished.
+
+**How this was produced:** the prototype, its tests and this document were written with heavy use of AI coding agents, directed and reviewed by a human. Every number in the "verified" tables was reproduced by a second, independent run from a clean build of the stated commit. The safety argument has not yet been reviewed by a GC expert, and that review is the main thing this document asks for.
+
+The full test and measurement record, with commands, is in `src/tests/GC/Arena/docs/TESTING.md`.
+
+## Problem space
+
+A request-shaped workload allocates data that lives for the length of one unit of work and then dies. A generational collector handles this well only when the unit of work is short compared with the time between gen0 collections. When many units are in flight at once, each gen0 collection finds all of them alive, copies or promotes their data, and stops every thread to do it.
+
+Measured on a real ASP.NET Core app (Kestrel, 8 server threads, 256 requests in flight, stock runtime):
+
+| Request shape | GC | Time paused in GC | Notes |
+|---|---|--:|---|
+| 5–6 KB allocated, synchronous | Workstation | 17% | 1,848 gen0 GCs in 20 s |
+| 5–6 KB allocated, synchronous | Server | 5.5% | |
+| 145 KB allocated, synchronous | Workstation | 42% | |
+| 145 KB allocated, synchronous | Server | 23% | 1,106 gen0 and 852 gen1 GCs in 20 s |
+| 146 KB held across a 5 ms `await` | Workstation | 44% | |
+| 146 KB held across a 5 ms `await` | Server | 53% | about three quarters of allocated bytes are promoted and dead by the next gen1 GC |
+
+The usual remedy is a larger gen0 budget. On the 145 KB synchronous shape a 256 MB gen0 cuts the pause share to 4.6%, at 431 MB peak memory against 237 MB for server GC. On the awaiting shape it does not help (42% paused).
+
+## Design goals
+
+1. Data allocated inside a scope is reclaimed when the scope closes, without a collection, when nothing outside the scope refers to it.
+2. **A scope never changes what a correct program computes.** If anything still refers to a scope's objects when it closes, the objects stay alive as ordinary gen0 objects. A scope is a performance hint, in the same way `GC.TryStartNoGCRegion` is, and not a manual-lifetime construct.
+3. No cost when the feature is off.
+4. No new object model: scope objects are ordinary objects of ordinary types, allocated by ordinary `new`, usable by any existing library code.
+
+Non-goals for this prototype: scopes that span an `await`; server GC and background GC; platforms other than Linux x64. Each is discussed under "Limits and open questions".
+
+## Why existing mechanisms do not cover this
+
+- **A larger gen0 budget** trades memory for pauses, about 2x the memory for half the gain in the measurements below, and does not help data held across an `await`.
+- **Server GC** shortens each pause by collecting in parallel but does not remove the work: 23% of wall time is still paused on the 145 KB shape.
+- **`GC.TryStartNoGCRegion`** is process-wide, sized in advance, and ends at the first collection. It cannot be used per request under concurrency.
+- **Object stack allocation by the JIT** applies when the JIT can prove an object does not outlive one method. A scope covers a whole call tree, including library code and objects of unknown size.
+- **Pooling and `ArrayPool`** require each library to be written for it, move lifetime bugs into user code, and only cover the types that were pooled.
+- **Native memory arenas** cannot hold managed objects with references, so they do not help existing code that allocates ordinary objects.
+
+## Why this needs to be in the GC
+
+An earlier proposal for an in-GC feature was declined with the guidance that work which can live outside the GC should (dotnet/coreclr#15135). Three parts of this design cannot live outside it:
+
+1. **Where `new` allocates.** Routing a thread's allocation context to a private region is a GC decision.
+2. **What an ephemeral GC does with an open scope.** The GC leaves open scopes in place, walks them for outgoing references, and neither marks nor compacts them. This is where the pause reduction comes from.
+3. **Knowing that nothing refers into a scope.** That needs the write barrier, the handle table and the stack walker.
+
+Policy is kept out of the GC where possible: the GC does not decide where scopes go. The caller opens and closes them.
+
+## Design outline
+
+### Scopes
+
+The prototype exposes internal entry points on `System.GC` (`_EnterArenaScope`, `_EnterArenaScopeSized(nuint)`, `_ExitArenaScope`) and an internal `System.Runtime.ArenaScope` disposable. A scope is opened and closed on one thread and may not span an `await`.
+
+### Allocation
+
+While a scope is open, the thread's allocation context points into regions taken from the heap's free region list. Allocation uses the JIT's normal bump-pointer fast path. Large objects and finalizable objects are allocated outside the scope as today. A scope that passes a size cap spills: its regions join gen0 and it continues there.
+
+### Collections while a scope is open
+
+Arena regions are encoded in the region table so that an ephemeral GC treats them as not condemned. The GC walks the objects of open scopes as roots, as it would walk an older generation through cards, and leaves the regions in place. A gen2 GC folds every open scope into gen0 first and then proceeds as today.
+
+### Closing: reset or fold
+
+At close the runtime either
+
+- **resets** the scope: the region is emptied and kept for the thread's next scope, with no collection and nothing charged to the gen0 budget; or
+- **folds** it: the region is threaded onto gen0 as it stands and its bytes are charged to the gen0 budget. This is always safe, because it is what would have happened without the scope.
+
+### Safe reset: deciding that nothing refers into the scope
+
+A scope is reset only when both of the following find nothing.
+
+1. **Escape tracking.** A byte per region records whether a reference to one of its objects was ever stored outside that region. It is set by the JIT write barrier (a variant of the region barrier that tests the stored value's region before the usual early exit), by the runtime's barriered copy helpers and interlocked operations, by the handle table on any handle store, and by the sync block table. An escaped scope folds at close, or at the start of the next GC.
+2. **The close check.** The closing thread's own roots are checked: thread statics, exceptions in flight, explicit GC frames, and its stack. The stack is first scanned conservatively for words that point into the scope; where there are any, the frames are walked precisely with the GC's own stack-crawl callback, and the scope is reset only if no reported slot refers into it. A per-call-site cache remembers which words of the exit call's own frame are never reported by that frame's GC info.
+
+The argument in one sentence: at close, the objects of a scope are unreachable if no heap object, handle or sync block refers to them (escape tracking), and no root of the closing thread refers to them (close check), and no other thread can hold a reference that it did not read from the heap or a handle (so escape tracking saw it first).
+
+### What this guarantees, and what it does not
+
+- **For code that does not use `unsafe`, `Unsafe` or raw memory copies:** an escape costs the gain for that scope, never correctness. No attack written in safe code has broken this (see "Safety evidence").
+- **For unsafe code, two rules must hold while a scope is open**, or a reset can leave a dangling reference:
+  1. A reference to a scope object must reach heap memory through a write barrier. A raw block copy (`Unsafe.CopyBlock`, `Buffer.MemoryCopy`, `NativeMemory.Copy`) of a reference into an object outside the scope is not seen. Today's GC tolerates such a copy only when the destination is in gen0; under scopes it is wrong for every destination.
+  2. A thread must not read a reference out of another thread's stack through a pointer.
+
+  An audit of the runtime and libraries found no code that breaks either rule (1,804 raw-copy call sites classified; none carries a reference without a barrier). Third-party code has not been surveyed. Both breaks are demonstrated by tests in `src/tests/GC/Arena/redteam/` and both are caught by the diagnostic oracle.
+
+### Diagnostics built with the prototype
+
+- **Oracle** (`DOTNET_GCArenaVerifyClose`): at each close, suspends the runtime and looks for any reference into the scope the way a GC would. It can abort, count, or print what holds the reference.
+- **Poison and quarantine mode** (`DOTNET_GCArenaPoisonReset`): reset memory is made inaccessible and not reused for thousands of closes; any later use faults and is reported with the address and the resetting thread.
+- **Auto-scope stress mode** (`DOTNET_GCArenaAutoScope`): every managed thread runs inside scopes that close at allocation points the program does not choose, so existing test suites exercise the feature unchanged.
+- **Escape tracing** (`DOTNET_GCArenaEscapeTrace`): prints the code address and types of escaping stores.
+
+## Measurements
+
+Machine: AMD Ryzen 5 2600X (6 cores, 12 threads), Linux under WSL2, one machine for server and load generator. "12 threads" means 12 threads on 6 physical cores. Medians of 3 runs. All "verified" rows were reproduced by an independent run.
+
+### Real ASP.NET Core requests, 256 in flight (verified)
+
+Arena scopes run on workstation non-concurrent GC with safe reset. The scoped endpoints do the same work as the unscoped ones, serialise the response into a pooled byte buffer inside the scope, close the scope, and then write asynchronously.
+
+| Request shape | Configuration | Requests/s | p99 | Time paused | Peak memory |
+|---|---|--:|--:|--:|--:|
+| 145 KB, synchronous | Workstation GC | 16,148 | 41.1 ms | 42.2% | 220 MB |
+| | Server GC | 23,569 | 29.1 ms | 23.2% | 237 MB |
+| | Workstation GC, 256 MB gen0 | 31,650 | 17.3 ms | 4.6% | 431 MB |
+| | **Arena scopes** | **38,231** | **14.5 ms** | **2.6%** | **192 MB** |
+| 147 KB, JSON serialisation | Workstation GC | 7,373 | 77.5 ms | 27.3% | 256 MB |
+| | Server GC | 9,560 | 64.2 ms | 11.7% | 279 MB |
+| | Workstation GC, 256 MB gen0 | 10,538 | 54.2 ms | 2.0% | 469 MB |
+| | **Arena scopes** | **10,465** | **55.4 ms** | **2.1%** | **234 MB** |
+| 5–6 KB, JSON | Workstation GC | 72,239 | 7.26 ms | 16.8% | 185 MB |
+| | Server GC | 72,515 | 7.40 ms | 5.5% | 178 MB |
+| | **Arena scopes** | **74,278** | **6.83 ms** | **3.9%** | **187 MB** |
+
+Every scope reset in every scoped cell. The close check costs 0.9–1.5 µs per request. Against server GC the gain on the 145 KB synchronous shape was +35% at 64 in flight and +62% at 256.
+
+A sweep of request size (one run set, not independently repeated) puts the gain against server GC at +4–6% for 10 KB per request, +19–25% for 35 KB and +28–43% for 68 KB.
+
+### Synthetic and library workloads, 12 threads (verified unless marked)
+
+| Workload | No scopes | Arena scopes, safe reset | Scopes reset |
+|---|--:|--:|--:|
+| Allocation loop, 100 KB per iteration | 59,281 /s | 660,903 /s | 100% |
+| Framework mix without Regex (LINQ, formatting, reflection, JSON, exceptions) | 33,977 /s | 55,415 /s | 99% |
+| Framework mix with Regex, stock Regex | 16,576 /s | 16,986 /s | 0% |
+| Framework mix with Regex, Regex creating its runner inside the scope (reported, repeat in progress) | 14,266 /s | 23,878 /s | 98.9% |
+
+### What safety costs
+
+Against the same design with no checking at all (which is not memory safe and crashes on ordinary framework code), on the allocation loop at 12 threads: escape tracking in the barrier costs about 10%, and both checks together cost 15–16% as measured before the per-call-site cache, which has since roughly halved the close check's cost. On the JSON, text and compute bodies the total was 1–4% (one run set, not independently repeated).
+
+### Cost when off
+
+With no switch set, no arena code path is taken: the stock write barrier is installed and the allocation path is unchanged. The repository's `GC` and `JIT` test trees (4,019 tests, priority 0, Checked runtime) give identical results on the base runtime, on the prototype with switches off, and on the prototype with the escape-tracking barrier installed and no scope opened. On the ASP.NET matrix the prototype with switches off is within run-to-run spread of the stock runtime. `libcoreclr.so` (Release, x64) grows by 55,968 bytes, 1.1%.
+
+## Safety evidence
+
+No testing proves the absence of a memory-safety bug. This section lists what was tried.
+
+| Evidence | Result | Status |
+|---|---|---|
+| Functional suites (`ArenaRouting`, `ArenaReuse`, `ArenaEscape`, `ArenaCloseCheck`): 48 sub-tests, each escape kind stored, read back after later scopes and GCs | Pass on Release and Checked, with `HeapVerify` | Verified |
+| Oracle on six workload bodies, cold and warm, 1–12 threads, and on real ASP.NET requests | 0 misses | Verified |
+| Red team 1: 68 attack programs against every claim the reset decision depends on; a later audit added 10 | 72 held. 6 broke, all variants of the two unsafe-code rules above | Verified |
+| Red team 2 (a different model family, deriving its own claims first): 15 further attacks, 12 in safe code | None broke | Verified |
+| Audit of unbarriered reference stores in the runtime and libraries | No break reachable from safe code; 0 of 1,804 library call sites carries a reference without a barrier | Reported; counts spot-checked |
+| Repository `GC` and `JIT` trees with every thread inside automatic scopes, oracle on | JIT: 3,907 tests identical to base; 140,527 resets checked, no miss. GC: see "Limits" for the two findings | Reported; repeat in progress |
+| Poison mode: each of nine deliberate escapes under the unchecked design must fault | 9 of 9 fault with a use-after-reset report; under safe reset the same 9 fold | Reported; repeat in progress |
+| Stress matrix on Checked: tiering off, PGO off, MinOpts, forced OSR, JitStress 1 and 2, JitStressRegs, ReadyToRun off and a precompiled CoreLib, HeapVerify, GCStress 0x3 and 0xC; three suites and six workloads, each plain, with the oracle and with poison mode | No miss, no use after reset, no assert | Reported; repeat in progress |
+| 33 misuse and interaction cases (unbalanced and wrong-thread exits, exceptions through a scope, finalizers, pinning, weak and dependent handles, `ConditionalWeakTable`, interning, size hints up to `nuint.MaxValue`) | Reachable objects always fold | Reported; repeat in progress |
+| Generative fuzzer with a shadow model of reachability | Campaign in progress | Running |
+
+Three shortcuts in the close check carry the most risk, because each skips work on the strength of an argument:
+
+1. *Starting the scan at the exit call's frame.* Two independent reviews traced this to the JIT sources: a method with an inlined P/Invoke frame saves all callee-saved registers and keeps no GC reference in one across the call.
+2. *The per-call-site cache.* Traced to the code for today's shape: the cache holds only words that the frame's GC info never reports, for code that is never replaced in place.
+3. *Ignoring conservative hits above the outermost managed frame when the precise walk reported nothing.* This follows from the same argument as the rest of the check (a word no GC would report cannot keep an object alive, and any other root would have been found), but it has not been attacked with native code holding a raw pointer. It should be treated as unproven.
+
+## Limits and open questions
+
+- **`await`.** A scope is bound to one thread. In the measurements 71–90% of awaiting requests finish on a different thread, and the awaiting shape is where promotion is worst (53% of wall time paused under server GC). A design study of a scope that follows the `ExecutionContext` concluded it was not yet worth building: the one mechanism tried for references that cross an `await` (re-checking recorded slots at close) needed a stop-the-world pause to be sound.
+- **Server GC and background GC.** Not supported by the prototype; with either, scopes do nothing. A design study (`src/tests/GC/Arena/docs/server-gc-design.md`) found no fundamental obstacle to server GC, and a first implementation with background GC off is in progress. Resetting a scope while a background GC is marking is the hard part.
+- **Pooled objects in libraries.** A long-lived pooled object that temporarily holds the caller's data makes the scope fold. Regex's cached runner did this on every call; creating the runner inside the scope fixed it. The same pattern exists in `ArrayPool<T>.Shared` users, `StringBuilderCache`, `Utf8JsonWriterCache` and others. Folding is safe; the open question is how much library change is acceptable to keep the gain.
+- **A scope that keeps folding is pure overhead.** A per-call-site back-off that stops opening scopes at such sites is in progress.
+- **A scope that resets never advances the gen0 budget.** A program that allocates only inside resetting scopes gets no gen0 collections, which delays anything driven by collections (weak caches, pool trimming, finalization). Found by the repository test `GC/API/GC/GetGCMemoryInfo` under auto-scope. A budget for reset bytes is being added.
+- **Unsafe code** must follow the two rules above. Whether that contract is acceptable is a question for the runtime team.
+- **Platforms.** Linux x64 only. A plan for other architectures (`src/tests/GC/Arena/docs/arch-support-plan.md`) recommends replacing the per-flavour barrier assembly with one small escape-check stub in front of the unchanged barrier. NativeAOT, 32-bit targets, the standalone GC, the interpreter and Mono are not covered. Diagnostics (DAC/cDAC, SOS, EventPipe, profiler heap walks) have not been looked at.
+- **Switches.** The prototype has many `DOTNET_GCArena*` settings for experiments. A product would need one opt-in and the diagnostics.
+- **The repository's 48-hour GC stress run** required for changes to `gc_heap` has not been done.
+
+## Possible public API
+
+Not proposed for approval yet; included so the discussion has something concrete.
+
+```csharp
+namespace System.Runtime;
+
+public ref struct AllocationScope
+{
+    public static AllocationScope Begin();
+    public static AllocationScope Begin(nuint sizeHint);
+    public bool IsActive { get; }   // false when the runtime does not support scopes or declined this one
+    public void Dispose();
+}
+```
+
+```csharp
+using (AllocationScope.Begin())
+{
+    Order order = BuildOrder(request);          // ordinary allocations
+    bytesWritten = Serialize(order, buffer);    // result leaves as bytes
+}                                               // reset if nothing refers to the scope's objects, fold otherwise
+```
+
+A `ref struct` cannot be held across an `await`, which matches the synchronous restriction. Enabling would be a runtime setting (`System.GC.ArenaScopes` / `DOTNET_GCArenaScopes`), off by default; with it off, `Begin` returns an inactive scope.
+
+## Earlier proposals
+
+- dotnet/runtime#5633 (custom allocator with explicit delete), #7175 (custom allocator to lower GC frequency), #57291 (`GC.MarkAsTemporary`/`CollectTemporary`): explicit or manual lifetime. This design frees nothing that is reachable.
+- dotnet/runtime#135986 (`NativeArena`): native memory, which cannot hold managed objects.
+- dotnet/coreclr#15135: declined as work that did not need to be in the GC; see "Why this needs to be in the GC".
+
+## Future work
+
+- Scopes that follow a request across `await`.
+- Server GC, then background GC, in the stages of the design study.
+- Routing by allocation site: allocation sites whose objects keep escaping could allocate outside the scope, learned by dynamic PGO.
+- Other architectures through the escape-check stub.
