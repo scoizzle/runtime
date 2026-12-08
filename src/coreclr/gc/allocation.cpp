@@ -5977,20 +5977,39 @@ static const size_t arena_quarantine_max_bytes = (size_t)2 * 1024 * 1024 * 1024;
 // Server GC: the quarantine ring is global and every heap's closes put
 // regions in it, so its changes take arena_quarantine_lock (after the caller's
 // more_space_lock_soh; nothing else is taken under it except check_commit_cs).
-// Its holders stay in cooperative mode, so the oracle, which changes the ring
-// with the EE suspended, never finds it held. Workstation GC changes the ring
-// under more_space_lock_soh (or with the EE suspended) and takes no lock.
+// Workstation GC changes the ring under more_space_lock_soh (or with the EE
+// suspended) and takes no lock.
+// The lock is a plain spin that never leaves cooperative mode. The caller is
+// in the middle of a reset (the scope's regions are its own only because no
+// GC can run), and enter_spin_lock would let a waiting thread go preemptive:
+// a GC could then fold the scope under it, and the reset would go on to
+// quarantine regions the GC had already freed. Every holder is in cooperative
+// mode and holds it for a bounded time without waiting for anything that can
+// need a GC, so a suspension waits for the holders and spinners alike, and
+// the oracle, which changes the ring with the EE suspended, never finds it held.
 void gc_heap::arena_enter_quarantine_lock()
 {
 #ifdef MULTIPLE_HEAPS
-    enter_spin_lock (&arena_quarantine_lock);
+    uint32_t spins = 0;
+    while (Interlocked::CompareExchange (&arena_quarantine_lock, (int32_t)1, (int32_t)0) != 0)
+    {
+        if ((++spins % 64) == 0)
+        {
+            GCToOSInterface::YieldThread (0);
+        }
+        else
+        {
+            YieldProcessor();
+        }
+    }
 #endif //MULTIPLE_HEAPS
 }
 
 void gc_heap::arena_leave_quarantine_lock()
 {
 #ifdef MULTIPLE_HEAPS
-    leave_spin_lock (&arena_quarantine_lock);
+    assert (arena_quarantine_lock == 1);
+    VolatileStore (&arena_quarantine_lock, (int32_t)0);
 #endif //MULTIPLE_HEAPS
 }
 

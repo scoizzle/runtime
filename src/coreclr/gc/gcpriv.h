@@ -2958,8 +2958,9 @@ private:
 #ifdef MULTIPLE_HEAPS
     // Server GC: protects arena_open_list's links (see arena_enter_list_lock).
     PER_HEAP_ISOLATED_FIELD_MAINTAINED GCSpinLock arena_list_lock;
-    // Server GC: protects the GCArenaPoisonReset quarantine ring.
-    PER_HEAP_ISOLATED_FIELD_MAINTAINED GCSpinLock arena_quarantine_lock;
+    // Server GC: protects the GCArenaPoisonReset quarantine ring (1 = held; a
+    // spin that never leaves cooperative mode, see arena_enter_quarantine_lock).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_quarantine_lock;
 #endif //MULTIPLE_HEAPS
 #endif //ARENA_SCOPES
     PER_HEAP_METHOD void fix_older_allocation_area (generation* older_gen);

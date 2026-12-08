@@ -1432,7 +1432,7 @@ int64_t      gc_heap::arena_counters[arena_cnt_count];
 bool         gc_heap::arena_left_in_place_p = false;
 #ifdef MULTIPLE_HEAPS
 GCSpinLock   gc_heap::arena_list_lock;
-GCSpinLock   gc_heap::arena_quarantine_lock;
+int32_t      gc_heap::arena_quarantine_lock = 0;
 #endif //MULTIPLE_HEAPS
 #endif //ARENA_SCOPES
 
