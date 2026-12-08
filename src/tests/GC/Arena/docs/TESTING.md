@@ -39,6 +39,7 @@ All are off by default. With none set, no arena code path is taken.
 | `GCArenaEscapeTrace=1\|2\|4` | Print or count escaping stores |
 | `GCArenaForceGen0=1` | Every scope inert (all allocation stays in gen0) |
 | `GCArenaMaxSize`, `GCArenaQuantum`, `GCArenaPaceAtClose` | Cap, allocation quantum, gen0 pacing at close |
+| `GCArenaAutoScope=N` | Stress mode (needs U X S): every thread allocates inside scopes closed with the safe-reset decision every N slow-path allocations and at thread exit; `GCArenaAutoScopeLog=<path>` appends counters 60–63 per process. See `repo-suites-results.md` |
 
 Shorthand used below: **U X** = `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1` (unsafe reuse); **U X S** adds `GCArenaSafeReset=1` (safe reset); **V1/V2/V3** = `GCArenaVerifyClose`.
 
@@ -190,6 +191,7 @@ Runtime `80d3d5383c1` (close-check cache), safe reset against switches off:
 | Regex creates its runner in the scope | `t3/arena-regex-scope-runner` | Running |
 | Poison and quarantine mode; GC stress, JIT stress and tiering matrix; misuse tests; repo GC tests on the current tree | `t3/arena-poison-stress` | Running |
 | Generative fuzzer with a shadow model; campaign of at least 2,500 seeds | `t3/arena-fuzz` | Running |
+| Repo GC and JIT suites (priority 0) on base, switches off, U X S, and under the auto-scope stress mode with and without the oracle | `t3/arena-repo-suites` | Reported: `repo-suites-results.md` (no difference from base with scopes unused; under auto-scope one design finding, one accounting bug fixed, one oracle-only accounting gap open, no miss) |
 
 ## 9. Not tested
 
