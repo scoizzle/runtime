@@ -7069,6 +7069,38 @@ void gc_heap::arena_thread_detach (alloc_context* acontext)
         return;
     }
 
+    // The EE has already counted the unused part of the thread's context as
+    // not allocated (Thread::dead_threads_non_alloc_bytes) but still lists the
+    // thread. Waiting for more_space_lock_soh below lets this thread go
+    // preemptive, and GetTotalAllocatedBytes(precise) suspending the EE then
+    // would subtract that unused part a second time from the thread's context
+    // (the total went backwards by about a quantum's tail: F4 in
+    // docs/repo-suites-results.md, which the oracle made frequent by holding
+    // the lock across a suspension at every close). So the context is retired
+    // first, here, in cooperative mode (no GC can run, and the context, its
+    // quantum and the arena's regions belong to this thread): without
+    // charging anything, an arena quantum is trimmed (a hinted block is
+    // charged by what it used and its unused part, which the EE counted),
+    // and a gen0 quantum's unused part becomes a free object, as the EE's own
+    // fix of a dying thread's context would make it.
+    if (acontext->alloc_ptr != 0)
+    {
+        if ((arena->state == arena_active) && arena_region_p (acontext->alloc_ptr))
+        {
+            assert (!arena->diverting);
+            if (!arena_retire_block (arena, acontext, true))
+            {
+                arena_trim_quantum (acontext->alloc_ptr, acontext->alloc_limit);
+            }
+        }
+        else
+        {
+            fix_allocation_context (acontext, FALSE, FALSE);
+        }
+        acontext->alloc_ptr = 0;
+        acontext->alloc_limit = 0;
+    }
+
     if (arena->state != arena_closed)
     {
         assert (!arena->diverting);
@@ -7076,14 +7108,8 @@ void gc_heap::arena_thread_detach (alloc_context* acontext)
 
         if (arena->state == arena_active)
         {
-            // The EE has already counted the unused part of the thread's
-            // context as not allocated, so this trims it without retiring it.
-            if ((acontext->alloc_ptr != 0) && !arena_retire_block (arena, acontext, true))
-            {
-                arena_trim_quantum (acontext->alloc_ptr, acontext->alloc_limit);
-                acontext->alloc_ptr = 0;
-                acontext->alloc_limit = 0;
-            }
+            // The thread's context was retired above.
+            assert (acontext->alloc_ptr == 0);
 
             // The parked gen0 quantum is invisible to the EE; retire it here.
             if (arena->saved_alloc_ptr != 0)
