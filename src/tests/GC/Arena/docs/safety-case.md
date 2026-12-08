@@ -21,7 +21,7 @@ What makes each one "correct under today's GC":
 Repro (from the worktree root; the program prints `BROKEN <id> ...` and exits 1):
 
 ```bash
-MAIN=$PWD; CRR=artifacts/arena/Core_Root_cRelease
+MAIN=<checkout with .dotnet>; CRR=artifacts/arena/Core_Root_cRelease
 $MAIN/.dotnet/dotnet $(ls $MAIN/.dotnet/sdk/*/Roslyn/bincore/csc.dll | head -1) -nologo -nostdlib -noconfig -o+ -unsafe $(for f in $CRR/System.Private.CoreLib.dll $CRR/System.Runtime.dll $CRR/System.*.dll; do echo -r:$f; done | sort -u) -out:artifacts/arena/out/RedTeam.dll src/tests/GC/Arena/redteam/*.cs
 DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaSafeReset=1 $CRR/corerun artifacts/arena/out/RedTeam.dll --only xthread-stack-read
 DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaSafeReset=1 $CRR/corerun artifacts/arena/out/RedTeam.dll --only store-cpblk-gen0

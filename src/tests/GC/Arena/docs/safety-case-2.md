@@ -396,7 +396,7 @@ Run commands (one lock acquisition per config):
 
 ```bash
 cd <worktree>
-MAIN=$PWD \
+MAIN=<checkout with .dotnet> \
   src/tests/GC/Arena/redteam2/run.sh release checked nocache cap hv
 # one attack:
 DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 \

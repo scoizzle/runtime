@@ -130,7 +130,7 @@ A sweep of request size (one run set, not independently repeated) puts the gain 
 | Allocation loop, 100 KB per iteration | 59,281 /s | 660,903 /s | 100% |
 | Framework mix without Regex (LINQ, formatting, reflection, JSON, exceptions) | 33,977 /s | 55,415 /s | 99% |
 | Framework mix with Regex, stock Regex | 16,576 /s | 16,986 /s | 0% |
-| Framework mix with Regex, Regex creating its runner inside the scope (reported, repeat in progress) | 14,266 /s | 23,878 /s | 98.9% |
+| Framework mix with Regex, Regex creating its runner inside the scope | 14,654 /s | 23,481 /s | 98.9% |
 
 ### What safety costs
 
@@ -138,7 +138,7 @@ Against the same design with no checking at all (which is not memory safe and cr
 
 ### Cost when off
 
-With no switch set, no arena code path is taken: the stock write barrier is installed and the allocation path is unchanged. The repository's `GC` and `JIT` test trees (4,019 tests, priority 0, Checked runtime) give identical results on the base runtime, on the prototype with switches off, and on the prototype with the escape-tracking barrier installed and no scope opened. On the ASP.NET matrix the prototype with switches off is within run-to-run spread of the stock runtime. `libcoreclr.so` (Release, x64) grows by 55,968 bytes, 1.1%.
+With no switch set, no arena code path is taken: the stock write barrier is installed and the allocation path is unchanged. The repository's `GC` and `JIT` test trees (4,019 tests, priority 0, Checked runtime) give identical results on the base runtime, on the prototype with switches off, and on the prototype with the escape-tracking barrier installed and no scope opened. On the ASP.NET matrix the prototype with switches off is within run-to-run spread of the stock runtime. `libcoreclr.so` (Release, x64) grows by 63,408 bytes, 1.3%, including the diagnostics.
 
 ## Safety evidence
 
@@ -146,15 +146,15 @@ No testing proves the absence of a memory-safety bug. This section lists what wa
 
 | Evidence | Result | Status |
 |---|---|---|
-| Functional suites (`ArenaRouting`, `ArenaReuse`, `ArenaEscape`, `ArenaCloseCheck`): 48 sub-tests, each escape kind stored, read back after later scopes and GCs | Pass on Release and Checked, with `HeapVerify` | Verified |
+| Functional suites (`ArenaRouting`, `ArenaReuse`, `ArenaEscape`, `ArenaCloseCheck`, `ArenaRegex`): each escape kind stored, read back after later scopes and GCs | Pass on Release and Checked, with `HeapVerify` | Verified |
 | Oracle on six workload bodies, cold and warm, 1–12 threads, and on real ASP.NET requests | 0 misses | Verified |
 | Red team 1: 68 attack programs against every claim the reset decision depends on; a later audit added 10 | 72 held. 6 broke, all variants of the two unsafe-code rules above | Verified |
 | Red team 2 (a different model family, deriving its own claims first): 15 further attacks, 12 in safe code | None broke | Verified |
 | Audit of unbarriered reference stores in the runtime and libraries | No break reachable from safe code; 0 of 1,804 library call sites carries a reference without a barrier | Reported; counts spot-checked |
-| Repository `GC` and `JIT` trees with every thread inside automatic scopes, oracle on | JIT: 3,907 tests identical to base; 140,527 resets checked, no miss. GC: see "Limits" for the two findings | Reported; repeat in progress |
-| Poison mode: each of nine deliberate escapes under the unchecked design must fault | 9 of 9 fault with a use-after-reset report; under safe reset the same 9 fold | Reported; repeat in progress |
-| Stress matrix on Checked: tiering off, PGO off, MinOpts, forced OSR, JitStress 1 and 2, JitStressRegs, ReadyToRun off and a precompiled CoreLib, HeapVerify, GCStress 0x3 and 0xC; three suites and six workloads, each plain, with the oracle and with poison mode | No miss, no use after reset, no assert | Reported; repeat in progress |
-| 33 misuse and interaction cases (unbalanced and wrong-thread exits, exceptions through a scope, finalizers, pinning, weak and dependent handles, `ConditionalWeakTable`, interning, size hints up to `nuint.MaxValue`) | Reachable objects always fold | Reported; repeat in progress |
+| Repository `GC` and `JIT` trees with every thread inside automatic scopes, oracle on | JIT: 3,907 tests identical to base. GC: 119 of 119 (the 112 repository tests and the 7 arena tests) after fixing the three things the first run found (see "What the repository's suites found") | Reported; repeat in progress |
+| Poison mode: each of nine deliberate escapes under the unchecked design must fault | 9 of 9 fault with exactly one use-after-reset report, on Release and Checked; under safe reset the same 9 fold. The six known unsafe-code breaks also fault under it | Verified |
+| Stress matrix on Checked: tiering off, PGO off, MinOpts, forced OSR, JitStress 1 and 2, JitStressRegs, ReadyToRun off and a precompiled CoreLib, HeapVerify, GCStress 0x3 and 0xC; three suites and six workloads, each plain, with the oracle and with poison mode | No miss, no use after reset, no assert. One accounting sub-test fails under GCStress with or without any arena switch | Full matrix reported; a sample (tiering off, MinOpts, JitStress 2, JitStressRegs, GCStress 0xC; plain and poison) verified, 30 of 30 cells clean |
+| 33 misuse and interaction cases (unbalanced and wrong-thread exits, exceptions through a scope, finalizers, pinning, weak and dependent handles, `ConditionalWeakTable`, interning, size hints up to `nuint.MaxValue`) | Reachable objects always fold; passes plain, with the oracle, with poison mode and with HeapVerify | Verified |
 | Generative fuzzer with a shadow model of reachability | Campaign in progress | Running |
 
 Three shortcuts in the close check carry the most risk, because each skips work on the strength of an argument:
@@ -163,13 +163,21 @@ Three shortcuts in the close check carry the most risk, because each skips work 
 2. *The per-call-site cache.* Traced to the code for today's shape: the cache holds only words that the frame's GC info never reports, for code that is never replaced in place.
 3. *Ignoring conservative hits above the outermost managed frame when the precise walk reported nothing.* This follows from the same argument as the rest of the check (a word no GC would report cannot keep an object alive, and any other root would have been found), but it has not been attacked with native code holding a raw pointer. It should be treated as unproven.
 
+## What the repository's suites found
+
+Running the repository's own `GC` tree with every thread inside automatic scopes found three things, all since fixed in this branch:
+
+1. `GC.GetTotalAllocatedBytes(precise: true)` could go backwards: an accounting race at thread exit, and unused bytes of a parked allocation context counted as allocated.
+2. `GC/API/GC/GetGCMemoryInfo` never finished, because resetting scopes never triggered a collection (see the reset budget under "Limits").
+3. The `GC` test tree did not build with the arena tests present. They are now ordinary repository tests with their own project files.
+
 ## Limits and open questions
 
 - **`await`.** A scope is bound to one thread. In the measurements 71–90% of awaiting requests finish on a different thread, and the awaiting shape is where promotion is worst (53% of wall time paused under server GC). A design study of a scope that follows the `ExecutionContext` concluded it was not yet worth building: the one mechanism tried for references that cross an `await` (re-checking recorded slots at close) needed a stop-the-world pause to be sound.
-- **Server GC and background GC.** Not supported by the prototype; with either, scopes do nothing. A design study (`src/tests/GC/Arena/docs/server-gc-design.md`) found no fundamental obstacle to server GC, and a first implementation with background GC off is in progress. Resetting a scope while a background GC is marking is the hard part.
+- **Server GC and background GC.** Not supported in this branch; with either, scopes do nothing. A design study (`src/tests/GC/Arena/docs/server-gc-design.md`) found no fundamental obstacle to server GC. A first implementation with background GC off exists on a separate branch (+631 / −90 lines in the GC): the suites, the oracle and the red-team programs give the same results as under workstation GC, and on the 145 KB synchronous shape at 256 in flight it measured 38,503 requests/s against 25,188 for stock server GC, at 195 MB against 234 MB (one run set, not independently repeated). Background GC matters more than it may seem: enabling scopes currently turns it off, which is the wrong trade for an application with a large long-lived heap. Resetting a scope while a background GC is marking is the hard part.
 - **Pooled objects in libraries.** A long-lived pooled object that temporarily holds the caller's data makes the scope fold. Regex's cached runner did this on every call; creating the runner inside the scope fixed it. The same pattern exists in `ArrayPool<T>.Shared` users, `StringBuilderCache`, `Utf8JsonWriterCache` and others. Folding is safe; the open question is how much library change is acceptable to keep the gain.
-- **A scope that keeps folding is pure overhead.** A per-call-site back-off that stops opening scopes at such sites is in progress.
-- **A scope that resets never advances the gen0 budget.** A program that allocates only inside resetting scopes gets no gen0 collections, which delays anything driven by collections (weak caches, pool trimming, finalization). Found by the repository test `GC/API/GC/GetGCMemoryInfo` under auto-scope. A budget for reset bytes is being added.
+- **A scope that keeps folding is pure overhead** (p99 about a third worse than no scopes on the Regex-heavy workload with the stock Regex). A per-call-site back-off that stops opening scopes at such sites, and probes now and then, has been built on a separate branch: with it that workload is within 2% of no scopes on throughput and level on p99 (one run set, not independently repeated). It needs the caller to identify the site.
+- **A scope that resets does not advance the gen0 budget.** Without a remedy, a program that allocates only inside resetting scopes gets no gen0 collections, which delays anything driven by them (weak caches, pool trimming, finalization). The prototype now starts an ordinary gen0 GC after 1 GiB of reset allocation (`DOTNET_GCArenaResetGCBudget`). Measured cost at 12 threads: throughput within 3% on the allocation, JSON and framework workloads, with a higher p99.9 on the allocation loop (685 against 240 µs). The default comes from a small sweep and is not tuned.
 - **Unsafe code** must follow the two rules above. Whether that contract is acceptable is a question for the runtime team.
 - **Platforms.** Linux x64 only. A plan for other architectures (`src/tests/GC/Arena/docs/arch-support-plan.md`) recommends replacing the per-flavour barrier assembly with one small escape-check stub in front of the unchanged barrier. NativeAOT, 32-bit targets, the standalone GC, the interpreter and Mono are not covered. Diagnostics (DAC/cDAC, SOS, EventPipe, profiler heap walks) have not been looked at.
 - **Switches.** The prototype has many `DOTNET_GCArena*` settings for experiments. A product would need one opt-in and the diagnostics.

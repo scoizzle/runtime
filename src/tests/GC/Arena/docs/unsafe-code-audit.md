@@ -135,7 +135,7 @@ Counters are from the full Release run, for the attack's own scope (32 reset, 42
 Repro for each broken case (from the worktree root; prints `BROKEN <id>` and exits 1):
 
 ```bash
-MAIN=$PWD; CRR=artifacts/arena/Core_Root_cRelease
+MAIN=<checkout with .dotnet>; CRR=artifacts/arena/Core_Root_cRelease
 $MAIN/.dotnet/dotnet $(ls $MAIN/.dotnet/sdk/*/Roslyn/bincore/csc.dll | head -1) -nologo -nostdlib -noconfig -o+ -unsafe $(for f in $CRR/System.Private.CoreLib.dll $CRR/System.Runtime.dll $CRR/System.*.dll; do echo -r:$f; done | sort -u) -out:artifacts/arena/out/RedTeam.dll src/tests/GC/Arena/redteam/*.cs
 DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaSafeReset=1 $CRR/corerun artifacts/arena/out/RedTeam.dll --only audit-cpblk-finalizable
 # likewise --only audit-memorycopy-pinned, --only audit-cpblk-other-thread-dest, --only audit-cpblk-loh
