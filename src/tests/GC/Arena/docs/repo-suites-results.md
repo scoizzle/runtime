@@ -342,7 +342,29 @@ Unhandled exception. System.Exception: Expected more memory to be allocated. pre
   thread's context does), and only then waits for the lock. A standalone copy of the test's
   `TestEntryPoint` and `TestMultithreaded` under U X S + `GCArenaAutoScope=1` +
   `GCArenaVerifyClose=1` (Checked) failed 2 of 15 runs before the fix (decreases of 6,256 and 6,680
-  bytes) and passed 45 of 45 after it.
+  bytes) and passed 45 of 45 after it; the repo test itself (`GC/GC/GC.sh
+  'FullyQualifiedName~Test_GetTotalAllocatedBytes'`, same switches, Checked) passed 20 of 20.
+
+### Integration branch: the suites again (`t3/arena-integration`, Checked)
+
+Same harness as above, priority 0, on the integration branch's Checked runtime; the GC tree now
+holds the seven arena tests too (119 tests). Base: `6d574553e55` Checked, run once on the same test
+build (the seven arena tests fail there: the base runtime has no scope API). JIT base: run A1 above
+(the JIT tests are unchanged since).
+
+| Tree | Run | Total | Pass | Fail | Skip | Base test not passing |
+|---|---|--:|--:|--:|--:|--:|
+| GC | base | 119 | 112 | 7 (the arena tests) | 0 | - |
+| GC | no arena switch | 119 | 119 | 0 | 0 | 0 |
+| GC | U X S, no scope opened by non-arena tests | 119 | 119 | 0 | 0 | 0 |
+| GC | U X S + `GCArenaAutoScope=1` | 119 | 119 | 0 | 0 | 0 |
+| GC | U X S + `GCArenaAutoScope=1` + `GCArenaVerifyClose=1` | 119 | 119 | 0 | 0 | 0 |
+| JIT | U X S + `GCArenaAutoScope=1` + `GCArenaVerifyClose=1` | 3,907 | 3,751 | 0 | 156 | 0 (results identical to A1) |
+
+No `ARENA SAFE RESET MISS`, `ARENA CONTRACT VIOLATION`, `ARENA USE AFTER RESET` or Checked assert
+in any log. Under auto-scope the GC/GC runner ran whole (598 s; 1,214 s with the oracle), no longer
+striped. The arena tests set their own switches and pin `GCArenaAutoScope=0`: they check counters
+around scopes they open, which auto scopes would also move.
 
 ### The arena tests with auto-scope off (T3)
 
