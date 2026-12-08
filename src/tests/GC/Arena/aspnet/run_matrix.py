@@ -362,6 +362,8 @@ def main():
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--heavy", action="store_true")
     ap.add_argument("--roots", default=None)
+    ap.add_argument("--endpoints", default=None, help="only these endpoints (comma-separated)")
+    ap.add_argument("--heavy-lines", type=int, default=None, help="HEAVY_LINES for the server (order size)")
     a = ap.parse_args()
     if a.heavy:
         global STOCK, ARENA, SAFETY_ENDPOINTS
@@ -369,8 +371,11 @@ def main():
         STOCK = os.path.join(roots, "dotnet-stock/dotnet")
         ARENA = os.path.join(roots, "dotnet-arena/dotnet")
         CONFIGS.clear()
+        only = a.endpoints.split(",") if a.endpoints else None
         for k, (root, env, eps, concs, expect) in HEAVY_CONFIGS.items():
-            CONFIGS[k] = (STOCK if root == "stock" else ARENA, env, eps, concs, expect)
+            if a.heavy_lines:
+                env = dict(env, HEAVY_LINES=str(a.heavy_lines))
+            CONFIGS[k] = (STOCK if root == "stock" else ARENA, env, [e for e in eps if only is None or e in only], concs, expect)
         SAFETY_ENDPOINTS = HEAVY_SAFETY_ENDPOINTS
         if a.configs == "A,B,C,D,E,F":
             a.configs = HEAVY_DEFAULT

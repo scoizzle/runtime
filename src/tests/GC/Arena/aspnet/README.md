@@ -35,6 +35,41 @@ python3 run_matrix.py              # about 75 minutes without lock contention
 python3 run_matrix.py --safety
 ```
 
+## Heavy requests
+
+`results/heavy-matrix.md` asks whether the arena pays when a request holds a realistic amount of
+in-flight data. The server's heavy endpoints build an order of 1,080 lines (an `OrderLine` and its
+description string each, about 140 KB of small objects; 146 KB allocated per request in all) and
+keep it reachable for the whole request:
+
+- `/heavy-work`: build, `await Task.Delay(5)` with the order held, then touch every line and write
+  a 144-byte JSON summary.
+- `/heavy-sync`, `/heavy-sync-scoped`: the same without the await.
+- `/heavy-json`, `/heavy-json-scoped`: build, touch, and serialise the whole order with
+  `System.Text.Json` (about 88 KB).
+
+All take the rent-serialise-write path; a `-scoped` twin differs only by the scope enter and exit,
+and returns the same bytes (the output is deterministic). `HEAVY_LINES` changes the order size.
+`/ctl/dump` also reports `peakCommittedBytes`, `promotedShareOfAlloc` (gen0 survivors over bytes
+allocated) and `promotedAndDeadShareOfAlloc` (that times the M2 dead share).
+
+```bash
+R=artifacts/arena/aspnet-heavy          # dotnet-stock and dotnet-arena, set up as above
+src/tests/GC/Arena/aspnet/check_heavy.sh $R/dotnet-arena/dotnet DOTNET_gcServer=0 DOTNET_gcConcurrent=0 \
+    DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaSafeReset=1   # under with-build-lock.sh
+python3 run_matrix.py --heavy --smoke --out $R/smoke
+python3 run_matrix.py --heavy --safety --out $R/safety
+python3 run_matrix.py --heavy --configs S5u --reps 1 --out $R/unsafe   # records the unsafe-reuse crash
+python3 run_matrix.py --heavy --out $R/matrix                           # S1-S6g, several hours
+for n in 60 250 500; do                                                 # order-size sweep
+  python3 run_matrix.py --heavy --configs S1,S3,S5 --endpoints /heavy-sync,/heavy-sync-scoped \
+      --concs 64,256 --heavy-lines $n --out $R/sweep-$n
+done
+```
+
+`results/heavy-matrix.md` has the answers and every cell; `heavy-matrix.json` the aggregated cells
+(matrix, sweep, unsafe-reuse failures) and `heavy-safety.json` the safety counters.
+
 The overlaid CoreLib is the IL build (no ReadyToRun code), so `dotnet-arena` starts slower than
 `dotnet-stock`; configuration B against A measures that together with the runtime changes.
 Setting `GCArenaUnsafeNoBarrier` forces `gcConcurrent=0` (`src/coreclr/gc/init.cpp`), so every
