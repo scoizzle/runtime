@@ -1141,6 +1141,13 @@ public:
 };
 
 #define GC_ARENA_UNCHARGED_BYTES (-1)
+// GetArenaCounter id (not a counter): unused bytes of the quantum this context's
+// open scope has parked (the thread's gen0 quantum, or the arena quantum while an
+// allocation is diverted). They were charged to GetTotalAllocatedBytes when the
+// quantum was handed out but are not in the context, so
+// GetTotalAllocatedBytesPrecise subtracts them as it does the context's own.
+// Valid with the EE suspended.
+#define GC_ARENA_PARKED_UNUSED_BYTES (-3)
 // GetArenaCounter id (not a counter): 1 if GCArenaSafeReset is in effect
 // (reuse at close is on and arena scopes are enabled), 0 otherwise.
 #define GC_ARENA_SAFE_RESET_ENABLED (-2)

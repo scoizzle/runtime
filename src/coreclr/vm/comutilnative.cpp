@@ -1563,6 +1563,8 @@ extern "C" INT64 QCALLTYPE GCInterface_GetTotalAllocatedBytesPrecise(QCallExcept
             {
                 // An arena size-hint block is not in the total until it is retired.
                 allocated += GCHeapUtilities::GetGCHeap()->GetArenaCounter(ac, GC_ARENA_UNCHARGED_BYTES);
+                // Nor is the unused part of the quantum an open scope parked.
+                allocated -= GCHeapUtilities::GetGCHeap()->GetArenaCounter(ac, GC_ARENA_PARKED_UNUSED_BYTES);
             }
         }
     }

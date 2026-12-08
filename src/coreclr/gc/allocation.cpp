@@ -6035,6 +6035,19 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
         return arena_safe_reset_p ? 1 : 0;
     }
 
+    if (id == GC_ARENA_PARKED_UNUSED_BYTES)
+    {
+        // A parked hinted block is not charged yet (GC_ARENA_UNCHARGED_BYTES
+        // adds its used part), so its unused part is not subtracted either.
+        arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+        if ((arena == nullptr) || (arena->state == arena_closed) || (arena->saved_alloc_ptr == nullptr) ||
+            (arena->diverting && (arena->saved_alloc_limit == arena->block_limit)))
+        {
+            return 0;
+        }
+        return (int64_t)(arena->saved_alloc_limit - arena->saved_alloc_ptr);
+    }
+
     if (id == arena_cnt_cached_on_context)
     {
         arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
