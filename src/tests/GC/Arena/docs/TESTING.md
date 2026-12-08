@@ -208,7 +208,7 @@ A code audit of the runtime and libraries for stores that carry a reference into
 
 | Work | Branch | State |
 |---|---|---|
-| Heavy requests (145 KB held per request) against workstation, concurrent, server GC, 256 MB gen0 and the arena | `t3/arena-heavy-premise` | Running, third repetition. Preliminary at 256 in flight, `/heavy-sync`: server GC 25,336 requests/s, 21% paused, 235 MB; 256 MB gen0 31,906, 5%, 430 MB; arena 39,447, 2.6%, 192 MB |
+| Heavy requests (145 KB held per request) against workstation, concurrent, server GC, 256 MB gen0 and the arena; size sweep at 10, 35 and 68 KB | `t3/arena-heavy-premise` `17cdd7e66cb`, merged into `arena-spike` | Reported, 360 of 360 runs clean; integrator's re-run of the 64 and 256 in-flight cells in progress. At 256 in flight, `/heavy-sync`: server GC 25,171 requests/s, 21% paused, 236 MB; 256 MB gen0 31,590, 4.7%, 428 MB; arena 39,166, 2.5%, 193 MB. Awaiting endpoint under server GC: 77% of allocation promoted and then dead, 53% paused. Full tables in `aspnet/results/heavy-matrix.md` |
 | Back off at enter for sites that keep folding | `t3/arena-enter-backoff` | Running. Preliminary: an inert scope matches no scopes (17,918 vs 17,958 iterations/s) |
 | Regex creates its runner in the scope | `t3/arena-regex-scope-runner` | Running |
 | Poison and quarantine mode; GC stress, JIT stress and tiering matrix; misuse tests; repo GC tests on the current tree | `t3/arena-poison-stress` | Running |
@@ -216,6 +216,8 @@ A code audit of the runtime and libraries for stores that carry a reference into
 | Second red team on a different model family (DeepSeek), deriving its own claims first and attacking what the first team did not | `t3/arena-red-team-3` | Running; 15 attacks written, runs queued |
 | Repo `src/tests/GC` and `src/tests/JIT` trees, Checked runtime: base `6d574553e55` (twice), arena runtime with switches off, arena runtime with the barrier active (U X S, no scope opened); every test compared with base | `t3/arena-repo-suites` | Running |
 | Auto-scope stress mode (`GCArenaAutoScope`): every managed thread runs inside scopes that close at allocation points the test does not choose; the same GC and JIT trees under it, plain and with the oracle | `t3/arena-repo-suites` | Running |
+| Server GC support, stage 1 (background GC off): oracle fixed for multiple heaps, arena tests and red-team suite under server GC, heap-count changes, repo GC tests, and scopes on server GC against stock server GC on heavy requests | `t3/arena-server-gc-stage1` | Running |
+| Plan for arm64 and other architectures and operating systems, aiming for little or no per-architecture code (code reading only) | `t3/arena-arch-plan` | Running |
 | Design study: what server GC and background GC support would take (code reading only), `docs/server-gc-design.md` | `t3/arena-server-gc-study` `bb4016b8a01` | Reported; six of its code citations spot-checked by the integrator. Verdict: no fundamental obstacle; resetting a scope while a background GC is marking is the hardest part. It also found that the oracle scans only threads homed on heap 0, so it would under-report under server GC until fixed |
 
 ## 8a. Ready to open the issue when
