@@ -190,6 +190,9 @@ Runtime `80d3d5383c1` (close-check cache), safe reset against switches off:
 | Regex creates its runner in the scope | `t3/arena-regex-scope-runner` | Running |
 | Poison and quarantine mode; GC stress, JIT stress and tiering matrix; misuse tests; repo GC tests on the current tree | `t3/arena-poison-stress` | Running |
 | Generative fuzzer with a shadow model; campaign of at least 2,500 seeds | `t3/arena-fuzz` | Running |
+| Repo `src/tests/GC` and `src/tests/JIT` trees, Checked runtime: base `6d574553e55` (twice), arena runtime with switches off, arena runtime with the barrier active (U X S, no scope opened); every test compared with base | `t3/arena-repo-suites` | Running |
+| Auto-scope stress mode (`GCArenaAutoScope`): every managed thread runs inside scopes that close at allocation points the test does not choose; the same GC and JIT trees under it, plain and with the oracle | `t3/arena-repo-suites` | Running |
+| Design study: what server GC and background GC support would take (code reading only) | `t3/arena-server-gc-study` | Running |
 
 ## 9. Not tested
 
@@ -199,6 +202,7 @@ Runtime `80d3d5383c1` (close-check cache), safe reset against switches off:
 - GC stress, JIT stress, unoptimised code and forced on-stack replacement (in progress, section 8).
 - Misuse of the API: wrong-thread exit, exceptions through an open scope, a thread ending with a scope open (in progress).
 - The repo GC tests on any commit that contains safe reset (in progress).
+- The repo JIT tests on any arena build (in progress).
 - Library test suites run inside scopes.
 - An independent review of write-barrier coverage in the VM.
 - A saturated server with a separate load-generating machine.
