@@ -203,6 +203,18 @@ The owner asked to be told as soon as these hold. Each needs the integrator's ow
 - [ ] **Framework code:** the back-off and Regex results in, so the issue can say what Regex-heavy code gets.
 - [x] **Server GC:** stated as unsupported, with the design study to point to.
 - [ ] **`await`:** stated as out of scope, with the awaiting heavy-request numbers as the motivation.
+- [ ] **Design document** in the shape of `docs/design/features/` (problem, goals, prior art, validation, design, compatibility, future work), including why this must be in the GC and what differs from the earlier proposals that were not accepted: dotnet/runtime #5633, #7175, #57291, #135986 and the in-GC proof of concept dotnet/coreclr#15135.
+- [ ] **Cost when off:** allocation fast path, write barrier and pauses unchanged, and binary size. Measured so far: `libcoreclr.so` Release x64 grows from 5,045,416 to 5,101,384 bytes (+55,968, +1.1%) between `6d574553e55` and `80d3d5383c1`.
+
+Source for the last two and for the list below: a survey of 30 merged community pull requests and eight design-level cases, in `artifacts/arena/research/community-contribution-scrutiny.md` (reported by a worker; nine of its facts spot-checked against GitHub and the repo docs).
+
+**Needed before a pull request, not before the issue**
+
+- A 48-hour GC stress run on a debug build: `docs/project/garbage-collector-guidelines.md` requires it for changes to `gc_heap`.
+- Direction agreed on the issue by a GC owner (`docs/area-owners.md`: `area-GC-coreclr`).
+- The change split into focused pull requests, and the eleven `GCArena*` switches cut down to what a reviewer would accept.
+- Feature-off and feature-on runs on the GC benchmarks in dotnet/performance and one realistic app.
+- A statement for each of NativeAOT, standalone GC (`clrgc`), 32-bit, diagnostics (DAC/cDAC, SOS, EventPipe): supported, or explicitly not.
 
 ## 9. Not tested
 
