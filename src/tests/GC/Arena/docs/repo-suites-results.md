@@ -110,6 +110,17 @@ EXECUTION OF FILECHECK - FAILED 1
   (`NETSDK1004`, then "assembly name identical to another project" once skipped). Not in A (the base
   has no `Arena` directory). Open: worked around at build time only (see above); a fix in the tree
   would move the programs out of the merged group or give them their own `Directory.Build.props`.
+- **Update, integration branch (`t3/arena-integration`): fixed.** `src/tests/build.sh x64 Release
+  -tree:GC` exits 0 with no exclusion file. `ArenaPlumbing`, `ArenaRouting`, `ArenaReuse`,
+  `ArenaEscape`, `ArenaCloseCheck`, `ArenaMisuse` and `ArenaRegex` are repo tests: each project keeps
+  its own `Main` (`ReferenceXUnitWrapperGenerator=false`), sets `RequiresProcessIsolation` and its
+  arena switches as `CLRTestEnvironmentVariable` (the generated script exports them), priority 0
+  (the default; each runs in seconds). `ArenaBench.csproj` is removed: the benchmark is compiled with
+  `csc` and driven by `run-bench.sh` as before. The `aspnet/` projects, which need their own SDK
+  restore, are left out by one line each in `src/tests/Common/dirs.proj` (`DisabledProjects`, as for
+  `GCPerfTestFramework.csproj`) and `src/tests/GC/GC.csproj` (`MergedWrapperProjectReference Remove`);
+  they still build with `dotnet build` from `aspnet/` as in its README. The red-team programs and
+  `ArenaWork` have no project and are not picked up.
 
 What part 1 shows: with no switch set, and with the arena write barrier and the escape hooks
 active for all code (C), the prototype changes no outcome of the repo's GC and JIT priority-0 tests,
@@ -258,6 +269,19 @@ Terminated                 $LAUNCHER $ExePath "${CLRTestExecutionArguments[@]}"
   It also makes the GC/GC merged runner overrun the harness's 30-minute runner limit under
   auto-scope; that runner was therefore run in stripes, and the stripe that holds this test always
   ends killed.
+- **Update, integration branch (`t3/arena-integration`): fixed with a reset budget.** Bytes of scope
+  objects reset at close are added up from the start of the last GC; a close that brings them to
+  `GCArenaResetGCBudget` (default 1 GiB, 0 = off) starts an ordinary gen0 GC through the fold-pacing
+  path (`arena_trigger_gen0`), after the scope was reset or folded, never under the oracle's
+  suspension, so the budget never takes part in the reset-or-fold decision. Counter 66 counts these
+  GCs. `GetGCMemoryInfo` under U X S + `GCArenaAutoScope=1`: with the budget off it still hangs
+  (exit 124 at 120 s, Release and Checked); at 256 MiB, 1 GiB and 4 GiB it exits 100 in 0.4, 0.5 and
+  0.8 s (Release) and 1.3, 1.5 and 2.2 s (Checked). The default comes from a sweep of `ArenaWork`
+  at 12 threads under U X S (one run each; iterations/s, budget GCs): `alloc` 614,629 with the
+  budget off, 553,852 at 256 MiB (314 GCs), 607,827 at 1 GiB (78), 561,098 at 4 GiB (19); `json`
+  46,154 off, 43,433 at 256 MiB (95), 45,857 at 1 GiB (23), 46,612 at 4 GiB (5). 256 MiB costs
+  6-10%; 1 GiB is within run-to-run noise and still ends the wait for a GC within a second. The
+  GC/GC runner then completes under auto-scope (598 s, every test passing).
 
 ### F3: `GetTotalAllocatedBytes(precise: true)` goes backwards while scopes open and close (fixed)
 
@@ -303,6 +327,22 @@ Unhandled exception. System.Exception: Expected more memory to be allocated. pre
    at Test_GetTotalAllocatedBytes.CallGetTotalAllocatedBytes(Counts previous) in src/tests/GC/API/GC/GetTotalAllocatedBytes.cs:line 81
    at Test_GetTotalAllocatedBytes.<>c__DisplayClass15_0.<TestLohSohConcurrently>b__0() in src/tests/GC/API/GC/GetTotalAllocatedBytes.cs:line 171
 ```
+
+- **Update, integration branch (`t3/arena-integration`): cause found and fixed; not confined to the
+  oracle.** At thread exit the EE adds the context's unused bytes to
+  `Thread::dead_threads_non_alloc_bytes` and then calls `FixAllocContext`, which for a thread with
+  arena state reaches `gc_heap::arena_thread_detach`. That function waited for
+  `more_space_lock_soh` (preemptively) with the context still set. A `GetTotalAllocatedBytes(true)`
+  that suspended the EE in that window subtracted the dying thread's unused bytes twice: once as dead
+  bytes, once from its still-listed context. The size matches: the unused tail of the dying thread's
+  quantum. The oracle holds that lock across a full EE suspension at every close, which made the
+  window wide; without it the same window exists but is rarely hit. Fix: `arena_thread_detach`
+  retires the context first, in cooperative mode and without charging anything (an arena quantum is
+  trimmed; a gen0 quantum's unused part becomes a free object, as the EE's own fix of a dying
+  thread's context does), and only then waits for the lock. A standalone copy of the test's
+  `TestEntryPoint` and `TestMultithreaded` under U X S + `GCArenaAutoScope=1` +
+  `GCArenaVerifyClose=1` (Checked) failed 2 of 15 runs before the fix (decreases of 6,256 and 6,680
+  bytes) and passed 45 of 45 after it.
 
 ### The arena tests with auto-scope off (T3)
 
