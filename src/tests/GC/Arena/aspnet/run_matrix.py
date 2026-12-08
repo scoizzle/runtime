@@ -59,6 +59,9 @@ HEAVY_SCOPED = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sy
 # read); it only raises the cap on the dynamic gen0 budget. S6g sets the gen0 budget itself.
 GEN0_MAX = {"DOTNET_GCgen0MaxBudget": "0x10000000"}
 GEN0_SIZE = {"DOTNET_GCgen0size": "0x10000000"}
+SVR = {"DOTNET_gcServer": "1", "DOTNET_gcConcurrent": "0"}
+HEAVY_SV = ["/heavy-sync", "/heavy-json"]
+HEAVY_SV_SCOPED = ["/heavy-sync-scoped", "/heavy-json-scoped"]
 HEAVY_CONFIGS = {
     "S1": ("stock", WKS, HEAVY_ALL, CONCS, {"isServerGC": False, "concurrent": False}),
     "S2": ("stock", {"DOTNET_gcServer": "0", "DOTNET_gcConcurrent": "1"}, HEAVY_ALL, CONCS, {"isServerGC": False, "concurrent": True}),
@@ -69,6 +72,11 @@ HEAVY_CONFIGS = {
     "S6g": ("arena", dict(WKS, **GEN0_SIZE), HEAVY_ONLY, CONCS, {"isServerGC": False, "concurrent": False}),
     # Unsafe reuse (U X, no safe reset): known to crash; run once only to record that (--configs S5u --reps 1).
     "S5u": ("arena", dict(WKS, **UX), ["/heavy-sync-scoped", "/heavy-json-scoped"], [64], {"isServerGC": False, "concurrent": False}),
+    # Server GC (arena scopes need background GC off; DATAS stays at its default).
+    "V1": ("stock", {"DOTNET_gcServer": "1"}, HEAVY_SV, [64, 256], {"isServerGC": True}),
+    "V2": ("stock", SVR, HEAVY_SV, [64, 256], {"isServerGC": True, "concurrent": False}),
+    "V3": ("arena", SVR, HEAVY_SV, [64, 256], {"isServerGC": True, "concurrent": False}),
+    "V4": ("arena", dict(SVR, **UXS), HEAVY_SV_SCOPED, [64, 256], {"isServerGC": True, "concurrent": False}),
 }
 HEAVY_DEFAULT = "S1,S2,S3,S4,S5,S6,S6g"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]
@@ -323,7 +331,7 @@ def write_heavy_md(out, cells, failures, a):
         L.append("|---|---|---:|---:|" + "---:|" * len(cols))
         for c in sorted(rows, key=lambda c: (c["conc"], list(CONFIGS).index(c["cfg"]))):
             L.append(f"| {c['cfg']} | {c['endpoint']} | {c['conc']} | {c['n']} | " + " | ".join(col[2](c["metrics"][col[1]]) for col in cols) + " |")
-    L.append("\n## Arena scopes (S5)\n")
+    L.append("\n## Arena scopes (S5, V4)\n")
     acols = [("opened", "server.arena.scopesOpened", I), ("reset", "server.arena.scopesReset", I), ("folded", "server.arena.scopesFolded", I),
              ("escaped at close (42)", "server.arena.foldReasons.escapedAtClose_42", I),
              ("escaped, folded at GC (46)", "server.arena.foldReasons.escapedFoldedAtGc_46", I),
@@ -332,15 +340,15 @@ def write_heavy_md(out, cells, failures, a):
              ("check skipped (51)", "server.arena.foldReasons.closeCheckSkipped_51", I),
              ("c52/c53", None, None),
              ("check ns/close (54/closes)", "server.arena.checkNanosPerClose", I), ("KB/scope", "server.arena.bytesPerScope", KB)]
-    L.append("| endpoint | conc | " + " | ".join(c[0] for c in acols) + " |")
-    L.append("|---|---:|" + "---:|" * len(acols))
+    L.append("| cfg | endpoint | conc | " + " | ".join(c[0] for c in acols) + " |")
+    L.append("|---|---|---:|" + "---:|" * len(acols))
     for c in cells:
-        if c["cfg"] != "S5":
+        if c["cfg"] not in ("S5", "V4"):
             continue
         m = c["metrics"]
         vals = ["/".join(I(m[k]).split(" ")[0] for k in ("server.arena.checkMisses_52", "server.arena.safeMisses_53")) if col[1] is None
                 else col[2](m[col[1]]) for col in acols]
-        L.append(f"| {c['endpoint']} | {c['conc']} | " + " | ".join(vals) + " |")
+        L.append(f"| {c['cfg']} | {c['endpoint']} | {c['conc']} | " + " | ".join(vals) + " |")
     if failures:
         L.append("\n## Failures\n")
         for f in failures:
@@ -359,6 +367,7 @@ def main():
     ap.add_argument("--configs", default="A,B,C,D,E,F")
     ap.add_argument("--concs", default=None)
     ap.add_argument("--safety", action="store_true")
+    ap.add_argument("--server", action="store_true", help="with --safety: server GC (gcServer=1, gcConcurrent=0)")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--heavy", action="store_true")
     ap.add_argument("--roots", default=None)
@@ -390,9 +399,11 @@ def main():
     if a.safety:
         out = []
         ok = True
+        safety_env = dict(SAFETY_ENV, **SVR) if a.server else SAFETY_ENV
+        safety_expect = {"isServerGC": a.server, "concurrent": False}
         for ep in SAFETY_ENDPOINTS:
             name = "safety" + ep.replace("/", "_")
-            res, fail = run_one(a.out, name, ARENA, SAFETY_ENV, ep, 64, a.warmup, a.duration, {"isServerGC": False, "concurrent": False})
+            res, fail = run_one(a.out, name, ARENA, safety_env, ep, 64, a.warmup, a.duration, safety_expect)
             if fail:
                 out.append({"endpoint": ep, "failure": fail}); ok = False
                 print(json.dumps(fail, indent=1))

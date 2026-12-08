@@ -225,13 +225,27 @@ void record_global_mechanism (int mech_index);
 struct alloc_context : gc_alloc_context
 {
 #ifdef FEATURE_SVR_GC
+    // Arena scopes (gcpriv.h, arena_state::alloc_heap): while a context has
+    // arena state, gc_reserved_1 is the state's address with bit 0 set, and
+    // the alloc heap is the first field of that state.
     inline SVR::GCHeap* get_alloc_heap()
     {
-        return static_cast<SVR::GCHeap*>(gc_reserved_1);
+        uintptr_t reserved = (uintptr_t)gc_reserved_1;
+        if ((reserved & 1) != 0)
+        {
+            return *reinterpret_cast<SVR::GCHeap**>(reserved - 1);
+        }
+        return reinterpret_cast<SVR::GCHeap*>(reserved);
     }
 
     inline void set_alloc_heap(SVR::GCHeap* heap)
     {
+        uintptr_t reserved = (uintptr_t)gc_reserved_1;
+        if ((reserved & 1) != 0)
+        {
+            *reinterpret_cast<SVR::GCHeap**>(reserved - 1) = heap;
+            return;
+        }
         gc_reserved_1 = heap;
     }
 

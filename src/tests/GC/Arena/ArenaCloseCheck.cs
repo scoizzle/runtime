@@ -140,14 +140,13 @@ internal static class Program
         bool active =
             Environment.GetEnvironmentVariable("DOTNET_GCArenaUnsafeNoBarrier") == "1" &&
             Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1" &&
-            !GCSettings.IsServerGC &&
             Environment.GetEnvironmentVariable("DOTNET_gcConcurrent") == "0";
         bool safeReset = active &&
             Environment.GetEnvironmentVariable("DOTNET_GCArenaReuseAtClose") == "1" &&
             Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1";
         if (!safeReset)
         {
-            Console.WriteLine("SKIP: needs DOTNET_GCArenaUnsafeNoBarrier=1, DOTNET_GCArenaReuseAtClose=1 and DOTNET_GCArenaSafeReset=1 (workstation, non-concurrent)");
+            Console.WriteLine("SKIP: needs DOTNET_GCArenaUnsafeNoBarrier=1, DOTNET_GCArenaReuseAtClose=1 and DOTNET_GCArenaSafeReset=1 (non-concurrent)");
             return 100;
         }
         string verifyText = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose");

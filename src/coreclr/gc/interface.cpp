@@ -1519,7 +1519,7 @@ GCHeap::Alloc(gc_alloc_context* context, size_t size, uint32_t flags REQD_ALIGN_
 #ifdef ARENA_SCOPES
         // Finalizable objects are never allocated in an arena.
         arena_state* diverted_arena = nullptr;
-        if ((flags & GC_ALLOC_FINALIZE) && (acontext->gc_reserved_1 != nullptr))
+        if ((flags & GC_ALLOC_FINALIZE) && (gc_heap::arena_of (acontext) != nullptr))
         {
             diverted_arena = gc_heap::arena_begin_divert (acontext);
         }
@@ -1577,6 +1577,15 @@ GCHeap::FixAllocContext (gc_alloc_context* context, void* arg, void *heap)
     if (arg != 0)
         acontext->init_alloc_count();
 
+#ifdef ARENA_SCOPES
+    if ((heap == NULL) && (arg == NULL) && (gc_heap::arena_of (acontext) != nullptr))
+    {
+        // The EE is tearing down this thread's allocation context; close a
+        // scope that is still open and release the arena state.
+        gc_heap::arena_thread_detach (acontext);
+    }
+#endif //ARENA_SCOPES
+
     uint8_t * alloc_ptr = acontext->alloc_ptr;
 
     if (!alloc_ptr)
@@ -1585,11 +1594,21 @@ GCHeap::FixAllocContext (gc_alloc_context* context, void* arg, void *heap)
     // The acontext->alloc_heap can be out of sync with the ptrs because
     // of heap re-assignment in allocate
     gc_heap* hp = gc_heap::heap_of (alloc_ptr);
+
+#ifdef ARENA_SCOPES
+    // An arena quantum is fixed by the GC thread of the arena's heap (the heap
+    // of its region), like any other context.
+    if (((heap == NULL) || (heap == hp)) &&
+        gc_heap::arena_fix_thread_context (acontext, ((arg != 0) ? TRUE : FALSE)))
+    {
+        return;
+    }
+#endif //ARENA_SCOPES
 #else
     gc_heap* hp = pGenGCHeap;
 
 #ifdef ARENA_SCOPES
-    if (acontext->gc_reserved_1 != nullptr)
+    if (gc_heap::arena_of (acontext) != nullptr)
     {
         if ((heap == NULL) && (arg == NULL))
         {
@@ -2000,11 +2019,14 @@ size_t GCHeap::GetTotalBytesInUse ()
     // more_space_lock_soh (or with the EE suspended, which the gc lock
     // excludes), and an arena_state is freed when its thread dies, so the walk
     // holds that lock. It is taken before the gc lock, the order an
-    // allocation-triggered GC uses.
+    // allocation-triggered GC uses. Server GC takes arena_list_lock instead,
+    // which keeps states alive; their region chains change under their own
+    // heap's lock meanwhile, which only makes the sum approximate (region
+    // descriptors are never freed).
     bool arena_locked_p = gc_heap::arena_enabled_p;
     if (arena_locked_p)
     {
-        gc_heap::enter_spin_lock_msl (&gc_heap::more_space_lock_soh);
+        gc_heap::arena_enter_list_lock();
     }
 #endif //ARENA_SCOPES
 
@@ -2032,7 +2054,7 @@ size_t GCHeap::GetTotalBytesInUse ()
 #ifdef ARENA_SCOPES
     if (arena_locked_p)
     {
-        leave_spin_lock (&gc_heap::more_space_lock_soh);
+        gc_heap::arena_leave_list_lock();
     }
 #endif //ARENA_SCOPES
 
@@ -2050,6 +2072,10 @@ uint64_t GCHeap::GetTotalAllocatedBytes()
         total_alloc_bytes += hp->total_alloc_bytes_soh;
         total_alloc_bytes += hp->total_alloc_bytes_uoh;
     }
+#ifdef ARENA_SCOPES
+    // Arena blocks handed out or retired without an allocation lock.
+    total_alloc_bytes += (uint64_t)Interlocked::ExchangeAdd64 (&gc_heap::arena_unlocked_alloc_bytes, (int64_t)0);
+#endif //ARENA_SCOPES
     return total_alloc_bytes;
 #else
     uint64_t total_alloc_bytes = pGenGCHeap->total_alloc_bytes_soh + pGenGCHeap->total_alloc_bytes_uoh;
@@ -2819,9 +2845,10 @@ int GCHeap::RefreshMemoryLimit()
     return gc_heap::refresh_memory_limit();
 }
 
-// Arena scope prototype entry points. With ARENA_SCOPES (workstation GC with
-// regions) the GC owns per-thread arena state reachable from gc_reserved_1;
-// see arena_state in gcpriv.h. Every other flavor keeps scopes inert.
+// Arena scope prototype entry points. With ARENA_SCOPES (regions, workstation
+// or server GC) the GC owns per-thread arena state reachable from
+// gc_reserved_1; see arena_state in gcpriv.h. Every other flavor keeps scopes
+// inert.
 #ifndef ARENA_SCOPES
 static int64_t volatile s_arenaInertEnters = 0;
 #endif //!ARENA_SCOPES
@@ -2831,8 +2858,8 @@ bool GCHeap::EnterArenaScope(gc_alloc_context* acontext, size_t sizeHint)
 #ifdef ARENA_SCOPES
     return gc_heap::arena_enter (static_cast<alloc_context*>(acontext), sizeHint);
 #else
-    // Server GC uses gc_reserved_1 as the allocation heap pointer, and segments
-    // have no regions to route into, so arena scopes are always inert here.
+    // Segments have no regions to route into, so arena scopes are always
+    // inert here.
     (void)acontext;
     (void)sizeHint;
     Interlocked::ExchangeAdd64(&s_arenaInertEnters, (int64_t)1);

@@ -168,8 +168,7 @@ internal static class Program
 
         s_active =
             Environment.GetEnvironmentVariable("DOTNET_GCArenaUnsafeNoBarrier") == "1" &&
-            Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1" &&
-            !GCSettings.IsServerGC;
+            Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1";
         s_reuse = s_active && Environment.GetEnvironmentVariable("DOTNET_GCArenaReuseAtClose") == "1";
         s_safe = s_reuse && Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1";
         string verifyText = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose");

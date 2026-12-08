@@ -1392,8 +1392,6 @@ heap_segment* gc_heap::saved_loh_segment_no_gc = 0;
 
 #endif //MULTIPLE_HEAPS
 
-#ifndef MULTIPLE_HEAPS
-
 #ifdef ARENA_SCOPES
 bool         gc_heap::arena_enabled_p = false;
 size_t       gc_heap::arena_max_size = 0;
@@ -1421,7 +1419,12 @@ int64_t      gc_heap::arena_block_etw_running = 0;
 arena_state* gc_heap::arena_open_list = nullptr;
 int64_t      gc_heap::arena_counters[arena_cnt_count];
 bool         gc_heap::arena_left_in_place_p = false;
+#ifdef MULTIPLE_HEAPS
+GCSpinLock   gc_heap::arena_list_lock;
+#endif //MULTIPLE_HEAPS
 #endif //ARENA_SCOPES
+
+#ifndef MULTIPLE_HEAPS
 
 BOOL        gc_heap::gen0_bricks_cleared = FALSE;
 

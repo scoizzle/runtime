@@ -162,12 +162,13 @@ inline void FATAL_GC_ERROR()
 //#define STRESS_DYNAMIC_HEAP_COUNT
 #endif //USE_REGIONS && MULTIPLE_HEAPS
 
-#if defined(USE_REGIONS) && !defined(MULTIPLE_HEAPS)
+#if defined(USE_REGIONS)
 // Experimental "arena scope" prototype (config GCArenaUnsafeNoBarrier, off by
-// default). It is only implemented for workstation GC with regions; in every
-// other build the arena scope entry points are inert.
+// default). It is only implemented with regions (workstation and server GC,
+// background GC off); in every other build the arena scope entry points are
+// inert.
 #define ARENA_SCOPES
-#endif //USE_REGIONS && !MULTIPLE_HEAPS
+#endif //USE_REGIONS
 
 #ifdef USE_REGIONS
 // Currently this -
@@ -1617,7 +1618,8 @@ float median_of_3 (float a, float b, float c);
 // checks the closes safe reset decided to fold and reports what it finds.
 //
 // This state is owned by the GC and hangs off gc_alloc_context::gc_reserved_1
-// (unused in workstation GC). It stays attached to the allocation context
+// (unused in workstation GC; in server GC tagged with bit 0, see
+// arena_state::alloc_heap). It stays attached to the allocation context
 // across scopes and is freed when the thread's allocation context is torn down.
 // Every arena state is on arena_open_list from its creation until its thread
 // detaches (links changed only under more_space_lock_soh); a state on the list
@@ -1645,6 +1647,29 @@ enum arena_scope_state : uint8_t
 
 struct arena_state
 {
+#ifdef MULTIPLE_HEAPS
+    // Server GC: gc_reserved_1 is the context's alloc heap, so a context with
+    // arena state holds the state's address with bit 0 set and the alloc heap
+    // moves here (alloc_context::get_alloc_heap in gc.h reads it). Must stay
+    // the first field.
+    void* alloc_heap;
+    // The heap that owns every region of this state (open scope and cached
+    // region): taken from at enter, folded into (its gen0 and budget), and
+    // locked (its more_space_lock_soh) for every change to the state's regions.
+    // Fixed while the state has regions; changed only by a heap count change
+    // (re-homed with the EE suspended, see arena_rehome).
+    gc_heap* heap;
+    // Change to owner->alloc_bytes from retiring the parked quantum at GC
+    // start. Several GC threads fix contexts at once and the owner's context
+    // can be fixed by another heap's thread, so it is applied in the joined
+    // section (arena_on_gc_start) instead.
+    int64_t pending_alloc_bytes;
+#endif //MULTIPLE_HEAPS
+#ifdef _DEBUG
+    // The GC (settings.gc_index) whose mark and relocate walks last visited
+    // this state's regions: no slot may be visited twice in one GC.
+    size_t walk_gc_index[2];
+#endif //_DEBUG
     gc_alloc_context* owner;
     // Links of arena_open_list (every live arena state, open or closed).
     arena_state* next_open;
@@ -1700,6 +1725,8 @@ enum arena_counter_id
     arena_cnt_promoted_bytes = 12,
     arena_cnt_verify_checks = 13,
     arena_cnt_gcs_paced = 14,
+    // Server GC: arena states moved to another heap by a heap count change.
+    arena_cnt_rehomed = 15,
     // Size hint and reuse at close.
     arena_cnt_sized_enters = 30,
     arena_cnt_lock_free_enters = 31,
@@ -2683,8 +2710,10 @@ private:
     PER_HEAP_METHOD void fix_allocation_context (alloc_context* acontext, BOOL for_gc_p,
                                  BOOL record_ac_p);
 #ifdef ARENA_SCOPES
-    // Arena scope prototype (see arena_state). Workstation regions only, so
-    // all of these are static.
+    // Arena scope prototype (see arena_state). With regions, workstation and
+    // server GC. The static ones work on global state; the per-heap ones run on
+    // the heap that owns the regions involved (arena_state::heap; in
+    // workstation GC every method is static).
     PER_HEAP_ISOLATED_METHOD void arena_initialize ();
     PER_HEAP_ISOLATED_METHOD bool arena_region_p (uint8_t* o);
     PER_HEAP_ISOLATED_METHOD void arena_count (arena_counter_id id, int64_t value);
@@ -2696,29 +2725,29 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_exit (alloc_context* acontext, bool checked_reset_p = false);
     PER_HEAP_ISOLATED_METHOD size_t arena_get_close_ranges (alloc_context* acontext, uint8_t** ranges, size_t max_ranges);
     PER_HEAP_ISOLATED_METHOD void arena_exit_checked (alloc_context* acontext, uint32_t flags, uint64_t check_nanos);
-    PER_HEAP_ISOLATED_METHOD bool arena_exit_locked (arena_state* arena, alloc_context* acontext, bool reuse_p);
-    PER_HEAP_ISOLATED_METHOD void arena_reset_scope (arena_state* arena, alloc_context* acontext);
-    PER_HEAP_ISOLATED_METHOD void arena_release_region (heap_segment* region);
+    PER_HEAP_METHOD bool arena_exit_locked (arena_state* arena, alloc_context* acontext, bool reuse_p);
+    PER_HEAP_METHOD void arena_reset_scope (arena_state* arena, alloc_context* acontext);
+    PER_HEAP_METHOD void arena_release_region (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD void arena_thread_detach (alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_update_busy (arena_state* arena);
-    PER_HEAP_ISOLATED_METHOD bool arena_retire_block (arena_state* arena, alloc_context* acontext, bool detach_p);
-    PER_HEAP_ISOLATED_METHOD void arena_account_block (size_t charged, size_t used, uint8_t* block);
-    PER_HEAP_ISOLATED_METHOD bool arena_try_allocate (arena_state* arena, alloc_context* acontext, size_t size,
+    PER_HEAP_METHOD bool arena_retire_block (arena_state* arena, alloc_context* acontext, bool detach_p);
+    PER_HEAP_METHOD void arena_account_block (size_t charged, size_t used, uint8_t* block);
+    PER_HEAP_METHOD bool arena_try_allocate (arena_state* arena, alloc_context* acontext, size_t size,
                                                       uint32_t flags, int align_const);
-    PER_HEAP_ISOLATED_METHOD heap_segment* arena_get_new_region (arena_state* arena);
-    PER_HEAP_ISOLATED_METHOD void arena_fix_context (arena_state* arena, alloc_context* acontext, BOOL for_gc_p, BOOL record_ac_p);
+    PER_HEAP_METHOD heap_segment* arena_get_new_region (arena_state* arena);
+    PER_HEAP_METHOD void arena_fix_context (arena_state* arena, alloc_context* acontext, BOOL for_gc_p, BOOL record_ac_p);
     PER_HEAP_ISOLATED_METHOD bool arena_fix_thread_context (alloc_context* acontext, BOOL for_gc_p);
-    PER_HEAP_ISOLATED_METHOD void arena_trim_quantum (uint8_t* point, uint8_t* limit);
-    PER_HEAP_ISOLATED_METHOD void arena_repair_saved_contexts (BOOL repair_p);
-    PER_HEAP_ISOLATED_METHOD void arena_fix_saved_contexts (BOOL for_gc_p);
-    PER_HEAP_ISOLATED_METHOD size_t arena_fold (arena_state* arena, bool during_gc_p);
+    PER_HEAP_METHOD void arena_trim_quantum (uint8_t* point, uint8_t* limit);
+    PER_HEAP_METHOD void arena_repair_saved_contexts (BOOL repair_p);
+    PER_HEAP_METHOD void arena_fix_saved_contexts (BOOL for_gc_p);
+    PER_HEAP_METHOD size_t arena_fold (arena_state* arena, bool during_gc_p);
     PER_HEAP_ISOLATED_METHOD arena_state* arena_begin_divert (alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_end_divert (alloc_context* acontext, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_on_gc_start ();
-    PER_HEAP_ISOLATED_METHOD void arena_walk_objects (card_fn fn, bool relocating);
+    PER_HEAP_METHOD void arena_walk_objects (card_fn fn, bool relocating);
     PER_HEAP_ISOLATED_METHOD bool arena_rejuvenate_handles_p ();
     PER_HEAP_ISOLATED_METHOD bool arena_owns_p (arena_state* arena, uint8_t* o);
-    PER_HEAP_ISOLATED_METHOD bool arena_check_region_objects (heap_segment* region, int align_const, arena_state* arena);
+    PER_HEAP_METHOD bool arena_check_region_objects (heap_segment* region, int align_const, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_check_contract (arena_state* arena);
     PER_HEAP_ISOLATED_METHOD bool arena_note_violation (int kind);
     PER_HEAP_ISOLATED_METHOD void arena_record_escape (arena_state* arena, int kind, uint8_t* obj, uint8_t* holder,
@@ -2733,11 +2762,11 @@ private:
     static void arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32_t flags);
     static void arena_check_handle (Object** pRef, Object* pSec, uint32_t flags, ScanContext* sc, bool isDependent);
     PER_HEAP_ISOLATED_METHOD void arena_verify_restart ();
-    PER_HEAP_ISOLATED_METHOD void arena_pace_gen0 ();
+    PER_HEAP_METHOD void arena_pace_gen0 ();
     PER_HEAP_ISOLATED_METHOD size_t arena_open_used_bytes ();
     // True when some arena state is not idle (see arena_busy_count).
     PER_HEAP_ISOLATED_METHOD bool arena_any_busy_p () { return (arena_busy_count != 0); }
-    PER_HEAP_ISOLATED_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
+    PER_HEAP_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
     // Safe reset (GCArenaSafeReset, see arena_state).
     PER_HEAP_ISOLATED_METHOD bool arena_initialize_escape_table ();
     PER_HEAP_ISOLATED_METHOD void arena_note_escape_barrier (bool installed_p, const char* uncovered);
@@ -2745,6 +2774,25 @@ private:
     PER_HEAP_ISOLATED_METHOD uint8_t arena_escape_byte (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD bool arena_escaped_p (arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_count_escape (heap_segment* region);
+    // The arena state of a context (see arena_state::alloc_heap), or null.
+    PER_HEAP_ISOLATED_METHOD arena_state* arena_of (gc_alloc_context* acontext);
+    // The heap that owns the state's regions.
+    PER_HEAP_ISOLATED_METHOD gc_heap* arena_heap (arena_state* arena);
+    // Takes more_space_lock_soh of the state's heap and returns that heap.
+    PER_HEAP_ISOLATED_METHOD gc_heap* arena_lock_heap (arena_state* arena);
+    // Taken while arena_open_list's links change (more_space_lock_soh in
+    // workstation GC, arena_list_lock in server GC).
+    PER_HEAP_ISOLATED_METHOD void arena_enter_list_lock ();
+    PER_HEAP_ISOLATED_METHOD void arena_leave_list_lock ();
+#ifdef MULTIPLE_HEAPS
+    // The heap a new scope of this context takes its regions from.
+    PER_HEAP_ISOLATED_METHOD gc_heap* arena_heap_for_enter (alloc_context* acontext);
+    // A heap count change (EE suspended, contexts fixed): moves every arena
+    // state on a retiring heap to the heap that receives its regions.
+    PER_HEAP_ISOLATED_METHOD void arena_rehome (int new_n_heaps);
+    // Applies arena_state::pending_alloc_bytes (EE suspended, one thread).
+    PER_HEAP_ISOLATED_METHOD void arena_settle_alloc_bytes ();
+#endif //MULTIPLE_HEAPS
 
     // True if arena scopes can be opened (GCArenaUnsafeNoBarrier and not GCArenaForceGen0).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_enabled_p;
@@ -2813,6 +2861,10 @@ private:
     // least one open arena with objects was left in place. Only meaningful
     // while arena_open_list is not empty.
     PER_HEAP_ISOLATED_FIELD_SINGLE_GC bool arena_left_in_place_p;
+#ifdef MULTIPLE_HEAPS
+    // Server GC: protects arena_open_list's links (see arena_enter_list_lock).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED GCSpinLock arena_list_lock;
+#endif //MULTIPLE_HEAPS
 #endif //ARENA_SCOPES
     PER_HEAP_METHOD void fix_older_allocation_area (generation* older_gen);
     PER_HEAP_METHOD void set_allocation_heap_segment (generation* gen);
