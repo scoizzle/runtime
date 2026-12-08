@@ -289,6 +289,16 @@ Measurements on the integration branch (Release, 12 threads, `--warmup 200 --sco
 
 The framework body now resets 98.9% of its scopes (0% before Regex created its runner in the scope). The budget's cost is within the spread of the budget-off runs for alloc (587,124–668,479) and about 1% for json; p99.9 for alloc rises from 192 to 572 µs (one budget GC pause). With no switch set, this build against `6d574553e55`: alloc 59,685 vs 58,588, json 20,381 vs 19,758 iterations/s (within run-to-run spread). `libcoreclr.so` Release: 5,108,952 bytes against 5,045,416 (+63,536, +1.3%).
 
+## 8-MVP. What is proposed, and what it still lacks
+
+Direction from the owner: propose only the minimum viable version, whatever the runtime team says that must consist of, and treat everything else as a bonus. Our guess at the minimum is the table at the top of `docs/design/features/arena-scopes.md`. Work still needed for that guess, in the order planned:
+
+1. Cost when scopes are not in use: measure and remove (`t3/arena-off-cost`, running).
+2. Server GC and the enter back-off merged into the integrated branch and verified once (`t3/arena-integration-2`, merging). The back-off stays outside the minimum.
+3. Coexistence with background GC: scopes stand aside while one is in progress (designed, about 60 lines, not started).
+4. A minimum branch cut from the verified branch: one opt-in setting, the unchecked modes and experiment settings removed, builds everywhere and does nothing where unsupported, the public experimental API. Not started; it waits for 1 to 3 because all of them change the same files.
+5. The fuzzer campaign (running) and the repository's 48-hour GC stress run (not started; better suited to a rented machine).
+
 ## 8a. Ready to open the issue when
 
 Conditions set for opening the design discussion. Each needs the integrator's own re-run, not only a worker's report.
@@ -301,7 +311,8 @@ Conditions set for opening the design discussion. Each needs the integrator's ow
 - [x] **Server GC:** stated as unsupported, with the design study to point to.
 - [ ] **`await`:** stated as out of scope, with the awaiting heavy-request numbers as the motivation.
 - [x] **Design document** (`docs/design/features/arena-scopes.md`, to be updated as the remaining results land) in the shape of `docs/design/features/` (problem, goals, prior art, validation, design, compatibility, future work), including why this must be in the GC and what differs from the earlier proposals that were not accepted: dotnet/runtime #5633, #7175, #57291, #135986 and the in-GC proof of concept dotnet/coreclr#15135.
-- [ ] **Cost when off:** allocation fast path, write barrier and pauses unchanged, and binary size. Measured so far: `libcoreclr.so` Release x64 grows from 5,045,416 to 5,101,384 bytes (+55,968, +1.1%) between `6d574553e55` and `80d3d5383c1`.
+- [ ] **Cost when scopes are not in use** (raised to a priority by the owner, ahead of background GC): precise micro-benchmarks and a disassembly comparison of the base runtime against the feature off and against the feature enabled with no scope opened, then removal of whatever they show (branch `t3/arena-off-cost`, running). So far only macro comparisons exist, which show no difference beyond run-to-run spread; that is not evidence of zero cost.
+- [ ] **Cost when off (earlier wording):** allocation fast path, write barrier and pauses unchanged, and binary size. Measured so far: `libcoreclr.so` Release x64 grows from 5,045,416 to 5,101,384 bytes (+55,968, +1.1%) between `6d574553e55` and `80d3d5383c1`.
 
 Source for the last two and for the list below: a survey of 30 merged community pull requests and eight design-level cases, in `artifacts/arena/research/community-contribution-scrutiny.md` (reported by a worker; nine of its facts spot-checked against GitHub and the repo docs).
 

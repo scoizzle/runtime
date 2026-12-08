@@ -6,6 +6,34 @@
 
 The full test and measurement record, with commands, is in `src/tests/GC/Arena/docs/TESTING.md`.
 
+## What is proposed: a minimum viable version
+
+The prototype contains more than should be proposed first. The proposal is the smallest version that is useful on a default server configuration, safe, and free when off. Everything else already built or studied is listed under "Beyond the minimum" and is offered as evidence and as later work, not as part of the first change. The list below is our best guess at the minimum; **which items belong in it is the first question for the runtime team.**
+
+| # | The minimum consists of | State in the prototype |
+|---|---|---|
+| 1 | A synchronous, thread-bound scope. At close: reset if nothing refers into it, fold into gen0 otherwise | Built and verified |
+| 2 | The safety mechanism: escape tracking in the write barrier, handle table and sync block table, and the check of the closing thread's roots | Built and verified; needs expert review |
+| 3 | One opt-in setting, off by default, and no unchecked mode | **Not done.** The prototype has three stacked settings and two unchecked modes that exist only as measurement baselines |
+| 4 | No cost when off, shown by micro-benchmarks and by comparing the generated code with the base | **In progress.** Whole-application comparisons show no difference; precise measurements are being made |
+| 5 | Works with the GC modes people run: server GC, and background GC left enabled (scopes may simply do nothing while a background GC is in progress) | **Partly.** Server GC is built on a branch and being merged. Coexistence with background GC is designed, small, and not built |
+| 6 | A gen0 GC still happens when a program allocates only in resetting scopes (reset budget) | Built and verified |
+| 7 | Builds on every platform the runtime supports, and does nothing where it is not implemented | **Not done.** Implemented for Linux x64 only, and it probably does not compile on Windows |
+| 8 | A public API marked experimental (`[Experimental]`), so it can ship without a compatibility promise | **Not done.** The entry points are internal |
+| 9 | Tests in the repository's conventions, and one diagnostic that re-derives reachability at close (the oracle) | Built; the tests are ordinary `GC` tree tests |
+| 10 | Evidence: real-request measurements, the safety case with the attacks made on it, the repository's suites, and the repository's 48-hour GC stress run | All but the 48-hour run and the fuzzer campaign are done |
+
+**Beyond the minimum** (built or studied, and deliberately not part of the first proposal):
+
+- a size hint at scope entry;
+- the per-call-site back-off for scopes that keep folding (built, on a branch);
+- library changes that keep the gain, starting with Regex creating its runner inside the scope (built and verified);
+- poison mode, the auto-scope stress mode and escape tracing (built; used to produce the evidence);
+- resetting or folding scopes while a background GC is in progress, beyond simply standing aside;
+- scopes that follow a request across `await`;
+- routing by allocation site with dynamic PGO;
+- architectures other than x64, Windows and macOS as supported platforms, NativeAOT (where enabling would be a publish-time choice).
+
 ## Problem space
 
 A request-shaped workload allocates data that lives for the length of one unit of work and then dies. A generational collector handles this well only when the unit of work is short compared with the time between gen0 collections. When many units are in flight at once, each gen0 collection finds all of them alive, copies or promotes their data, and stops every thread to do it.
