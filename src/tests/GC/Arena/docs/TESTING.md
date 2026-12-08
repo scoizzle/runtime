@@ -181,6 +181,19 @@ Runtime `80d3d5383c1` (close-check cache), safe reset against switches off:
 | Counting oracle on the 256-thread shape | Exceeded 900 s per run (a heap walk at each of 179,200 closes) | Cell dropped; the oracle is a diagnostic, not a timed configuration |
 | Light ASP.NET requests before the close-check cache | Pause share fell 4x but throughput and p99 were level | Verified; superseded by the cache numbers above |
 
+### 7.1 Red team findings (`ab3d9b45147`, verified)
+
+A fresh-context reviewer attacked every claim the reset decision rests on: 68 attack programs in `src/tests/GC/Arena/redteam/`, claims and evidence in `docs/safety-case.md`. The integrator recompiled the suite and re-ran it on the verified `80d3d5383c1` runtimes: 66 held, 2 broke. No attack written in safe code succeeded. Both breaks use unsafe code, reproduce 10 of 10 on Release and 3 of 3 on Checked, and are caught by the oracle (exit 134).
+
+| Attack | What it does | Why safe reset misses it | State |
+|---|---|---|---|
+| `store-cpblk-gen0` | `Unsafe.CopyBlockUnaligned` copies a reference into a gen0 object outside the scope | No write barrier runs, so no escape is recorded. Today's GC tolerates this only when the destination is in gen0 | **Open.** Not closable by fixing the instance |
+| `xthread-stack-read` | A second thread copies a scope reference out of the owner's stack slot through a pointer | The close check scans only the closing thread's roots | **Open.** Not closable without scanning every thread at close |
+
+Close-check shortcuts: scan start at the exit call's frame, proven from the JIT sources; per-site cache, proven for today's code (it would need re-proving if `_ExitArenaScope` were ever inlined); ignoring words above the outermost managed frame, **plausible but not proven and not attacked**.
+
+Not attacked: native threads and reverse P/Invoke opening a scope, explicit tail calls, collectible load contexts, GC and JIT stress, precompiled CoreLib, a small cap, a thread dying with a scope open, debugger and profiler.
+
 ## 8. Running or reported, not yet verified
 
 | Work | Branch | State |
@@ -199,7 +212,7 @@ Runtime `80d3d5383c1` (close-check cache), safe reset against switches off:
 The owner asked to be told as soon as these hold. Each needs the integrator's own re-run, not only a worker's report.
 
 - [ ] **Safety:** poison mode proven to detect each escape kind; the fuzzer campaign, the stress matrix, the misuse tests and the repo GC and JIT suites (as they are, and under auto-scope) complete; no open memory-safety failure, or each one understood and written up.
-- [ ] **Safety case:** a red team with fresh context has attacked every claim the reset decision rests on (`docs/safety-case.md`, branch `t3/arena-red-team`, running); every successful attack is closed at the level of its class, not its instance; the three close-check shortcuts are each proven from the JIT and VM sources or switched off.
+- [ ] **Safety case:** the red team's first pass is in (section 7.1). Still open: the two unsafe-code breaks need a decision (close the class, or state the guarantee as covering safe code only and say what unsafe code must not do); the unproven shortcut must be proven or switched off; the areas it did not attack must be covered.
 - [ ] **No unsafe mode in what is proposed:** unsafe reuse stays a measurement baseline in this branch and is not part of any pull request.
 - [ ] **Headline number:** the heavy-request matrix complete, with the 256-in-flight cells re-run.
 - [ ] **Framework code:** the back-off and Regex results in, so the issue can say what Regex-heavy code gets.
