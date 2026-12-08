@@ -39,6 +39,7 @@ var jsonOptions = app.Services.GetRequiredService<IOptions<Microsoft.AspNetCore.
 Buffered.Init(
     (JsonTypeInfo<List<Item>>)jsonOptions.GetTypeInfo(typeof(List<Item>)),
     (JsonTypeInfo<Order>)jsonOptions.GetTypeInfo(typeof(Order)));
+Heavy.Init((JsonTypeInfo<Order>)jsonOptions.GetTypeInfo(typeof(Order)));
 
 Instr.Init();
 app.Use(static (ctx, next) => Instr.Invoke(ctx, next));
@@ -79,6 +80,18 @@ app.MapGet("/json-buf", static (HttpContext ctx) => Buffered.Json(ctx, scoped: f
 app.MapGet("/json-scoped", static (HttpContext ctx) => Buffered.Json(ctx, scoped: true));
 app.MapGet("/sync-buf", static (HttpContext ctx, OrderService svc, ILogger<OrderService> log) => Buffered.Sync(ctx, svc, log, scoped: false));
 app.MapGet("/sync-scoped", static (HttpContext ctx, OrderService svc, ILogger<OrderService> log) => Buffered.Sync(ctx, svc, log, scoped: true));
+
+// Heavy requests (results/heavy-matrix.md): about 140 KB of small objects (Heavy.Build) reachable
+// for the whole request. The unscoped endpoints take the same rent-serialise-write path as their
+// -scoped twins; the scope enter and exit are the only difference.
+//   /heavy-work   build, await Task.Delay(5) with the order held, then touch every line and write a summary
+//   /heavy-sync   the same without the await
+//   /heavy-json   build, touch, and serialise the whole order with System.Text.Json (no await)
+app.MapGet("/heavy-work", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Work(ctx, log));
+app.MapGet("/heavy-sync", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: false));
+app.MapGet("/heavy-sync-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: true));
+app.MapGet("/heavy-json", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: false));
+app.MapGet("/heavy-json-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: true));
 
 app.MapGet("/ctl/ping", static () => "ok");
 app.MapGet("/ctl/reset", static () => { Instr.Reset(); return "reset"; });
@@ -160,7 +173,7 @@ static class Buffered
         return Serialize(buf, order, s_orderInfo);
     }
 
-    static int Serialize<T>(byte[] buf, T value, JsonTypeInfo<T> info)
+    internal static int Serialize<T>(byte[] buf, T value, JsonTypeInfo<T> info)
     {
         var sink = new FixedBufferWriter(buf);
         using (var w = new Utf8JsonWriter(sink))
@@ -170,7 +183,7 @@ static class Buffered
         return sink.Written;
     }
 
-    static async Task Write(HttpContext ctx, byte[] buf, int len)
+    internal static async Task Write(HttpContext ctx, byte[] buf, int len)
     {
         try
         {
@@ -184,6 +197,155 @@ static class Buffered
         {
             ArrayPool<byte>.Shared.Return(buf);
         }
+    }
+}
+
+// Heavy requests: an order of Lines small objects (an OrderLine and its description string each,
+// about 125 bytes per line), built in the OrderService.Build shape and held for the whole request.
+// The output is deterministic (fixed id, timestamp and tags), so a -scoped twin returns the same
+// bytes as its unscoped endpoint.
+static class Heavy
+{
+    public static readonly int Lines = int.TryParse(Environment.GetEnvironmentVariable("HEAVY_LINES"), out int n) ? n : 1080;
+    public const int SummaryBufferSize = 4 * 1024;
+    public const int JsonBufferSize = 256 * 1024; // the whole order as JSON is about 90 KB
+    static readonly Guid s_orderId = new("6f1c2b0e-4d1a-4c6b-9a57-1e2d3c4b5a69");
+    static readonly DateTimeOffset s_created = new(2026, 1, 2, 3, 4, 5, TimeSpan.Zero);
+    static JsonTypeInfo<Order> s_orderInfo = null!;
+
+    public static void Init(JsonTypeInfo<Order> orderInfo) => s_orderInfo = orderInfo;
+
+    public static Order Build(int customerId)
+    {
+        var o = new Order
+        {
+            OrderId = s_orderId,
+            Customer = "customer-" + customerId.ToString(),
+            Created = s_created,
+            Status = "new",
+            Lines = new List<OrderLine>(Lines),
+        };
+        decimal total = 0;
+        for (int i = 0; i < Lines; i++)
+        {
+            var line = new OrderLine { Sku = 1000 + i, Description = $"Widget {i} for {o.Customer}", Quantity = 1 + (i % 4), Price = 9.99m + (i % 50) };
+            total += line.Price * line.Quantity;
+            o.Lines.Add(line);
+        }
+        o.Total = total;
+        o.Tags["scope"] = "request";
+        o.Tags["region"] = "eu-west";
+        o.Tags["channel"] = "web";
+        return o;
+    }
+
+    // Reads every line (so the whole order must still be reachable), recomputes the total and
+    // marks the order reserved. Returns a checksum over the lines.
+    static long Touch(Order o)
+    {
+        long sum = 0;
+        decimal total = 0;
+        foreach (var l in o.Lines)
+        {
+            sum += l.Sku * (long)l.Quantity + l.Description.Length;
+            total += l.Price * l.Quantity;
+        }
+        if (total != o.Total)
+            throw new InvalidOperationException("order total changed");
+        o.Status = "reserved";
+        return sum;
+    }
+
+    // The summary response of /heavy-work and /heavy-sync, about 200 bytes.
+    static int Summarise(byte[] buf, Order o, long checksum)
+    {
+        var sink = new FixedBufferWriter(buf);
+        using (var w = new Utf8JsonWriter(sink))
+        {
+            w.WriteStartObject();
+            w.WriteString("orderId", o.OrderId);
+            w.WriteString("customer", o.Customer);
+            w.WriteString("status", o.Status);
+            w.WriteNumber("lines", o.Lines.Count);
+            w.WriteNumber("total", o.Total);
+            w.WriteNumber("checksum", checksum);
+            w.WriteEndObject();
+        }
+        return sink.Written;
+    }
+
+    static void LogBuilt(ILogger log, Order o) =>
+        log.LogInformation("Built order {OrderId} with {Count} lines for customer {Customer}", o.OrderId, o.Lines.Count, o.Customer);
+
+    static void LogReserved(ILogger log, Order o) =>
+        log.LogInformation("Reserved inventory for order {OrderId} total {Total}", o.OrderId, o.Total);
+
+    // /heavy-work: the order is a local used after the await, so it is held by the state machine
+    // across the suspension.
+    public static async Task Work(HttpContext ctx, ILogger<OrderService> log)
+    {
+        var order = Build(customerId: 42);
+        LogBuilt(log, order);
+        await Task.Delay(5);
+        long checksum = Touch(order);
+        LogReserved(log, order);
+        byte[] buf = ArrayPool<byte>.Shared.Rent(SummaryBufferSize);
+        int len = Summarise(buf, order, checksum);
+        await Buffered.Write(ctx, buf, len);
+    }
+
+    public static Task Sync(HttpContext ctx, ILogger<OrderService> log, bool scoped)
+    {
+        byte[] buf = ArrayPool<byte>.Shared.Rent(SummaryBufferSize);
+        int len;
+        if (scoped)
+        {
+            ArenaApi.Enter();
+            try { len = SyncBody(buf, log); }
+            finally { ArenaApi.Exit(); }
+        }
+        else
+        {
+            len = SyncBody(buf, log);
+        }
+        return Buffered.Write(ctx, buf, len);
+    }
+
+    public static Task Json(HttpContext ctx, ILogger<OrderService> log, bool scoped)
+    {
+        byte[] buf = ArrayPool<byte>.Shared.Rent(JsonBufferSize);
+        int len;
+        if (scoped)
+        {
+            ArenaApi.Enter();
+            try { len = JsonBody(buf, log); }
+            finally { ArenaApi.Exit(); }
+        }
+        else
+        {
+            len = JsonBody(buf, log);
+        }
+        return Buffered.Write(ctx, buf, len);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int SyncBody(byte[] buf, ILogger log)
+    {
+        var order = Build(customerId: 42);
+        LogBuilt(log, order);
+        long checksum = Touch(order);
+        LogReserved(log, order);
+        return Summarise(buf, order, checksum);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int JsonBody(byte[] buf, ILogger log)
+    {
+        var order = Build(customerId: 42);
+        LogBuilt(log, order);
+        Touch(order);
+        LogReserved(log, order);
+        return Buffered.Serialize(buf, order, s_orderInfo);
     }
 }
 
@@ -372,6 +534,7 @@ static class Instr
     static long s_lastSeenIndex;
     static long s_missed;
     static long s_lastEph, s_lastFull, s_lastBg;
+    static long s_peakCommitted; // largest GCMemoryInfo.TotalCommittedBytes seen at a GC in the measured window
 
     // baselines
     static long s_t0, s_alloc0, s_pause0Ticks, s_req0;
@@ -498,6 +661,11 @@ static class Instr
         var eph = GC.GetGCMemoryInfo(GCKind.Ephemeral);
         var full = GC.GetGCMemoryInfo(GCKind.FullBlocking);
         var bg = GC.GetGCMemoryInfo(GCKind.Background);
+        if (s_measuring)
+        {
+            long committed = Math.Max(eph.TotalCommittedBytes, Math.Max(full.TotalCommittedBytes, bg.TotalCommittedBytes));
+            if (committed > Volatile.Read(ref s_peakCommitted)) Volatile.Write(ref s_peakCommitted, committed);
+        }
         lock (s_gcLock)
         {
             long maxIndex = Math.Max(eph.Index, Math.Max(full.Index, bg.Index));
@@ -548,6 +716,7 @@ static class Instr
     {
         s_measuring = false;
         lock (s_gcLock) { s_gcN = 0; s_missed = 0; }
+        s_peakCommitted = GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes;
         s_n = 0; s_m3N = 0;
         s_c0 = GC.CollectionCount(0); s_c1 = GC.CollectionCount(1); s_c2 = GC.CollectionCount(2);
         s_pause0Ticks = GC.GetTotalPauseDuration().Ticks;
@@ -601,6 +770,7 @@ static class Instr
         };
 
         d["peakRssBytes"] = ProcStatusBytes("VmHWM:");
+        d["peakCommittedBytes"] = Math.Max(Volatile.Read(ref s_peakCommitted), GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes);
         d["rssBytes"] = ProcStatusBytes("VmRSS:");
         d["arena"] = ArenaDump();
 
@@ -652,6 +822,24 @@ static class Instr
         d["m2DeadInGen1Bytes"] = dead;
         d["m2PromotedFromGen0Bytes"] = enteredFromGen0;
         d["m2DeadShare"] = enteredFromGen0 > 0 ? (double)dead / enteredFromGen0 : null;
+
+        // Promotion out of gen0, as a share of the bytes allocated in the window: a gen0 GC's
+        // promoted bytes, or for a gen1 GC the gen0 survivors it leaves in gen1 (the M2 anchor).
+        // Scaled up by the ephemeral GCs the sentinel did not observe. Times the M2 dead share it
+        // is the share of allocation that is promoted and then dies in gen1.
+        long gen0PromRecorded = 0; int ephRec = 0;
+        foreach (var g in gcs)
+        {
+            if (g.Kind != 0 || g.Gen >= 2) continue;
+            ephRec++;
+            gen0PromRecorded += g.Gen == 0 ? g.Promoted : g.Gen1SizeAfter - g.Gen1FragAfter;
+        }
+        int ephTotal = (c0 - c1) + (c1 - c2);
+        long allocated = alloc1 - s_alloc0;
+        double? promShare = ephRec > 0 && allocated > 0 ? gen0PromRecorded * ((double)Math.Max(ephTotal, ephRec) / ephRec) / allocated : null;
+        d["promotedFromGen0RecordedBytes"] = gen0PromRecorded;
+        d["promotedShareOfAlloc"] = promShare;
+        d["promotedAndDeadShareOfAlloc"] = promShare.HasValue && enteredFromGen0 > 0 ? promShare.Value * dead / enteredFromGen0 : null;
 
         // request level
         int n = Math.Min(s_n, ReqCap);
