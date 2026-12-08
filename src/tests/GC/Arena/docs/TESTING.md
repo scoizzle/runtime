@@ -199,6 +199,8 @@ Runtime `80d3d5383c1` (close-check cache), safe reset against switches off:
 The owner asked to be told as soon as these hold. Each needs the integrator's own re-run, not only a worker's report.
 
 - [ ] **Safety:** poison mode proven to detect each escape kind; the fuzzer campaign, the stress matrix, the misuse tests and the repo GC and JIT suites (as they are, and under auto-scope) complete; no open memory-safety failure, or each one understood and written up.
+- [ ] **Safety case:** a red team with fresh context has attacked every claim the reset decision rests on (`docs/safety-case.md`, branch `t3/arena-red-team`, running); every successful attack is closed at the level of its class, not its instance; the three close-check shortcuts are each proven from the JIT and VM sources or switched off.
+- [ ] **No unsafe mode in what is proposed:** unsafe reuse stays a measurement baseline in this branch and is not part of any pull request.
 - [ ] **Headline number:** the heavy-request matrix complete, with the 256-in-flight cells re-run.
 - [ ] **Framework code:** the back-off and Regex results in, so the issue can say what Regex-heavy code gets.
 - [x] **Server GC:** stated as unsupported, with the design study to point to.
