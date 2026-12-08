@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- Arena scope prototype (experimental): Safe reset, barrier half: every store path folds an escaped scope.
        The arena switches are process-wide runtime configuration, so the test sets them
-       here (workstation non-concurrent GC: scopes are inert under server and concurrent GC). -->
+       here (workstation non-concurrent GC; scopes are inert under concurrent GC and also run under server GC with background GC off, see ArenaHeapCount.csproj). -->
   <PropertyGroup>
     <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
     <RequiresProcessIsolation>true</RequiresProcessIsolation>

@@ -1184,7 +1184,7 @@ struct fix_alloc_context_args
 void fix_alloc_context (gc_alloc_context* acontext, void* param)
 {
     fix_alloc_context_args* args = (fix_alloc_context_args*)param;
-#ifdef ARENA_SCOPES
+#if defined(ARENA_SCOPES) && !defined(MULTIPLE_HEAPS)
     // In workstation GC a non-GC fix (for_gc_p FALSE, heap NULL) would reach
     // GCHeap::FixAllocContext as (ctx, NULL, NULL), which is how the EE tears
     // down a dying thread's context. Fix the context here instead.
@@ -1195,7 +1195,7 @@ void fix_alloc_context (gc_alloc_context* acontext, void* param)
     }
 #else
     g_theGCHeap->FixAllocContext(acontext, (void*)(size_t)(args->for_gc_p), args->heap);
-#endif //ARENA_SCOPES
+#endif //ARENA_SCOPES && !MULTIPLE_HEAPS
 }
 
 void gc_heap::fix_allocation_contexts (BOOL for_gc_p)
@@ -3977,9 +3977,18 @@ allocation_state gc_heap::try_allocate_more_space (alloc_context* acontext, size
     int align_const = get_alignment_constant (gen_number <= max_generation);
 
 #ifdef ARENA_SCOPES
-    if ((gen_number == 0) && (acontext->gc_reserved_1 != nullptr))
+    if ((gen_number == 0) && (arena_of (acontext) != nullptr))
     {
-        arena_state* arena = (arena_state*)acontext->gc_reserved_1;
+        arena_state* arena = arena_of (acontext);
+#ifdef MULTIPLE_HEAPS
+        if ((arena->state == arena_active) && !arena->diverting && (arena->heap != this))
+        {
+            // allocate_more_space sends an active scope to its arena's heap;
+            // the arena was re-homed while this thread waited for the lock.
+            leave_spin_lock (msl);
+            return a_state_retry_allocate;
+        }
+#endif //MULTIPLE_HEAPS
         if ((arena->state == arena_active) && !arena->diverting)
         {
             arena_count (arena_cnt_slow_path_allocs, 1);
@@ -4510,6 +4519,16 @@ BOOL gc_heap::allocate_more_space(alloc_context* acontext, size_t size,
 #ifdef MULTIPLE_HEAPS
         if (alloc_generation_number == 0)
         {
+#ifdef ARENA_SCOPES
+            // An active scope allocates from its arena's heap only (its regions
+            // belong to that heap), so it is never balanced to another heap.
+            arena_state* arena = arena_of (acontext);
+            if ((arena != nullptr) && (arena->state == arena_active) && !arena->diverting)
+            {
+                status = arena->heap->try_allocate_more_space (acontext, size, flags, alloc_generation_number);
+                continue;
+            }
+#endif //ARENA_SCOPES
             balance_heaps (acontext);
             status = acontext->get_alloc_heap ()->pGenGCHeap->try_allocate_more_space (acontext, size, flags, alloc_generation_number);
         }
@@ -5955,8 +5974,55 @@ void gc_heap::arena_poison_initialize()
 // keeps the poisoned objects committed); older entries leave early beyond it.
 static const size_t arena_quarantine_max_bytes = (size_t)2 * 1024 * 1024 * 1024;
 
-// Releases the oldest quarantined region to the free list. The caller holds
-// more_space_lock_soh (the EE may be suspended too, by the oracle).
+// Server GC: the quarantine ring is global and every heap's closes put
+// regions in it, so its changes take arena_quarantine_lock (after the caller's
+// more_space_lock_soh; nothing else is taken under it except check_commit_cs).
+// Its holders stay in cooperative mode, so the oracle, which changes the ring
+// with the EE suspended, never finds it held. Workstation GC changes the ring
+// under more_space_lock_soh (or with the EE suspended) and takes no lock.
+void gc_heap::arena_enter_quarantine_lock()
+{
+#ifdef MULTIPLE_HEAPS
+    enter_spin_lock (&arena_quarantine_lock);
+#endif //MULTIPLE_HEAPS
+}
+
+void gc_heap::arena_leave_quarantine_lock()
+{
+#ifdef MULTIPLE_HEAPS
+    leave_spin_lock (&arena_quarantine_lock);
+#endif //MULTIPLE_HEAPS
+}
+
+#ifdef MULTIPLE_HEAPS
+// Server GC: moves a region that is on no list (quarantined, or leaving the
+// quarantine) from its heap to hpd, with its committed bytes in the per-heap
+// books (Debug). The region holds no live object.
+void gc_heap::arena_move_region_heap (heap_segment* region, gc_heap* hpd)
+{
+    gc_heap* hp = heap_segment_heap (region);
+    if (hp == hpd)
+    {
+        return;
+    }
+#ifdef _DEBUG
+    int oh = heap_segment_oh (region);
+    size_t committed = heap_segment_committed (region) - get_region_start (region);
+    check_commit_cs.Enter();
+    assert (hp->committed_by_oh_per_heap[oh] >= committed);
+    hp->committed_by_oh_per_heap[oh] -= committed;
+    hpd->committed_by_oh_per_heap[oh] += committed;
+    check_commit_cs.Leave();
+#endif //_DEBUG
+    set_heap_for_contained_basic_regions (region, hpd);
+}
+#endif //MULTIPLE_HEAPS
+
+// Releases the oldest quarantined region to the free list (this heap's, in
+// server GC: a region quarantined by another heap's close moves to this heap
+// first, since only this heap's lock is held). The caller holds
+// more_space_lock_soh (the EE may be suspended too, by the oracle; server GC
+// holds no allocation lock then) and, in server GC, arena_quarantine_lock.
 void gc_heap::arena_quarantine_evict_oldest()
 {
     assert (arena_quarantine_count > 0);
@@ -5974,6 +6040,9 @@ void gc_heap::arena_quarantine_evict_oldest()
     arena_quarantine_bytes -= oldest->bytes;
     if (usable_p)
     {
+#ifdef MULTIPLE_HEAPS
+        arena_move_region_heap (old_region, __this);
+#endif //MULTIPLE_HEAPS
         arena_release_region (old_region);
         arena_count (arena_cnt_poison_released, 1);
     }
@@ -5994,12 +6063,17 @@ void gc_heap::arena_quarantine_evict_oldest()
 // through the GC's own path, so its books stay true; in mode 2 the first page,
 // which the GC keeps committed for a region, is decommitted behind its back
 // and recommitted when the region leaves the quarantine. The caller holds
-// more_space_lock_soh (the EE may be suspended too, by the oracle).
+// more_space_lock_soh (the EE may be suspended too, by the oracle; server GC
+// holds no allocation lock then). Runs on the region's heap.
 void gc_heap::arena_quarantine_region (arena_state* arena, heap_segment* region, uint8_t* objects_end)
 {
     assert (arena_poison_mode != 0);
     assert ((region->flags & heap_segment_flags_arena) != 0);
+#ifdef MULTIPLE_HEAPS
+    assert (heap_segment_heap (region) == this);
+#endif //MULTIPLE_HEAPS
 
+    arena_enter_quarantine_lock();
     if (arena_quarantine_count == arena_quarantine_capacity)
     {
         arena_quarantine_evict_oldest();
@@ -6062,6 +6136,7 @@ void gc_heap::arena_quarantine_region (arena_state* arena, heap_segment* region,
     {
         arena_quarantine_evict_oldest();
     }
+    arena_leave_quarantine_lock();
 
     arena_count (arena_cnt_poison_quarantined, 1);
 }
@@ -6069,16 +6144,30 @@ void gc_heap::arena_quarantine_region (arena_state* arena, heap_segment* region,
 // Gives the arena a fresh idle cached region in place of the one just
 // quarantined, committed up to committed_size bytes from its start (as far as
 // the old one was handed out), so the thread's next scope enters it as it
-// would have entered the old one. more_space_lock_soh is held. Not counted as an acquired region.
+// would have entered the old one. more_space_lock_soh is held (server GC: of
+// this heap, the arena's, or the EE is suspended). Not counted as an acquired
+// region.
 void gc_heap::arena_cache_fresh_region (arena_state* arena, size_t committed_size)
 {
     assert (arena->cached == nullptr);
+#ifdef MULTIPLE_HEAPS
+    assert (arena->heap == this);
+#endif //MULTIPLE_HEAPS
     heap_segment* region = get_free_region (max_generation);
-    if ((region == nullptr) && (arena_quarantine_count > 1))
+    if (region == nullptr)
     {
-        // Out of regions: the quarantine gives one back early.
-        arena_quarantine_evict_oldest();
-        region = get_free_region (max_generation);
+        // Out of regions: the quarantine gives one back early (to this heap).
+        arena_enter_quarantine_lock();
+        bool evicted_p = (arena_quarantine_count > 1);
+        if (evicted_p)
+        {
+            arena_quarantine_evict_oldest();
+        }
+        arena_leave_quarantine_lock();
+        if (evicted_p)
+        {
+            region = get_free_region (max_generation);
+        }
     }
     if (region == nullptr)
     {
@@ -6167,6 +6256,158 @@ void gc_heap::arena_count (arena_counter_id id, int64_t value)
 {
     Interlocked::ExchangeAdd64 (&arena_counters[id], value);
 }
+
+arena_state* gc_heap::arena_of (gc_alloc_context* acontext)
+{
+    if (acontext == nullptr)
+    {
+        return nullptr;
+    }
+#ifdef MULTIPLE_HEAPS
+    uintptr_t reserved = (uintptr_t)acontext->gc_reserved_1;
+    return ((reserved & 1) != 0) ? (arena_state*)(reserved - 1) : nullptr;
+#else
+    return (arena_state*)acontext->gc_reserved_1;
+#endif //MULTIPLE_HEAPS
+}
+
+gc_heap* gc_heap::arena_heap (arena_state* arena)
+{
+#ifdef MULTIPLE_HEAPS
+    return arena->heap;
+#else
+    UNREFERENCED_PARAMETER(arena);
+    return __this;
+#endif //MULTIPLE_HEAPS
+}
+
+// The state's heap can change only while this thread waits for the lock (a
+// heap count change re-homes the state with the EE suspended and leaves the
+// old heap's lock decommissioned), so it is re-read until the lock taken is
+// the lock of the state's heap. Server GC never holds the lock across a GC.
+gc_heap* gc_heap::arena_lock_heap (arena_state* arena)
+{
+#ifdef MULTIPLE_HEAPS
+    while (true)
+    {
+        gc_heap* hp = arena->heap;
+        if (hp->enter_spin_lock_msl (&hp->more_space_lock_soh) != msl_entered)
+        {
+            continue;
+        }
+        if (arena->heap == hp)
+        {
+            return hp;
+        }
+        leave_spin_lock (&hp->more_space_lock_soh);
+    }
+#else
+    UNREFERENCED_PARAMETER(arena);
+    enter_spin_lock_msl (&more_space_lock_soh);
+    return __this;
+#endif //MULTIPLE_HEAPS
+}
+
+void gc_heap::arena_enter_list_lock()
+{
+#ifdef MULTIPLE_HEAPS
+    enter_spin_lock (&arena_list_lock);
+#else
+    enter_spin_lock_msl (&more_space_lock_soh);
+#endif //MULTIPLE_HEAPS
+}
+
+void gc_heap::arena_leave_list_lock()
+{
+#ifdef MULTIPLE_HEAPS
+    leave_spin_lock (&arena_list_lock);
+#else
+    leave_spin_lock (&more_space_lock_soh);
+#endif //MULTIPLE_HEAPS
+}
+
+#ifdef MULTIPLE_HEAPS
+// Called on the owning thread in cooperative mode for a state with no regions.
+// A thread that has not allocated yet gets its heaps as its first allocation
+// would.
+gc_heap* gc_heap::arena_heap_for_enter (alloc_context* acontext)
+{
+    if (acontext->get_alloc_heap() == nullptr)
+    {
+        balance_heaps (acontext);
+    }
+    gc_heap* hp = acontext->get_alloc_heap()->pGenGCHeap;
+    assert (hp->heap_number < n_heaps);
+    return hp;
+}
+
+// A heap count change, from change_heap_count on heap 0's thread with the EE
+// suspended, after every context (and every parked quantum) on the old heaps
+// was fixed and before the free region lists of the retiring heaps move. Every
+// state on a retiring heap moves, with all its regions (an open scope's and a
+// cached one), to the heap that receives that heap's generations, so the
+// regions fold into, and are returned to, a heap in service.
+void gc_heap::arena_rehome (int new_n_heaps)
+{
+    arena_settle_alloc_bytes();
+
+    for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
+    {
+        gc_heap* hp = arena->heap;
+        if (hp->heap_number < new_n_heaps)
+        {
+            continue;
+        }
+
+        gc_heap* hpd = g_heaps[hp->heap_number % new_n_heaps];
+        heap_segment* chains[2] = { arena->head, arena->cached };
+        for (int c = 0; c < 2; c++)
+        {
+            for (heap_segment* region = chains[c]; region != nullptr; region = heap_segment_next (region))
+            {
+                assert ((region->flags & heap_segment_flags_arena) != 0);
+                assert (heap_segment_heap (region) == hp);
+#ifdef _DEBUG
+                int oh = heap_segment_oh (region);
+                size_t committed = heap_segment_committed (region) - get_region_start (region);
+                assert (hp->committed_by_oh_per_heap[oh] >= committed);
+                hp->committed_by_oh_per_heap[oh] -= committed;
+                hpd->committed_by_oh_per_heap[oh] += committed;
+#endif //_DEBUG
+                set_heap_for_contained_basic_regions (region, hpd);
+            }
+        }
+        arena->heap = hpd;
+        arena_count (arena_cnt_rehomed, 1);
+    }
+
+    // GCArenaPoisonReset: quarantined regions are on no list either. They
+    // move with their heap's generations, so the per-heap committed books
+    // stay true; eviction later moves each to the evicting heap anyway.
+    for (size_t i = 0; i < arena_quarantine_count; i++)
+    {
+        heap_segment* region = arena_quarantine[(arena_quarantine_first + i) % arena_quarantine_capacity].region;
+        gc_heap* hp = heap_segment_heap (region);
+        if (hp->heap_number >= new_n_heaps)
+        {
+            arena_move_region_heap (region, g_heaps[hp->heap_number % new_n_heaps]);
+        }
+    }
+}
+
+// See arena_state::pending_alloc_bytes.
+void gc_heap::arena_settle_alloc_bytes()
+{
+    for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
+    {
+        if (arena->pending_alloc_bytes != 0)
+        {
+            arena->owner->alloc_bytes += arena->pending_alloc_bytes;
+            arena->pending_alloc_bytes = 0;
+        }
+    }
+}
+#endif //MULTIPLE_HEAPS
 
 // Safe reset (GCArenaSafeReset, see arena_state in gcpriv.h). Called once at
 // GC initialization, before the write barrier is initialized: the EE installs
@@ -6269,7 +6510,7 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
 {
     if (id == arena_cnt_open_on_context)
     {
-        arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+        arena_state* arena = arena_of (acontext);
         return ((arena != nullptr) && (arena->state != arena_closed)) ? 1 : 0;
     }
 
@@ -6278,7 +6519,7 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
         // A hinted block not retired yet: all of it in the context (whose
         // unused part the caller subtracts), or the used part while it is
         // parked for a diverted allocation.
-        arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+        arena_state* arena = arena_of (acontext);
         if ((arena == nullptr) || (arena->block_limit == nullptr))
         {
             return 0;
@@ -6308,7 +6549,7 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
     {
         // A parked hinted block is not charged yet (GC_ARENA_UNCHARGED_BYTES
         // adds its used part), so its unused part is not subtracted either.
-        arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+        arena_state* arena = arena_of (acontext);
         if ((arena == nullptr) || (arena->state == arena_closed) || (arena->saved_alloc_ptr == nullptr) ||
             (arena->diverting && (arena->saved_alloc_limit == arena->block_limit)))
         {
@@ -6319,7 +6560,7 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
 
     if (id == arena_cnt_cached_on_context)
     {
-        arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+        arena_state* arena = arena_of (acontext);
         return ((arena != nullptr) && (arena->cached != nullptr)) ? 1 : 0;
     }
 
@@ -6345,7 +6586,7 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
         return false;
     }
 
-    arena_state* arena = (arena_state*)acontext->gc_reserved_1;
+    arena_state* arena = arena_of (acontext);
     if (arena == nullptr)
     {
         arena = new (nothrow) arena_state();
@@ -6356,9 +6597,13 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
         }
         arena->owner = acontext;
         arena->os_thread = GCToOSInterface::GetCurrentThreadIdForLogging();
+#ifdef MULTIPLE_HEAPS
+        // Before the state is on the list, where a GC can see it.
+        arena->heap = arena_heap_for_enter (acontext);
+#endif //MULTIPLE_HEAPS
 
         // Registered once, for the life of the thread's allocation context.
-        enter_spin_lock_msl (&more_space_lock_soh);
+        arena_enter_list_lock();
         arena->prev_open = nullptr;
         arena->next_open = arena_open_list;
         if (arena_open_list != nullptr)
@@ -6366,9 +6611,15 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
             arena_open_list->prev_open = arena;
         }
         arena_open_list = arena;
-        leave_spin_lock (&more_space_lock_soh);
+        arena_leave_list_lock();
 
+#ifdef MULTIPLE_HEAPS
+        // The alloc heap moves into the state (see arena_state::alloc_heap).
+        arena->alloc_heap = acontext->gc_reserved_1;
+        acontext->gc_reserved_1 = (void*)((uintptr_t)arena | 1);
+#else
         acontext->gc_reserved_1 = arena;
+#endif //MULTIPLE_HEAPS
     }
     else if (arena->state != arena_closed)
     {
@@ -6416,11 +6667,19 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
         }
     }
 
-    enter_spin_lock_msl (&more_space_lock_soh);
+#ifdef MULTIPLE_HEAPS
+    // A scope that starts without a cached region takes its regions from the
+    // heap the thread allocates on now.
+    if (arena->cached == nullptr)
+    {
+        arena->heap = arena_heap_for_enter (acontext);
+    }
+#endif //MULTIPLE_HEAPS
+    gc_heap* hp = arena_lock_heap (arena);
 
     if (settings.pause_mode == pause_no_gc)
     {
-        leave_spin_lock (&more_space_lock_soh);
+        leave_spin_lock (&hp->more_space_lock_soh);
         arena_count (arena_cnt_inert_enters, 1);
         return false;
     }
@@ -6441,13 +6700,13 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
     }
     else if (size_hint > 0)
     {
-        region = arena_get_new_region (arena);
+        region = hp->arena_get_new_region (arena);
     }
 
     if ((region != nullptr) && (size_hint > 0))
     {
         size_t limit = arena_block_size (arena, region, size_hint);
-        if ((limit != 0) && grow_heap_segment (region, heap_segment_allocated (region) + limit))
+        if ((limit != 0) && hp->grow_heap_segment (region, heap_segment_allocated (region) + limit))
         {
             arena_hand_out_block (arena, acontext, region, limit);
         }
@@ -6455,7 +6714,7 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
     }
 
     arena_update_busy (arena);
-    leave_spin_lock (&more_space_lock_soh);
+    leave_spin_lock (&hp->more_space_lock_soh);
 
     arena_count (arena_cnt_scopes_opened, 1);
     return true;
@@ -6649,7 +6908,7 @@ void gc_heap::arena_update_busy (arena_state* arena)
 // Returns an arena_close_outcome.
 int gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
 {
-    arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+    arena_state* arena = arena_of (acontext);
     if ((arena == nullptr) || (arena->state == arena_closed))
     {
         return arena_close_none;
@@ -6701,21 +6960,27 @@ int gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
         ((arena->head == nullptr) || (heap_segment_next (arena->head) == nullptr)))
     {
         assert (!arena->diverting);
-        arena_reset_scope (arena, acontext);
+        arena_heap (arena)->arena_reset_scope (arena, acontext);
         arena->state = arena_closed;
         arena_update_busy (arena);
         arena_count (arena_cnt_scopes_closed, 1);
         // The scope is closed: whatever happens now cannot change how.
         if (arena_reset_budget_reached_p())
         {
+#ifdef MULTIPLE_HEAPS
+            // Server GC starts the GC without an allocation lock.
+            arena_heap (arena)->arena_pace_reset_budget();
+#else
             enter_spin_lock_msl (&more_space_lock_soh);
             arena_pace_reset_budget();
             leave_spin_lock (&more_space_lock_soh);
+#endif //MULTIPLE_HEAPS
         }
         return (empty_p ? arena_close_empty : arena_close_reset);
     }
 
-    enter_spin_lock_msl (&more_space_lock_soh);
+    gc_heap* hp = arena_lock_heap (arena);
+    bool locked_p = true;
 
     // A GC while this thread waited for the lock folds an escaped scope itself
     // (counted there, counter 46).
@@ -6734,7 +6999,18 @@ int gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
     {
         // The check and the fold (or reset) happen under one suspension, so no
         // reference can be stored between them.
+#ifdef MULTIPLE_HEAPS
+        // Server GC never holds an allocation lock while the EE is suspended
+        // (a heap count change decommissions the locks of retiring heaps).
+        // With the EE suspended no other thread touches the state's heap's
+        // allocator, and the state may have been re-homed meanwhile.
+        leave_spin_lock (&hp->more_space_lock_soh);
+        locked_p = false;
         arena_verify_suspend();
+        hp = arena->heap;
+#else
+        arena_verify_suspend();
+#endif //MULTIPLE_HEAPS
         // In counting mode a scope that broke the contract is folded instead
         // of reset, so that its objects stay valid. With safe reset, every
         // reference the oracle finds into a scope safe reset decided to reset
@@ -6744,17 +7020,32 @@ int gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
         arena_safe_check_p = arena_safe_reset_p && reuse_p;
         bool violated_p = arena_verify_suspended (arena, true, arena_safe_check_p);
         arena_safe_check_p = false;
-        folded_p = arena_exit_locked (arena, acontext, reuse_p && !violated_p);
+        folded_p = hp->arena_exit_locked (arena, acontext, reuse_p && !violated_p);
         arena_verify_restart();
     }
     else
     {
-        folded_p = arena_exit_locked (arena, acontext, reuse_p);
+        folded_p = hp->arena_exit_locked (arena, acontext, reuse_p);
     }
     arena_update_busy (arena);
 
     // After the oracle has restarted the EE, never under its suspension, and
     // after the scope was reset or folded (the GC cannot change which).
+#ifdef MULTIPLE_HEAPS
+    // Server GC drops the allocation lock around a GC; pacing runs without it.
+    if (locked_p)
+    {
+        leave_spin_lock (&hp->more_space_lock_soh);
+    }
+    if (folded_p)
+    {
+        hp->arena_pace_gen0();
+    }
+    else
+    {
+        hp->arena_pace_reset_budget();
+    }
+#else
     if (folded_p)
     {
         arena_pace_gen0();
@@ -6765,6 +7056,7 @@ int gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
     }
 
     leave_spin_lock (&more_space_lock_soh);
+#endif //MULTIPLE_HEAPS
 
     arena_count (arena_cnt_scopes_closed, 1);
     return (empty_p ? arena_close_empty : (folded_p ? arena_close_folded : arena_close_reset));
@@ -6780,7 +7072,7 @@ int gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
 // the scope (no check is needed).
 size_t gc_heap::arena_get_close_ranges (alloc_context* acontext, uint8_t** ranges, size_t max_ranges)
 {
-    arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+    arena_state* arena = arena_of (acontext);
     if (!arena_safe_reset_p || !arena_safe_p || !arena_safe_reset_covered_p ||
         (arena == nullptr) || (arena->state != arena_active))
     {
@@ -7056,6 +7348,9 @@ void gc_heap::arena_release_region (heap_segment* region)
         arena_set_escape_byte (region, GC_ARENA_ESC_NONE);
     }
     heap_segment_next (region) = nullptr;
+#ifdef MULTIPLE_HEAPS
+    assert (heap_segment_heap (region) == this);
+#endif //MULTIPLE_HEAPS
     return_free_region (region);
 }
 
@@ -7063,7 +7358,7 @@ void gc_heap::arena_release_region (heap_segment* region)
 // thread, in cooperative mode). A scope still open is closed as by exit.
 void gc_heap::arena_thread_detach (alloc_context* acontext)
 {
-    arena_state* arena = (arena_state*)acontext->gc_reserved_1;
+    arena_state* arena = arena_of (acontext);
     if (arena == nullptr)
     {
         return;
@@ -7082,35 +7377,77 @@ void gc_heap::arena_thread_detach (alloc_context* acontext)
     // charging anything, an arena quantum is trimmed (a hinted block is
     // charged by what it used and its unused part, which the EE counted),
     // and a gen0 quantum's unused part becomes a free object, as the EE's own
-    // fix of a dying thread's context would make it.
+    // fix of a dying thread's context would make it. Server GC: the arena
+    // quantum is in a region of the arena's heap, a gen0 quantum in a region
+    // of heap_of (alloc_ptr); a fix with for_gc_p FALSE only writes a free
+    // object into the quantum (no heap field changes), which is why the EE's
+    // own fix of a dying thread's context needs no lock either.
     if (acontext->alloc_ptr != 0)
     {
         if ((arena->state == arena_active) && arena_region_p (acontext->alloc_ptr))
         {
             assert (!arena->diverting);
-            if (!arena_retire_block (arena, acontext, true))
+            gc_heap* arena_hp = arena_heap (arena);
+            if (!arena_hp->arena_retire_block (arena, acontext, true))
             {
-                arena_trim_quantum (acontext->alloc_ptr, acontext->alloc_limit);
+                arena_hp->arena_trim_quantum (acontext->alloc_ptr, acontext->alloc_limit);
             }
         }
         else
         {
+#ifdef MULTIPLE_HEAPS
+            heap_of (acontext->alloc_ptr)->fix_allocation_context (acontext, FALSE, FALSE);
+#else
             fix_allocation_context (acontext, FALSE, FALSE);
+#endif //MULTIPLE_HEAPS
         }
         acontext->alloc_ptr = 0;
         acontext->alloc_limit = 0;
     }
 
+#ifdef MULTIPLE_HEAPS
+    // The parked gen0 quantum is in a region of whatever heap the thread last
+    // allocated on. Retire it under that heap's lock, before the arena heap's
+    // lock is taken (never two allocation locks at once). A GC while this
+    // thread waits retires it itself. (The thread's own context was retired
+    // above, before any wait.)
+    while ((arena->state == arena_active) && (arena->saved_alloc_ptr != 0))
+    {
+        assert (!arena->diverting && !arena_region_p (arena->saved_alloc_ptr));
+        gc_heap* saved_hp = heap_of (arena->saved_alloc_ptr);
+        if (saved_hp->enter_spin_lock_msl (&saved_hp->more_space_lock_soh) != msl_entered)
+        {
+            continue;
+        }
+        if ((arena->state == arena_active) && (arena->saved_alloc_ptr != 0) &&
+            (heap_of (arena->saved_alloc_ptr) == saved_hp))
+        {
+            alloc_context saved;
+            saved.init();
+            saved.alloc_ptr = arena->saved_alloc_ptr;
+            saved.alloc_limit = arena->saved_alloc_limit;
+            arena->saved_alloc_ptr = 0;
+            arena->saved_alloc_limit = 0;
+            saved_hp->fix_allocation_context (&saved, TRUE, FALSE);
+        }
+        leave_spin_lock (&saved_hp->more_space_lock_soh);
+    }
+#endif //MULTIPLE_HEAPS
+
     if (arena->state != arena_closed)
     {
         assert (!arena->diverting);
-        enter_spin_lock_msl (&more_space_lock_soh);
+        gc_heap* hp = arena_lock_heap (arena);
 
         if (arena->state == arena_active)
         {
             // The thread's context was retired above.
             assert (acontext->alloc_ptr == 0);
 
+#ifdef MULTIPLE_HEAPS
+            // Retired above.
+            assert (arena->saved_alloc_ptr == 0);
+#else
             // The parked gen0 quantum is invisible to the EE; retire it here.
             if (arena->saved_alloc_ptr != 0)
             {
@@ -7122,15 +7459,31 @@ void gc_heap::arena_thread_detach (alloc_context* acontext)
                 arena->saved_alloc_limit = 0;
                 fix_allocation_context (&saved, TRUE, FALSE);
             }
+#endif //MULTIPLE_HEAPS
         }
 
         // The context is empty now, so this only folds. A scope still open
         // when its thread dies is folded even in reuse mode.
-        arena_exit_locked (arena, acontext, false);
-        leave_spin_lock (&more_space_lock_soh);
+        hp->arena_exit_locked (arena, acontext, false);
+        leave_spin_lock (&hp->more_space_lock_soh);
         arena_count (arena_cnt_scopes_closed, 1);
     }
 
+#ifdef MULTIPLE_HEAPS
+    if (arena->cached != nullptr)
+    {
+        gc_heap* hp = arena_lock_heap (arena);
+        if (arena->cached != nullptr)
+        {
+            hp->arena_release_region (arena->cached);
+            arena->cached = nullptr;
+        }
+        leave_spin_lock (&hp->more_space_lock_soh);
+    }
+    arena_update_busy (arena);
+    assert (!arena->busy);
+    arena_enter_list_lock();
+#else
     enter_spin_lock_msl (&more_space_lock_soh);
     if (arena->cached != nullptr)
     {
@@ -7139,6 +7492,7 @@ void gc_heap::arena_thread_detach (alloc_context* acontext)
     }
     arena_update_busy (arena);
     assert (!arena->busy);
+#endif //MULTIPLE_HEAPS
     if (arena->prev_open != nullptr)
     {
         arena->prev_open->next_open = arena->next_open;
@@ -7152,9 +7506,15 @@ void gc_heap::arena_thread_detach (alloc_context* acontext)
     {
         arena->next_open->prev_open = arena->prev_open;
     }
+#ifdef MULTIPLE_HEAPS
+    arena_leave_list_lock();
+    // The alloc heap goes back to gc_reserved_1.
+    acontext->gc_reserved_1 = arena->alloc_heap;
+#else
     leave_spin_lock (&more_space_lock_soh);
 
     acontext->gc_reserved_1 = nullptr;
+#endif //MULTIPLE_HEAPS
     delete arena;
 }
 
@@ -7226,9 +7586,17 @@ bool gc_heap::arena_fix_thread_context (alloc_context* acontext, BOOL for_gc_p)
     }
 
     // Only the owner's context points into its arena's regions.
-    arena_state* arena = (arena_state*)acontext->gc_reserved_1;
+    arena_state* arena = arena_of (acontext);
     assert (arena != nullptr);
+#ifdef MULTIPLE_HEAPS
+    // Server GC: called (from GCHeap::FixAllocContext) only on the GC thread of
+    // the heap the context points into, which is the arena's heap.
+    gc_heap* hp = heap_of (acontext->alloc_ptr);
+    assert (hp == arena->heap);
+    hp->arena_fix_context (arena, acontext, for_gc_p, TRUE);
+#else
     arena_fix_context (arena, acontext, for_gc_p, TRUE);
+#endif //MULTIPLE_HEAPS
     return true;
 }
 
@@ -7244,6 +7612,14 @@ void gc_heap::arena_fix_saved_contexts (BOOL for_gc_p)
         {
             continue;
         }
+
+#ifdef MULTIPLE_HEAPS
+        // Every heap's GC thread fixes the quanta in its own regions.
+        if (heap_of (arena->saved_alloc_ptr) != this)
+        {
+            continue;
+        }
+#endif //MULTIPLE_HEAPS
 
         alloc_context saved;
         saved.init();
@@ -7261,7 +7637,11 @@ void gc_heap::arena_fix_saved_contexts (BOOL for_gc_p)
 
         // Retiring subtracted the unused bytes from saved.alloc_bytes; they
         // were counted against the owning thread when the quantum was handed out.
+#ifdef MULTIPLE_HEAPS
+        arena->pending_alloc_bytes += saved.alloc_bytes;
+#else
         arena->owner->alloc_bytes += saved.alloc_bytes;
+#endif //MULTIPLE_HEAPS
         arena->saved_alloc_ptr = saved.alloc_ptr;
         arena->saved_alloc_limit = saved.alloc_limit;
     }
@@ -7276,6 +7656,13 @@ void gc_heap::arena_repair_saved_contexts (BOOL repair_p)
         {
             continue;
         }
+
+#ifdef MULTIPLE_HEAPS
+        if (heap_of (arena->saved_alloc_ptr) != this)
+        {
+            continue;
+        }
+#endif //MULTIPLE_HEAPS
 
         alloc_context saved;
         saved.init();
@@ -7292,7 +7679,11 @@ void gc_heap::arena_repair_saved_contexts (BOOL repair_p)
             {
                 retire_allocation_context (&saved);
             }
+#ifdef MULTIPLE_HEAPS
+            arena->pending_alloc_bytes += saved.alloc_bytes;
+#else
             arena->owner->alloc_bytes += saved.alloc_bytes;
+#endif //MULTIPLE_HEAPS
             arena->saved_alloc_ptr = 0;
             arena->saved_alloc_limit = 0;
         }
@@ -7304,6 +7695,9 @@ void gc_heap::arena_repair_saved_contexts (BOOL repair_p)
 // test of an ephemeral GC skips it, but it is not threaded onto gen2.
 heap_segment* gc_heap::arena_get_new_region (arena_state* arena)
 {
+#ifdef MULTIPLE_HEAPS
+    assert (arena->heap == this);
+#endif //MULTIPLE_HEAPS
     heap_segment* region = get_free_region (max_generation);
     if (region == nullptr)
     {
@@ -7434,8 +7828,16 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
 
     // Under safe reset a fold needs no contract (see arena_state).
     bool verifying_p = arena_verify_close_p && !arena_safe_p;
+#ifdef MULTIPLE_HEAPS
+    bool locked_p = true;
+#endif //MULTIPLE_HEAPS
     if (verifying_p)
     {
+#ifdef MULTIPLE_HEAPS
+        // Never under an allocation lock in server GC (see arena_exit).
+        leave_spin_lock (&more_space_lock_soh);
+        locked_p = false;
+#endif //MULTIPLE_HEAPS
         // Waiting for the gc lock lets a GC run, which may fold the arena
         // itself (a blocking gen2 GC) and retire the parked quantum.
         arena_verify_suspend();
@@ -7445,7 +7847,7 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
     bool folded_p = (arena->state == arena_active);
     if (folded_p)
     {
-        size_t folded = arena_fold (arena, false);
+        size_t folded = arena_heap (arena)->arena_fold (arena, false);
         arena_count (arena_cnt_regions_folded_cap, (int64_t)folded);
         arena->state = arena_spilled;
     }
@@ -7462,12 +7864,23 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
 
     // After the oracle has restarted the EE. A GC here retires the context
     // just restored; the caller's retry then takes the normal gen0 path.
+#ifdef MULTIPLE_HEAPS
+    if (locked_p)
+    {
+        leave_spin_lock (&more_space_lock_soh);
+    }
+    if (folded_p)
+    {
+        arena_heap (arena)->arena_pace_gen0();
+    }
+#else
     if (folded_p)
     {
         arena_pace_gen0();
     }
 
     leave_spin_lock (&more_space_lock_soh);
+#endif //MULTIPLE_HEAPS
     return true;
 }
 
@@ -7493,6 +7906,10 @@ size_t gc_heap::arena_fold (arena_state* arena, bool during_gc_p)
         assert (heap_segment_mem (region) <= heap_segment_allocated (region));
         assert (heap_segment_allocated (region) <= heap_segment_committed (region));
         assert (!heap_segment_swept_in_plan (region));
+#ifdef MULTIPLE_HEAPS
+        // Folded into the gen0 list of the heap that owns the region.
+        assert (heap_segment_heap (region) == this);
+#endif //MULTIPLE_HEAPS
 
         // Generation 0 is published (heap_segment and region table) before the
         // arena flag is cleared. GCHeap::WhichGeneration and IsEphemeral run
@@ -7550,7 +7967,7 @@ size_t gc_heap::arena_fold (arena_state* arena, bool during_gc_p)
 // arena_fix_saved_contexts.
 arena_state* gc_heap::arena_begin_divert (alloc_context* acontext)
 {
-    arena_state* arena = (arena_state*)acontext->gc_reserved_1;
+    arena_state* arena = arena_of (acontext);
     if ((arena == nullptr) || (arena->state != arena_active) || arena->diverting)
     {
         return nullptr;
@@ -7603,15 +8020,26 @@ void gc_heap::arena_on_gc_start()
     bool full_gc_p = (settings.condemned_generation == max_generation);
     arena_left_in_place_p = false;
 
+#ifdef MULTIPLE_HEAPS
+    // One thread, in the joined section after every heap fixed its contexts.
+    arena_settle_alloc_bytes();
+#endif //MULTIPLE_HEAPS
+
     for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
     {
+#ifdef MULTIPLE_HEAPS
+        // Each heap's GC thread walks the open arenas of its heap, so every
+        // arena must be on a heap in service.
+        assert (arena->heap->heap_number < n_heaps);
+#endif //MULTIPLE_HEAPS
+
         // An idle cached region (reuse mode) is empty. A blocking gen2 GC
         // gives it back to the free list, and so does any GC when its thread
         // has not entered a scope since the previous GC.
         if ((arena->cached != nullptr) && (full_gc_p || !arena->entered_since_gc))
         {
             assert (heap_segment_allocated (arena->cached) == heap_segment_mem (arena->cached));
-            arena_release_region (arena->cached);
+            arena_heap (arena)->arena_release_region (arena->cached);
             arena->cached = nullptr;
             arena_update_busy (arena);
         }
@@ -7644,7 +8072,7 @@ void gc_heap::arena_on_gc_start()
                 arena_count (arena_cnt_safe_escaped_gc_folds, 1);
             }
 
-            size_t folded = arena_fold (arena, true);
+            size_t folded = arena_heap (arena)->arena_fold (arena, true);
             arena_count (arena_cnt_regions_folded_gc, (int64_t)folded);
             arena->state = arena_spilled;
         }
@@ -7691,9 +8119,35 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
             continue;
         }
 
+#ifdef MULTIPLE_HEAPS
+        // Every heap's GC thread runs the mark and relocate phases; each walks
+        // only the arenas of its own heap, so every slot is visited once.
+        if (arena->heap != this)
+        {
+            continue;
+        }
+#endif //MULTIPLE_HEAPS
+
+#ifdef _DEBUG
+        // No arena slot may be marked through, or relocated, twice in one GC
+        // (relocating an already relocated slot corrupts it).
+        size_t previous_gc_index = (size_t)Interlocked::ExchangePointer ((void**)&arena->walk_gc_index[relocating ? 1 : 0],
+                                                                          (void*)(size_t)settings.gc_index);
+        if (previous_gc_index == (size_t)settings.gc_index)
+        {
+            fprintf (stderr, "ARENA WALK TWICE: arena state %p walked twice by the %s phase of GC %zu\n",
+                (void*)arena, (relocating ? "relocate" : "mark"), (size_t)settings.gc_index);
+            fflush (stderr);
+            FATAL_GC_ERROR();
+        }
+#endif //_DEBUG
+
         for (heap_segment* region = arena->head; region != nullptr; region = heap_segment_next (region))
         {
             assert ((region->flags & heap_segment_flags_arena) != 0);
+#ifdef MULTIPLE_HEAPS
+            assert (heap_segment_heap (region) == this);
+#endif //MULTIPLE_HEAPS
             uint8_t* o = heap_segment_mem (region);
             uint8_t* end = heap_segment_allocated (region);
 
@@ -7707,7 +8161,7 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
                 {
                     uint8_t* class_obj = get_class_object (o);
                     mark_through_cards_helper (&class_obj, n_gen, cg_pointers_found, fn,
-                                               0, 0, condemned_gen, max_generation);
+                                               0, 0, condemned_gen, max_generation CARD_MARKING_STEALING_ARG(__this));
                 }
 #endif //COLLECTIBLE_CLASS
 
@@ -7716,7 +8170,7 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
                     go_through_object_nostart (method_table (o), o, s, poo,
                     {
                         mark_through_cards_helper (poo, n_gen, cg_pointers_found, fn,
-                                                   0, 0, condemned_gen, max_generation);
+                                                   0, 0, condemned_gen, max_generation CARD_MARKING_STEALING_ARG(__this));
                     });
                 }
 
@@ -7842,16 +8296,27 @@ void gc_heap::arena_check_contract (arena_state* arena)
         arena_verify_recorded = 0;
     }
 
-    for (int gen_number = 0; gen_number < total_generation_count; gen_number++)
+#ifdef MULTIPLE_HEAPS
+    // Every heap in service (a heap count change moves the regions of the
+    // retiring heaps to heaps in service).
+    for (int i = 0; i < n_heaps; i++)
     {
-        int align_const = get_alignment_constant (gen_number <= max_generation);
-        for (heap_segment* region = generation_start_segment (generation_of (gen_number));
-             region != nullptr;
-             region = heap_segment_next (region))
+        gc_heap* hp = g_heaps[i];
+#else
+    {
+        gc_heap* hp = __this;
+#endif //MULTIPLE_HEAPS
+        for (int gen_number = 0; gen_number < total_generation_count; gen_number++)
         {
-            if (!heap_segment_read_only_p (region))
+            int align_const = get_alignment_constant (gen_number <= max_generation);
+            for (heap_segment* region = generation_start_segment (hp->generation_of (gen_number));
+                 region != nullptr;
+                 region = heap_segment_next (region))
             {
-                arena_check_region_objects (region, align_const, arena);
+                if (!heap_segment_read_only_p (region))
+                {
+                    hp->arena_check_region_objects (region, align_const, arena);
+                }
             }
         }
     }
@@ -7865,7 +8330,7 @@ void gc_heap::arena_check_contract (arena_state* arena)
 
         for (heap_segment* region = other->head; region != nullptr; region = heap_segment_next (region))
         {
-            arena_check_region_objects (region, get_alignment_constant (TRUE), arena);
+            arena_heap (other)->arena_check_region_objects (region, get_alignment_constant (TRUE), arena);
         }
     }
 
@@ -7883,7 +8348,14 @@ void gc_heap::arena_check_contract (arena_state* arena)
 void gc_heap::arena_verify_suspend()
 {
     enter_spin_lock (&gc_lock);
+#ifdef MULTIPLE_HEAPS
+    for (int i = 0; i < n_heaps; i++)
+    {
+        g_heaps[i]->reset_gc_done();
+    }
+#else
     reset_gc_done();
+#endif //MULTIPLE_HEAPS
     gc_started = TRUE;
 
     bool cooperative_mode = enable_preemptive();
@@ -7908,7 +8380,15 @@ bool gc_heap::arena_verify_suspended (arena_state* arena, bool closing_p, bool c
     bool violated_p = false;
     if (arena->state == arena_active)
     {
+#ifdef MULTIPLE_HEAPS
+        // Each heap fixes the contexts and parked quanta in its own regions.
+        for (int i = 0; i < n_heaps; i++)
+        {
+            g_heaps[i]->fix_allocation_contexts (FALSE);
+        }
+#else
         fix_allocation_contexts (FALSE);
+#endif //MULTIPLE_HEAPS
         arena_check_contract (arena);
         // Attribution mode runs every check to find every reference.
         if (closing_p && arena_reuse_p && ((arena_verify_found == arena_violation_none) || arena_verify_attrib_p))
@@ -7918,7 +8398,14 @@ bool gc_heap::arena_verify_suspended (arena_state* arena, bool closing_p, bool c
             arena_check_strict (arena);
             arena_verify_check_thread = nullptr;
         }
+#ifdef MULTIPLE_HEAPS
+        for (int i = 0; i < n_heaps; i++)
+        {
+            g_heaps[i]->repair_allocation_contexts (TRUE);
+        }
+#else
         repair_allocation_contexts (TRUE);
+#endif //MULTIPLE_HEAPS
         violated_p = arena_count_violation();
         if (arena_verify_miss_p)
         {
@@ -8034,7 +8521,7 @@ int gc_heap::arena_take_escapes (gc_alloc_context* acontext, gc_arena_escape* es
         return -1;
     }
 
-    arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+    arena_state* arena = arena_of (acontext);
     if ((arena == nullptr) || (arena->escape_log == nullptr))
     {
         return 0;
@@ -8113,9 +8600,10 @@ void gc_heap::arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32
                                      (void*)ppObject, sc->pMD, flags);
                 return;
             }
-            fprintf (stderr, "ARENA SAFE RESET MISS stack: root %p of the closing thread %p (flags 0x%x%s%s) refers to %p in a scope the close check reset\n",
+            fprintf (stderr, "ARENA SAFE RESET MISS stack: root %p of the closing thread %p (flags 0x%x%s%s, home heap scan %d of %d) refers to %p in a scope the close check reset\n",
                 (void*)ppObject, (void*)sc->thread_under_crawl, flags,
-                ((flags & GC_CALL_INTERIOR) ? " interior" : ""), ((flags & GC_CALL_PINNED) ? " pinned" : ""), (void*)o);
+                ((flags & GC_CALL_INTERIOR) ? " interior" : ""), ((flags & GC_CALL_PINNED) ? " pinned" : ""),
+                sc->thread_number, sc->thread_count, (void*)o);
             fflush (stderr);
             FATAL_GC_ERROR();
         }
@@ -8125,10 +8613,11 @@ void gc_heap::arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32
                                  (void*)ppObject, sc->pMD, flags);
             return;
         }
-        fprintf (stderr, "%s: stack root of thread %p (flags 0x%x%s%s)\n",
+        fprintf (stderr, "%s: stack root of thread %p (flags 0x%x%s%s, home heap scan %d of %d)\n",
             (arena_safe_check_p ? "ARENA SAFE RESET MISS stack" : "ARENA CONTRACT VIOLATION"),
             (void*)sc->thread_under_crawl, flags,
-            ((flags & GC_CALL_INTERIOR) ? " interior" : ""), ((flags & GC_CALL_PINNED) ? " pinned" : ""));
+            ((flags & GC_CALL_INTERIOR) ? " interior" : ""), ((flags & GC_CALL_PINNED) ? " pinned" : ""),
+            sc->thread_number, sc->thread_count);
         arena_violation (arena_violation_stack, "stack slot", (void*)ppObject, o);
     }
 }
@@ -8180,13 +8669,31 @@ void gc_heap::arena_check_strict (arena_state* arena)
 
     // Stack roots (with thread statics and other EE roots the scan reports).
     // The closing thread is walked from its top frame like a thread doing a
-    // GC.Collect.
-    ScanContext sc;
-    sc.thread_number = 0;
-    sc.thread_count = 1;
-    sc.promotion = TRUE;
-    sc.concurrent = FALSE;
-    GCToEEInterface::GcScanRoots (&gc_heap::arena_check_stack_root, max_generation, max_generation, &sc);
+    // GC.Collect. The EE scans a thread only for the GC thread number of its
+    // home heap (GCHeap::IsThreadUsingAllocationContextHeap), so with server
+    // GC every heap number in service is scanned, as a GC's mark phase does.
+#ifdef MULTIPLE_HEAPS
+    int scan_count = n_heaps;
+    // A condemned generation below max_generation keeps the EE from also
+    // enumerating the statics' pinned holder arrays here, which server GC
+    // does only on its GC threads (SystemDomain::EnumAllStaticGCRefs asserts
+    // that). Workstation GC never enumerates them in GcScanRoots either: they
+    // are pinned-heap objects, and arena_check_contract walks them as heap
+    // objects. The condemned generation has no other use in GcScanRoots.
+    int scan_condemned = max_generation - 1;
+#else
+    int scan_count = 1;
+    int scan_condemned = max_generation;
+#endif //MULTIPLE_HEAPS
+    for (int scan_number = 0; scan_number < scan_count; scan_number++)
+    {
+        ScanContext sc;
+        sc.thread_number = scan_number;
+        sc.thread_count = scan_count;
+        sc.promotion = TRUE;
+        sc.concurrent = FALSE;
+        GCToEEInterface::GcScanRoots (&gc_heap::arena_check_stack_root, scan_condemned, max_generation, &sc);
+    }
 
     // Sync block indices (see BIT_SBLK_IS_HASH_OR_SYNCBLKINDEX and
     // BIT_SBLK_IS_HASHCODE in vm/syncblk.h): the sync block table refers to
@@ -8236,7 +8743,14 @@ void gc_heap::arena_verify_restart()
 {
     GCToEEInterface::RestartEE (TRUE);
     gc_started = FALSE;
+#ifdef MULTIPLE_HEAPS
+    for (int i = 0; i < n_heaps; i++)
+    {
+        g_heaps[i]->set_gc_done();
+    }
+#else
     set_gc_done();
+#endif //MULTIPLE_HEAPS
     leave_spin_lock (&gc_lock);
 }
 
@@ -8269,11 +8783,22 @@ void gc_heap::arena_pace_gen0()
 }
 
 // Starts the gen0 GC an ordinary gen0 allocation that found the budget
-// exhausted would start, the same way try_allocate_more_space does. Holding
-// more_space_lock_soh (workstation GC keeps it across the GC), in cooperative
-// mode, never under the oracle's suspension. Returns true if a GC ran.
+// exhausted would start. In cooperative mode, never under the oracle's
+// suspension. Returns true if a GC ran.
+// Workstation GC: holding more_space_lock_soh, which it keeps across the GC,
+// the same way try_allocate_more_space does.
+// Server GC: without any allocation lock. trigger_gc_for_alloc would drop it
+// around the GC anyway (and might not get the same heap's lock back), so the
+// GC is started directly. A GC also runs every other heap, as when any heap's
+// budget runs out.
 bool gc_heap::arena_trigger_gen0()
 {
+#ifdef MULTIPLE_HEAPS
+    dynamic_data* dd0_h0 = g_heaps[0]->dynamic_data_of (0);
+    size_t collection_count = dd_collection_count (dd0_h0);
+    vm_heap->GarbageCollectGeneration (0, reason_alloc_soh);
+    return (dd_collection_count (dd0_h0) != collection_count);
+#else
     dynamic_data* dd0 = dynamic_data_of (0);
     size_t collection_count = dd_collection_count (dd0);
     enter_msl_status msl_status = trigger_gc_for_alloc (0, reason_alloc_soh, &more_space_lock_soh, false, mt_try_budget);
@@ -8284,6 +8809,7 @@ bool gc_heap::arena_trigger_gen0()
     }
 
     return (dd_collection_count (dd0) != collection_count);
+#endif //MULTIPLE_HEAPS
 }
 
 // Reset budget (GCArenaResetGCBudget): true when the bytes of scope objects
@@ -8296,8 +8822,9 @@ bool gc_heap::arena_reset_budget_reached_p()
 }
 
 // Called on the closing thread in cooperative mode after a close that did not
-// fold (reset, or nothing to do), holding more_space_lock_soh and never while
-// arena_verify_suspend has the EE suspended. A reset charges nothing to the
+// fold (reset, or nothing to do), holding more_space_lock_soh (workstation GC;
+// server GC holds no allocation lock) and never while arena_verify_suspend has
+// the EE suspended. A reset charges nothing to the
 // gen0 budget (the memory is reused at once), so a thread whose scopes all
 // reset would never start a GC, and code that waits for one by allocating
 // garbage inside such scopes (GC/API/GC/GetGCMemoryInfo under
@@ -8307,6 +8834,15 @@ bool gc_heap::arena_reset_budget_reached_p()
 // part in the decision to reset or fold. Several threads may cross the budget
 // together; the first one's GC clears the count, so the others, re-reading it
 // under the lock, start none.
+// Server GC: the count and the budget are global, not per heap. A reset
+// charges no heap's budget, and every server GC collects every heap (and
+// clears the count in its joined section), so "bytes reset since the last
+// GC" is one process-wide figure, as in workstation GC. Threads that cross
+// the budget together each call GarbageCollectGeneration, which starts no
+// second GC for a caller that was waiting for gc_lock while the first one
+// ran; a thread that read the count just before another thread's GC cleared
+// it can still start one extra gen0 GC (there is no allocation lock to
+// re-read it under).
 void gc_heap::arena_pace_reset_budget()
 {
     if (!arena_reset_budget_reached_p() || (settings.pause_mode == pause_no_gc))
@@ -8378,6 +8914,13 @@ void gc_heap::arena_accumulate_committed_bytes (size_t& committed_bytes, size_t&
     {
         heap_segment* region = arena_quarantine[(arena_quarantine_first + i) % arena_quarantine_capacity].region;
         assert (heap_segment_next (region) == nullptr);
+#ifdef MULTIPLE_HEAPS
+        // Called for each heap: counts the quarantined regions this heap owns.
+        if (heap_segment_heap (region) != this)
+        {
+            continue;
+        }
+#endif //MULTIPLE_HEAPS
         accumulate_committed_bytes (region, committed_bytes, mark_array_committed_bytes);
     }
 
@@ -8388,6 +8931,13 @@ void gc_heap::arena_accumulate_committed_bytes (size_t& committed_bytes, size_t&
 
     for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
     {
+#ifdef MULTIPLE_HEAPS
+        // Called for each heap: counts the regions this heap owns.
+        if (arena->heap != this)
+        {
+            continue;
+        }
+#endif //MULTIPLE_HEAPS
         accumulate_committed_bytes (arena->head, committed_bytes, mark_array_committed_bytes);
         if (arena->cached != nullptr)
         {

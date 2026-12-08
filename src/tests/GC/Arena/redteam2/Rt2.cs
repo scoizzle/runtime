@@ -137,8 +137,7 @@ internal static class Harness
     public static void Init()
     {
         Active = Environment.GetEnvironmentVariable("DOTNET_GCArenaUnsafeNoBarrier") == "1" &&
-                 Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1" &&
-                 GCSettings.IsServerGC == false;
+                 Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1";
         Safe = Active &&
                Environment.GetEnvironmentVariable("DOTNET_GCArenaReuseAtClose") == "1" &&
                Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1";

@@ -1168,6 +1168,17 @@ bool gc_heap::change_heap_count (int new_n_heaps)
             }
         }
 
+#ifdef ARENA_SCOPES
+        // Arena regions are on no generation list: move the arena states of
+        // the heaps going idle (and their regions) to the heaps receiving
+        // those heaps' generations. The contexts and parked quanta were fixed
+        // above.
+        if (!init_only_p)
+        {
+            arena_rehome (new_n_heaps);
+        }
+#endif //ARENA_SCOPES
+
         // transfer the free regions from the heaps going idle
         for (int i = new_n_heaps; i < old_n_heaps; i++)
         {

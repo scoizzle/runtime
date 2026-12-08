@@ -111,7 +111,7 @@ internal static class Program
         Harness.Init();
         if (!Harness.Safe)
         {
-            Console.WriteLine("SKIP: needs DOTNET_GCArenaSafeReset=1, DOTNET_GCArenaReuseAtClose=1, DOTNET_GCArenaUnsafeNoBarrier=1 and workstation GC");
+            Console.WriteLine("SKIP: needs DOTNET_GCArenaSafeReset=1, DOTNET_GCArenaReuseAtClose=1, DOTNET_GCArenaUnsafeNoBarrier=1");
             return 100;
         }
 

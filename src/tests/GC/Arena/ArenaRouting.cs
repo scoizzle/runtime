@@ -94,6 +94,12 @@ internal static class Program
 
     private static long C(int id) => s_getCounter(id);
 
+    // The desired allocation budget of a generation, summed over the heaps
+    // (CoreLib's internal GC.GetGenerationBudget).
+    private static long GenerationBudget(int generation) =>
+        (long)typeof(GC).GetMethod("GetGenerationBudget", BindingFlags.NonPublic | BindingFlags.Static)
+            .Invoke(null, new object[] { generation });
+
     private static void Check(bool condition, string what)
     {
         if (!condition)
@@ -125,8 +131,7 @@ internal static class Program
 
         s_active =
             Environment.GetEnvironmentVariable("DOTNET_GCArenaUnsafeNoBarrier") == "1" &&
-            Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1" &&
-            !GCSettings.IsServerGC;
+            Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1";
 
         // This test checks fold-at-close semantics and keeps objects alive
         // after their scope exits on purpose, which the reuse-at-close
@@ -600,13 +605,23 @@ internal static class Program
                 $"GetTotalMemory inside the scope grew by {memoryIn - startMemory}, expected about {allocated}");
 
             // The folded bytes are charged to the gen0 budget, so ordinary
-            // allocation must trigger a gen0 GC almost immediately.
-            int ccExit = GC.CollectionCount(0);
-            while ((GC.CollectionCount(0) == ccExit) && (allocatedAfter < 64 * MB))
+            // allocation must trigger a gen0 GC almost immediately. When the
+            // fold exhausted the budget, the close itself started that GC
+            // (pacing, counter 14), so GCs are counted from before the exit.
+            long budget = GenerationBudget(0);
+            while ((GC.CollectionCount(0) == cc0In) && (allocatedAfter < 64 * MB))
             {
                 allocatedAfter += AllocGarbage(8 * 1024);
             }
-            Check(allocatedAfter <= 4 * MB, $"no gen0 GC within {allocatedAfter} bytes after exit");
+            // Server GC charges the fold to the budget of the heap that owns the
+            // scope's regions only; ordinary allocation is then balanced to the
+            // heaps with the most budget left, and the next GC comes when any
+            // heap runs out. A single thread can therefore allocate up to what
+            // is left of the total budget (every heap's desired gen0 budget,
+            // set by the full GC at the start, minus the fold).
+            long bound = GCSettings.IsServerGC ? Math.Max(0, budget - allocated) + (4 * MB) : 4 * MB;
+            Check(allocatedAfter <= bound,
+                $"no gen0 GC within {allocatedAfter} bytes after exit (bound {bound}, gen0 budget {budget}, folded {allocated}, paced {C(GcsPaced)})");
         }
         else
         {

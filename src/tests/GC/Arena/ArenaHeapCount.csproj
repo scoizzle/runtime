@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): Scopes under safe reset while server GC's dynamic
+       adaptation (DATAS) changes the heap count (re-homing of arena state, counter 15).
+       The arena switches are process-wide runtime configuration, so the test sets them
+       here (server non-concurrent GC: scopes run under server GC with background GC off). -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options (duration, threads, phase length) for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+    <CLRTestExecutionArguments>--seconds 30</CLRTestExecutionArguments>
+    <!-- Timed, multi-threaded load test that needs server GC with DATAS -->
+    <GCStressIncompatible>true</GCStressIncompatible>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaHeapCount.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaUnsafeNoBarrier" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaReuseAtClose" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaSafeReset" Value="1" />
+    <!-- The test opens its own scopes and checks counters around them: no auto scopes (GCArenaAutoScope) -->
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaAutoScope" Value="0" />
+  </ItemGroup>
+</Project>

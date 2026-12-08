@@ -19,7 +19,7 @@ Raw logs for every verified run are under `artifacts/arena/evidence/<date>-<what
 | Machine | AMD Ryzen 5 2600X, 6 cores / 12 threads, 23 GB, WSL2 (Linux 6.6.87.2) |
 | SDK | 12.0.100-alpha.1.26557.102 |
 | Builds | `./build.sh clr.runtime+clr.corelib -c Release\|Checked -arch x64 -ninja`; first full `clr` build 716 s, `libs` 368 s |
-| GC mode | Workstation, non-concurrent, regions. Reuse mode is inert under concurrent GC and unsupported under server GC |
+| GC mode | Workstation, non-concurrent, regions. Server GC with background GC off (`DOTNET_gcServer=1 DOTNET_gcConcurrent=0`) is supported from the second integration (section 8c; stage 1 of `server-gc-design.md`). Scopes are inert under concurrent (background) GC |
 | Timing rule | One timed run on the machine at a time (`artifacts/arena/with-build-lock.sh`); builds may overlap each other but never a timed run |
 | Size of change | `src/coreclr`: 37 files, +5,406 / −9. `src/tests`: 29 files, +16,105 |
 
@@ -39,9 +39,9 @@ All are off by default. With none set, no arena code path is taken.
 | `GCArenaEscapeTrace=1\|2\|4` | Print or count escaping stores |
 | `GCArenaForceGen0=1` | Every scope inert (all allocation stays in gen0) |
 | `GCArenaMaxSize`, `GCArenaQuantum`, `GCArenaPaceAtClose` | Cap, allocation quantum, gen0 pacing at close |
-| `GCArenaAutoScope=N` | Stress mode (needs U X S): every thread allocates inside scopes closed with the safe-reset decision every N slow-path allocations and at thread exit; `GCArenaAutoScopeLog=<path>` appends counters 60–63 per process. See `repo-suites-results.md` |
-| `GCArenaPoisonReset=1\|2`, `GCArenaPoisonQuarantine` | Detector for use after reset: the regions of a reset scope are poisoned (1) or also decommitted (2) and held in a quarantine of `GCArenaPoisonQuarantine` regions (default 4096) before reuse; a use reports `ARENA USE AFTER RESET` and aborts. Counters 64–65. See `stress-results.md` |
-| `GCArenaResetGCBudget` (default 1 GiB) | Reuse mode: once the bytes reset at close since the last GC reach this, the closing thread starts a gen0 GC (counter 66); 0 = reset bytes never start a GC. See `repo-suites-results.md` (F2) |
+| `GCArenaAutoScope=N` | Stress mode (needs U X S): every thread allocates inside scopes closed with the safe-reset decision every N slow-path allocations and at thread exit; `GCArenaAutoScopeLog=<path>` appends counters 60–63 per process. See `repo-suites-results.md`. Active under server GC too (section 8c) |
+| `GCArenaPoisonReset=1\|2`, `GCArenaPoisonQuarantine` | Detector for use after reset: the regions of a reset scope are poisoned (1) or also decommitted (2) and held in a quarantine of `GCArenaPoisonQuarantine` regions (default 4096) before reuse; a use reports `ARENA USE AFTER RESET` and aborts. Counters 64–65. See `stress-results.md`. Active under server GC too: one process-wide quarantine (section 8c) |
+| `GCArenaResetGCBudget` (default 1 GiB) | Reuse mode: once the bytes reset at close since the last GC reach this, the closing thread starts a gen0 GC (counter 66); 0 = reset bytes never start a GC. See `repo-suites-results.md` (F2). Under server GC the count is process-wide, not per heap (section 8c) |
 
 Shorthand used below: **U X** = `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1` (unsafe reuse); **U X S** adds `GCArenaSafeReset=1` (safe reset); **V1/V2/V3** = `GCArenaVerifyClose`.
 
@@ -59,8 +59,9 @@ All live in `src/tests/GC/Arena/`, are run with `corerun`, and exit 100 on succe
 | `ArenaCloseCheck` | Close-check half: the closing thread's own roots | 12: `clean keepalive out-param threadstatic exception opener-noopt opener-aggopt backoff threads site-cache site-threads site-tier` |
 | `ArenaMisuse` | Misuse of the API (exit without enter, nesting, exceptions and thread ends that skip the exit, wrong-thread exit, enters in finalizers, cctors, locks) and runtime features inside scopes; every kept object re-read after the close, 1,000 more scopes and a GC | 33 cases (`--list`) |
 | `ArenaRegex` | Regex inside reuse-mode scopes (its runner is created in the scope, not cached): results identical inside and outside scopes for every engine, threads mixing both, a kept `Match` folds its scope, match-only scopes reset | 4: `results threads kept reset` |
+| `ArenaHeapCount` | Server GC only (SV U X S): scopes open and close on 12 threads, some held open across GCs and some escaping, while DATAS grows and shrinks the heap count (arena state re-homed, counter 15); fails if the heap count never changed. `--seconds N` (repo test: 30) | 1 |
 
-Every test above also runs with scopes inactive, where only its data checks apply. Each is also a repo test: `<Name>.csproj` sets its arena switches (`CLRTestEnvironmentVariable`), so `src/tests/build.sh -tree:GC` builds it and `src/tests/run.sh` runs it like any other GC test.
+Every test above also runs with scopes inactive, where only its data checks apply, and every one but `ArenaHeapCount` (server GC only) runs under workstation and server GC with background GC off. Each is also a repo test: `<Name>.csproj` sets its arena switches (`CLRTestEnvironmentVariable`), so `src/tests/build.sh -tree:GC` builds it and `src/tests/run.sh` runs it like any other GC test.
 
 ## 4. Detectors
 
@@ -253,7 +254,7 @@ A code audit of the runtime and libraries for stores that carry a reference into
 | Poison and quarantine mode; GC stress, JIT stress and tiering matrix; misuse tests; repo GC tests on the current tree | `t3/arena-poison-stress` `1a03c373b82` | Reported: `stress-results.md`; merged into the integration branch (section 8b) |
 | Generative fuzzer with a shadow model; campaign of at least 2,500 seeds | `t3/arena-fuzz` | Running |
 | Repo GC and JIT suites (priority 0) on base, switches off, U X S, and under the auto-scope stress mode with and without the oracle | `t3/arena-repo-suites` | Reported: `repo-suites-results.md` (no difference from base with scopes unused; under auto-scope one design finding, one accounting bug fixed, one oracle-only accounting gap open, no miss) |
-| Server GC support, stage 1 (background GC off): oracle fixed for multiple heaps, arena tests and red-team suite under server GC, heap-count changes, repo GC tests, and scopes on server GC against stock server GC on heavy requests | `t3/arena-server-gc-stage1` | Running |
+| Server GC support, stage 1 (background GC off): oracle fixed for multiple heaps, arena tests and red-team suite under server GC, heap-count changes, repo GC tests, and scopes on server GC against stock server GC on heavy requests | `t3/arena-server-gc-stage1` `52f32a590b7` | Reported: `server-gc-stage1-results.md`; merged into the second integration branch (section 8c) |
 | Plan for arm64 and other architectures and operating systems, `docs/arch-support-plan.md` | `t3/arena-arch-plan` `9bcb35d2479` | Reported; five code citations spot-checked. Recommends an escape-check stub in front of the unchanged barrier (an estimated 40–60 lines of assembly per assembler syntax, no per-architecture C++), with eight x64 experiments to run before any port. Raises one open safety question: an interpreted caller's operand stack is not seen by the close check |
 | Design study: what server GC and background GC support would take (code reading only), `docs/server-gc-design.md` | `t3/arena-server-gc-study` `bb4016b8a01` | Reported; six of its code citations spot-checked by the integrator. Verdict: no fundamental obstacle; resetting a scope while a background GC is marking is the hardest part. It also found that the oracle scans only threads homed on heap 0, so it would under-report under server GC until fixed |
 
@@ -266,6 +267,27 @@ From `44f7417d967`, with `--no-ff` merges of `t3/arena-regex-scope-runner` (`4e3
 **The exit frame after the Regex branch.** `GC._ExitArenaScope` is now a managed wrapper around the QCall stub `_ExitArenaScopeCore`. `GCArenaCheckLog=4` shows the `InlinedCallFrame` in `_ExitArenaScopeCore` (18 words, no frame register) and, once the wrapper is rejitted with the stub inlined, in `_ExitArenaScope` itself (16 words). Each is a non-dynamic, non-collectible CoreLib method that holds an inlined P/Invoke, so the three shortcuts keep their argument: the scan still starts at that frame's call-site SP (the method saves all callee-saved registers and LSRA keeps no GC reference in one across the call; the wrapper, when not inlined, is an ordinary managed frame above the scan start); the site cache keys on the return address inside whichever method holds the frame, and each code version is its own key; the auto-scope close uses no conservative scan and no cache, only a precise walk from the top Frame, which is the same whatever method holds it.
 
 **F0** (test tree): the seven test programs are repo tests (section 3); `ArenaBench.csproj` is gone (the benchmark is compiled with `csc` as before); the `aspnet/` projects are left out of the GC tree by one line in `src/tests/Common/dirs.proj` and one in `src/tests/GC/GC.csproj`. **F2** (no GC while scopes reset): `GCArenaResetGCBudget`, default 1 GiB. **F4** (`GetTotalAllocatedBytes(precise)` going backwards): a dying thread's context was subtracted twice while its arena state waited for the allocation lock; it is now retired before the wait. Details and numbers: `repo-suites-results.md`.
+
+## 8c. Second integration branch `t3/arena-integration-2` (Reported)
+
+From `t3/arena-integration` `763e0c367a4`, with a `--no-ff` merge of `t3/arena-server-gc-stage1` (`52f32a590b7`; see `server-gc-stage1-results.md`). The features the first integration added after the server GC branch forked were written for one heap; each now works under server GC (background GC off). Workstation GC takes the same code paths as before the merge. A worker's own smoke runs; the full acceptance is the integrator's.
+
+| Feature | Under server GC |
+|---|---|
+| Reset budget (`GCArenaResetGCBudget`, counter 66) | **Process-wide**, not per heap: a reset charges no heap's budget, every server GC collects every heap, and the count is cleared at the start of every GC, so "bytes reset since the last GC" is one figure as in workstation GC. The closing thread starts the GC with no allocation lock held (the server branch's pacing rule): `arena_trigger_gen0` calls `GarbageCollectGeneration(0)` directly, also from the lock-free reset path. Threads crossing the budget together may start one extra gen0 GC (no lock to re-read the count under) |
+| Poison and quarantine (`GCArenaPoisonReset`) | **Active.** One process-wide quarantine ring, changed under a new `arena_quarantine_lock` (taken after the arena heap's allocation lock, or with the EE suspended by the oracle). A region is quarantined by its own heap's close; a region leaving the quarantine moves to the heap that evicts it (whose lock is held) and goes to that heap's free list, with its per-heap committed bytes moved in Debug builds. A heap count change re-homes quarantined regions of retiring heaps with the arena states. Each heap's committed-bytes accounting counts only the quarantined regions it owns. The fault report reads the ring without a lock, as before |
+| Auto-scope stress mode (`GCArenaAutoScope`) | **Active.** The EE opens and closes the scope from `Alloc` before the GC allocates, holding no allocation lock, so `arena_enter`'s heap choice and locking apply unchanged. While a scope is open the thread's gen0 slow path goes to the arena's heap without `balance_heaps`, so under this mode a thread's heap is chosen at each enter that has no cached region |
+| `GetTotalAllocatedBytes` fixes | The parked quantum's unused bytes (`GC_ARENA_PARKED_UNUSED_BYTES`) now read the state through the tagged `gc_reserved_1` (`arena_of`); before the fix the merge would have read the alloc heap as a state. The dying thread's context is retired before any lock wait, on the heap of its pointer (`fix_allocation_context` with `for_gc_p` false writes only a free object); then the server branch retires the parked quantum under its own heap's lock. The server branch's deferred `alloc_bytes` correction (`pending_alloc_bytes`) affects only the owner's per-thread count, not the totals these fixes correct |
+| `GC._InArenaScope`, managed enter and exit wrappers | No change: they read counter 0 of the calling thread's context and id −4 (`arena_reuse_p`), neither of which depends on the GC flavour |
+| Oracle | The server branch's per-heap root scan, every-heap contract walk and per-heap suspension are kept; the first integration changed only callers (poison, budget), not the oracle |
+
+**Ids after the merge** (no collision; the server branch added only counter 15):
+
+- Counters: 0 open on context, 1 scopes opened, 2 closed, 3–14 routing, accounting and pacing as before, **15 arena states re-homed by a heap count change (server GC)**, 30–36 size hint and reuse, 37–41 oracle violations, 42–59 safe reset, close check and trace, 60–63 auto-scope (opened, reset, folded, empty), 64–65 poison (quarantined, released), 66 GCs started by the reset budget; `arena_cnt_count` 67.
+- `GetArenaCounter` ids that are not counters: −1 uncharged hinted-block bytes, −2 safe reset in effect, −3 a parked quantum's unused bytes, −4 reuse mode in effect.
+- Close flags: 0x1 fold, 0x2 stack hit, 0x4 stack cleared, 0x8 root hit, 0x10 back-off skip, 0x20 site cache hit, 0x40 site cache fill, 0x80 auto scope.
+
+**Tests.** `ArenaHeapCount` is a repo test (`ArenaHeapCount.csproj`: SV U X S, `--seconds 30`). `ArenaRegex` and `redteam2` no longer treat server GC as inactive (the other programs were changed on the server branch).
 
 ## 8a. Ready to open the issue when
 
@@ -293,7 +315,7 @@ Source for the last two and for the list below: a survey of 30 merged community 
 
 ## 9. Not tested
 
-- Server GC and concurrent GC with scopes active (unsupported).
+- Concurrent (background) GC with scopes active (unsupported). Server GC with background GC off only in the stage-1 runs (`server-gc-stage1-results.md`) and the second integration's smoke runs (section 8c).
 - arm64 and Windows.
 - Precompiled (ReadyToRun) framework code: every run used an IL-only CoreLib.
 - GC stress, JIT stress, unoptimised code and forced on-stack replacement (in progress, section 8).

@@ -37,8 +37,7 @@ internal static class Program
     {
         bool expectActive =
             Environment.GetEnvironmentVariable("DOTNET_GCArenaUnsafeNoBarrier") == "1" &&
-            Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1" &&
-            !GCSettings.IsServerGC;
+            Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1";
 
         long openedBefore = s_getCounter(1);
         long closedBefore = s_getCounter(2);

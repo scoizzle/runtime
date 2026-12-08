@@ -123,14 +123,13 @@ internal static class Program
 
         bool active =
             Environment.GetEnvironmentVariable("DOTNET_GCArenaUnsafeNoBarrier") == "1" &&
-            Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1" &&
-            !GCSettings.IsServerGC;
+            Environment.GetEnvironmentVariable("DOTNET_GCArenaForceGen0") != "1";
         bool safe = active &&
             Environment.GetEnvironmentVariable("DOTNET_GCArenaReuseAtClose") == "1" &&
             Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1";
         if (!safe)
         {
-            Console.WriteLine("SKIP: needs DOTNET_GCArenaSafeReset=1, DOTNET_GCArenaReuseAtClose=1, DOTNET_GCArenaUnsafeNoBarrier=1 and workstation GC");
+            Console.WriteLine("SKIP: needs DOTNET_GCArenaSafeReset=1, DOTNET_GCArenaReuseAtClose=1, DOTNET_GCArenaUnsafeNoBarrier=1");
             return 100;
         }
 

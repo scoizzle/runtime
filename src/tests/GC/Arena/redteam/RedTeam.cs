@@ -269,10 +269,10 @@ internal static partial class Program
 
         bool safe = Environment.GetEnvironmentVariable("DOTNET_GCArenaUnsafeNoBarrier") == "1" &&
             Environment.GetEnvironmentVariable("DOTNET_GCArenaReuseAtClose") == "1" &&
-            Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1" && !GCSettings.IsServerGC;
+            Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1";
         if (!safe)
         {
-            Console.WriteLine("SKIP: needs U X S and workstation GC");
+            Console.WriteLine("SKIP: needs U X S");
             return 100;
         }
 
