@@ -42,12 +42,22 @@ if [[ $# -ge 4 ]]; then
     if [[ $4 == "--quick" ]]; then quick=1; else echo "run-escape-survey: unknown option $4" >&2; exit 2; fi
 fi
 
-LOCK_SCRIPT="${ARENA_LOCK_SCRIPT:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/run-unlocked.sh}"
+# The machine-wide lock: ARENA_LOCK_SCRIPT names a wrapper that runs its arguments
+# under the lock (default: artifacts/arena/with-build-lock.sh under the repo root,
+# if it exists); set it to the empty string, or leave the default absent, to run
+# without one.
+REPO_ROOT=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../../.." && pwd)
+LOCK_SCRIPT="${ARENA_LOCK_SCRIPT-$REPO_ROOT/artifacts/arena/with-build-lock.sh}"
+if [[ -n "$LOCK_SCRIPT" && ! -x "$LOCK_SCRIPT" ]]; then
+    [[ -n "${ARENA_LOCK_SCRIPT-}" ]] && { echo "$(basename "$0"): lock script $LOCK_SCRIPT not found" >&2; exit 2; }
+    LOCK_SCRIPT=""
+fi
+LOCK_CMD=()
+[[ -n "$LOCK_SCRIPT" ]] && LOCK_CMD=("$LOCK_SCRIPT")
 CELL_TIMEOUT="${ARENA_SURVEY_TIMEOUT:-3600}"
 
 [[ -x "$core_root/corerun" ]] || { echo "run-escape-survey: no corerun in $core_root" >&2; exit 2; }
 [[ -f "$dll" ]] || { echo "run-escape-survey: $dll not found" >&2; exit 2; }
-[[ -x "$LOCK_SCRIPT" ]] || { echo "run-escape-survey: lock script $LOCK_SCRIPT not found" >&2; exit 2; }
 command -v python3 > /dev/null || { echo "run-escape-survey: python3 is required" >&2; exit 2; }
 
 mkdir -p "$outdir"
@@ -68,7 +78,7 @@ run_cell() {
     start=$(date +%s)
     line=$(env DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 \
                DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaVerifyClose=3 \
-               "$LOCK_SCRIPT" timeout "$CELL_TIMEOUT" "$core_root/corerun" "$dll" --label "survey/$name" \
+               "${LOCK_CMD[@]}" timeout "$CELL_TIMEOUT" "$core_root/corerun" "$dll" --label "survey/$name" \
                --mode scope --threads "$threads" --iterations "$iterations" "$@" 2> "$err")
     rc=$?
     end=$(date +%s)

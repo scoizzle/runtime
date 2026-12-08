@@ -35,7 +35,18 @@
 
 set -euo pipefail
 
-LOCK_SCRIPT="${ARENA_LOCK_SCRIPT:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/run-unlocked.sh}"
+# The machine-wide lock: ARENA_LOCK_SCRIPT names a wrapper that runs its arguments
+# under the lock (default: artifacts/arena/with-build-lock.sh under the repo root,
+# if it exists); set it to the empty string, or leave the default absent, to run
+# without one.
+REPO_ROOT=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../../.." && pwd)
+LOCK_SCRIPT="${ARENA_LOCK_SCRIPT-$REPO_ROOT/artifacts/arena/with-build-lock.sh}"
+if [[ -n "$LOCK_SCRIPT" && ! -x "$LOCK_SCRIPT" ]]; then
+    [[ -n "${ARENA_LOCK_SCRIPT-}" ]] && { echo "$(basename "$0"): lock script $LOCK_SCRIPT not found" >&2; exit 2; }
+    LOCK_SCRIPT=""
+fi
+LOCK_CMD=()
+[[ -n "$LOCK_SCRIPT" ]] && LOCK_CMD=("$LOCK_SCRIPT")
 
 usage() {
     echo "usage: $0 <CORE_ROOT> <ArenaWork.dll> <out-dir> [--sections A,A2,B,C,D,E] [--reps N] [--quick]" >&2
@@ -65,7 +76,6 @@ done
 
 [[ -x "$core_root/corerun" ]] || { echo "run-work: no corerun in $core_root" >&2; exit 2; }
 [[ -f "$dll" ]] || { echo "run-work: $dll not found" >&2; exit 2; }
-[[ -x "$LOCK_SCRIPT" ]] || { echo "run-work: lock script $LOCK_SCRIPT not found" >&2; exit 2; }
 command -v python3 > /dev/null || { echo "run-work: python3 is required" >&2; exit 2; }
 
 has_section() { [[ ",$sections," == *",$1,"* ]]; }
@@ -130,7 +140,7 @@ run_one() {
     echo "== $label: ${cmd[*]:4}" >> "$log"
     local line rc
     set +e
-    line=$("$LOCK_SCRIPT" timeout 1800 "${cmd[@]}" 2>> "$log")
+    line=$("${LOCK_CMD[@]}" timeout 1800 "${cmd[@]}" 2>> "$log")
     rc=$?
     set -e
     if [[ $rc -ne 100 || "$line" != "{"*"}" ]]; then
@@ -160,7 +170,7 @@ verify_one() {
     echo "== contract $name/$body/t$threads: ${cmd[*]:4}" >> "$log"
     local line rc
     set +e
-    line=$("$LOCK_SCRIPT" timeout 3600 "${cmd[@]}" 2> "$err")
+    line=$("${LOCK_CMD[@]}" timeout 3600 "${cmd[@]}" 2> "$err")
     rc=$?
     set -e
     grep -v '^progress:' "$err" >> "$log" || true

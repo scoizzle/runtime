@@ -24,12 +24,23 @@
 # Writes <out-dir>/results.jsonl (one JSON line per run, with "config",
 # "shape" and "rep" added), <out-dir>/runs.log (stderr of every run) and
 # <out-dir>/table.md (also printed to stdout). Runs are sequential and the
-# whole script holds the machine-wide build/measurement lock.
+# whole script holds the machine-wide build/measurement lock, if there is one.
 
 set -euo pipefail
 
-LOCK_SCRIPT="${ARENA_LOCK_SCRIPT:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/run-unlocked.sh}"
-if [[ "${ARENA_LOCK_HELD:-}" != 1 ]]; then
+# The machine-wide lock: ARENA_LOCK_SCRIPT names a wrapper that runs its arguments
+# under the lock (default: artifacts/arena/with-build-lock.sh under the repo root,
+# if it exists); set it to the empty string, or leave the default absent, to run
+# without one.
+REPO_ROOT=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../../.." && pwd)
+LOCK_SCRIPT="${ARENA_LOCK_SCRIPT-$REPO_ROOT/artifacts/arena/with-build-lock.sh}"
+if [[ -n "$LOCK_SCRIPT" && ! -x "$LOCK_SCRIPT" ]]; then
+    [[ -n "${ARENA_LOCK_SCRIPT-}" ]] && { echo "$(basename "$0"): lock script $LOCK_SCRIPT not found" >&2; exit 2; }
+    LOCK_SCRIPT=""
+fi
+LOCK_CMD=()
+[[ -n "$LOCK_SCRIPT" ]] && LOCK_CMD=("$LOCK_SCRIPT")
+if [[ "${ARENA_LOCK_HELD:-}" != 1 && -n "$LOCK_SCRIPT" ]]; then
     export ARENA_LOCK_HELD=1
     echo "run-bench: waiting for the machine lock ($LOCK_SCRIPT)..." >&2
     exec "$LOCK_SCRIPT" bash "$(readlink -f "${BASH_SOURCE[0]}")" "$@"

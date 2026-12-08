@@ -113,6 +113,32 @@ internal static class Program
 
     private static long C(int id) => s_getCounter(id);
 
+    // --stress (GC stress, JIT stress, tiering modes): a GC inside a scope may
+    // spill it, and the JIT may keep more stack slots alive, so a clean close
+    // may fold and a keeping close may fold by another route than the check.
+    // Under --stress every "must reset" expectation (and the exact counts of
+    // which check folded) is relaxed; a close that keeps a reference must
+    // still never be reset, and every data check stays.
+    private static bool s_stress;
+    // --div <n>: divides the long loop counts (stress runs).
+    private static int s_div = 1;
+
+    private static int Scale(int n) => Math.Max(1, n / s_div);
+
+    private static void CheckReset(bool condition, string what)
+    {
+        if (!s_stress)
+        {
+            Check(condition, what);
+        }
+    }
+
+    // A close that kept a reference must fold: under --stress only "not reset".
+    private static void CheckFold(bool condition, bool notReset, string what)
+    {
+        Check(s_stress ? notReset : condition, what);
+    }
+
     private static void Check(bool condition, string what)
     {
         if (!condition)
@@ -129,6 +155,14 @@ internal static class Program
             if (args[i] == "--only" && i + 1 < args.Length)
             {
                 only = args[++i];
+            }
+            else if (args[i] == "--stress")
+            {
+                s_stress = true;
+            }
+            else if (args[i] == "--div" && i + 1 < args.Length)
+            {
+                s_div = Math.Max(1, int.Parse(args[++i]));
             }
             else
             {
@@ -342,13 +376,13 @@ internal static class Program
     // wrongly reset would be corrupted or freed.
     private static void Churn(long seed)
     {
-        for (int i = 0; i < 50; i++)
+        for (int i = 0; i < Scale(50); i++)
         {
             CleanScope(seed + i, 400);
         }
         GC.Collect();
         GC.Collect();
-        for (int i = 0; i < 10; i++)
+        for (int i = 0; i < Scale(10); i++)
         {
             CleanScope(seed + 100 + i, 400);
         }
@@ -394,8 +428,8 @@ internal static class Program
         }
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  clean: {d}");
-        Check(d.Reset == 20, $"20 clean scopes reset {d.Reset} times (counter 32); {d}");
-        Check(d.Folds == 0, $"clean scopes were folded by the check; {d}");
+        CheckReset(d.Reset == 20, $"20 clean scopes reset {d.Reset} times (counter 32); {d}");
+        CheckReset(d.Folds == 0, $"clean scopes were folded by the check; {d}");
     }
 
     // The scope object is returned, so it is live in the opener across the exit.
@@ -436,14 +470,15 @@ internal static class Program
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  keepalive: {d}");
         Check(intact == 1, "the kept scope object was corrupted after later scopes and a GC");
-        Check(d.Folds >= 1 && d.Hits >= 1, $"the scope with a live object was not folded by a stack hit; {d}");
+        // d includes the churn's clean scopes: under --stress only the data check above.
+        CheckReset(d.Folds >= 1 && d.Hits >= 1, $"the scope with a live object was not folded by a stack hit; {d}");
 
         before = Snapshot.Take();
         Node kept = KeepOpener(31, 4);
         var d2 = Snapshot.Take().Since(before);
         Churn(3100);
         Check(ChainIntact(kept, 31, 4), "the returned scope object was corrupted after later scopes and a GC");
-        Check(d2.Folds == 1 && d2.Reset == 0, $"returning a scope object did not fold; {d2}");
+        CheckFold(d2.Folds == 1 && d2.Reset == 0, d2.Reset == 0, $"returning a scope object did not fold; {d2}");
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
@@ -464,7 +499,7 @@ internal static class Program
         OutOpener(41, out Node kept);
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  out-param: {d}");
-        Check(d.Folds == 1 && d.Reset == 0 && d.Hits == 1, $"an object passed out through an out parameter did not fold by a stack hit; {d}");
+        CheckFold(d.Folds == 1 && d.Reset == 0 && d.Hits == 1, d.Reset == 0, $"an object passed out through an out parameter did not fold by a stack hit; {d}");
         Churn(4100);
         Check(ChainIntact(kept, 41, 3), "the out object was corrupted after later scopes and a GC");
     }
@@ -496,7 +531,7 @@ internal static class Program
         ThreadStaticOpener(51);
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  threadstatic: {d}");
-        Check(d.Folds == 1 && d.Reset == 0 && d.Roots == 1, $"the first thread static store in a scope did not fold by a root; {d}");
+        CheckFold(d.Folds == 1 && d.Reset == 0 && d.Roots == 1, d.Reset == 0, $"the first thread static store in a scope did not fold by a root; {d}");
         Churn(5100);
         Check(ChainIntact(TSLast.Value, 51, 3), "the thread static object was corrupted after later scopes and a GC");
         TSLast.Value = null;
@@ -547,7 +582,7 @@ internal static class Program
         Check(s_caught != null, "the exception was not caught");
         // Throwing stores the exception in the thread's last-thrown handle,
         // which escape tracking records; the scope folds either way.
-        Check(d.Folds + d.Escaped == 1 && d.Reset == 0, $"the scope with an exception in flight did not fold; {d}");
+        CheckFold(d.Folds + d.Escaped == 1 && d.Reset == 0, d.Reset == 0, $"the scope with an exception in flight did not fold; {d}");
         Churn(6100);
         Check(s_caught.Value == 61 && s_caught.Message == "scope exception" && ChainIntact(s_caught.Payload, 61, 2),
             "the exception object was corrupted after later scopes and a GC");
@@ -591,7 +626,7 @@ internal static class Program
         Check(NoOptOpener(71) == 143, "noopt opener result");
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  opener-noopt (dead local, NoOptimization): {(d.Folds == 1 ? "folded" : "reset")}; {d}");
-        Check(d.Folds == 1 && d.Reset == 0, $"an unoptimized opener with a dead scope local did not fold; {d}");
+        CheckFold(d.Folds == 1 && d.Reset == 0, d.Reset == 0, $"an unoptimized opener with a dead scope local did not fold; {d}");
         Churn(7100);
     }
 
@@ -602,7 +637,7 @@ internal static class Program
         Check(AggOptOpener(81) == 163, "aggopt opener result");
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  opener-aggopt (dead local, AggressiveOptimization): {(d.Folds == 1 ? "folded" : "reset")}; {d}");
-        Check(d.Folds == 0 && d.Reset == 1, $"an optimized opener with a dead scope local did not reset; {d}");
+        CheckReset(d.Folds == 0 && d.Reset == 1, $"an optimized opener with a dead scope local did not reset; {d}");
         Churn(8100);
     }
 
@@ -619,11 +654,11 @@ internal static class Program
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  backoff: {Rounds} closes that keep a reference: {d}");
         Check(d.Reset == 0, $"a close that kept a reference was reset; {d}");
-        Check(d.Folds == Rounds, $"not every close folded; {d}");
-        Check(d.Skipped > 0, $"the back-off never skipped the check (counter 51); {d}");
-        Check(d.Hits == Rounds - d.Skipped, $"the check ran on a skipped close; {d}");
+        CheckFold(d.Folds == Rounds, d.Reset == 0, $"not every close folded; {d}");
+        CheckReset(d.Skipped > 0, $"the back-off never skipped the check (counter 51); {d}");
+        CheckReset(d.Hits == Rounds - d.Skipped, $"the check ran on a skipped close; {d}");
         // 3 checked folds, then checks at 2, 4, 8, 16 closes apart.
-        Check(d.Hits <= 8, $"the check ran {d.Hits} times in {Rounds} closes; {d}");
+        CheckReset(d.Hits <= 8, $"the check ran {d.Hits} times in {Rounds} closes; {d}");
         Churn(9100);
         for (int i = 0; i < Rounds; i++)
         {
@@ -641,7 +676,7 @@ internal static class Program
     private static void TestThreads()
     {
         const int Threads = 4;
-        const int Scopes = 2000;
+        int Scopes = Scale(2000);
         var state = new ThreadsState();
         var threads = new Thread[Threads];
         long resetBefore = C(RegionsResetAtClose);
@@ -659,7 +694,7 @@ internal static class Program
         Console.WriteLine($"  threads: {Threads}x{Scopes} scopes, kept={state.Kept} reset={reset}");
         Check(state.Failures == 0, $"{state.Failures} failures; first: {state.FirstFailure}");
         Check(state.Kept > 0, "no scope kept a reference");
-        Check(reset > 0, "no scope was reset");
+        CheckReset(reset > 0, "no scope was reset");
     }
 
     private static void ThreadsBody(int id, int scopes, ThreadsState state)
@@ -672,7 +707,8 @@ internal static class Program
             for (int i = 0; i < scopes; i++)
             {
                 long seed = (id * 100000) + (i * 10);
-                if (rnd.Next(100) < 5)
+                // With few scopes (--div) the last one keeps if none did.
+                if ((rnd.Next(100) < 5) || ((i == scopes - 1) && (kept.Count == 0)))
                 {
                     kept.Add((KeepOpener(seed, 3), seed));
                 }
@@ -809,7 +845,7 @@ internal static class Program
 
     private static void TestSiteCache()
     {
-        const int Rounds = 200;
+        int Rounds = Scale(200);
         CleanScope(7, 100);
         long expected = SmearClean(11);
 
@@ -820,18 +856,18 @@ internal static class Program
         }
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  site-cache: {Rounds} clean closes with smeared stacks: {d}");
-        Check(d.Reset == Rounds && d.Folds == 0, $"clean closes did not all reset; {d}");
-        Check(d.Hits > 0, $"the smear left no stack hit at the exit (the test does not exercise the cache); {d}");
+        CheckReset(d.Reset == Rounds && d.Folds == 0, $"clean closes did not all reset; {d}");
+        CheckReset(d.Hits > 0, $"the smear left no stack hit at the exit (the test does not exercise the cache); {d}");
         if (s_siteCache)
         {
-            Check(d.Cached > 0, $"the site frame cache cleared no hit (counter 58); {d}");
-            Check(d.Fills <= 4, $"the site frame cache filled {d.Fills} times for one site on one thread; {d}");
+            CheckReset(d.Cached > 0, $"the site frame cache cleared no hit (counter 58); {d}");
+            CheckReset(d.Fills <= 4, $"the site frame cache filled {d.Fills} times for one site on one thread; {d}");
         }
         else
         {
             Check(d.Cached == 0 && d.Fills == 0, $"the site frame cache ran while switched off; {d}");
         }
-        Check(d.Cleared == d.Hits, $"a hit of a clean close was not cleared; {d}");
+        CheckReset(d.Cleared == d.Hits, $"a hit of a clean close was not cleared; {d}");
 
         // The cache is warm for the exit site: closes that keep a scope object
         // live across the same exit call must still fold, every time. A clean
@@ -856,11 +892,11 @@ internal static class Program
             var e = Snapshot.Take().Since(b);
             if ((i % 2) == 0)
             {
-                Check(e.Reset == 0 && e.Folds == 1, $"close {i} kept a scope object live across the exit but did not fold; {e}");
+                CheckFold(e.Reset == 0 && e.Folds == 1, e.Reset == 0, $"close {i} kept a scope object live across the exit but did not fold; {e}");
             }
             else
             {
-                Check(e.Reset == 1 && e.Folds == 0, $"clean close {i} did not reset; {e}");
+                CheckReset(e.Reset == 1 && e.Folds == 0, $"clean close {i} did not reset; {e}");
             }
         }
         d = Snapshot.Take().Since(before);
@@ -883,7 +919,7 @@ internal static class Program
     private static void TestSiteThreads()
     {
         const int Threads = 8;
-        const int Scopes = 1500;
+        int Scopes = Scale(1500);
         var state = new SiteState();
         var before = Snapshot.Take();
         var threads = new Thread[Threads];
@@ -900,11 +936,12 @@ internal static class Program
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  site-threads: {Threads}x{Scopes} closes from frames of different shapes and depths, kept={state.Kept}: {d}");
         Check(state.Failures == 0, $"{state.Failures} failures; first: {state.FirstFailure}");
-        Check(state.Kept > 0 && d.Reset > 0, $"no keeping or no resetting close; {d}");
+        Check(state.Kept > 0, $"no keeping close; {d}");
+        CheckReset(d.Reset > 0, $"no resetting close; {d}");
         Check(d.Reset <= state.Clean, $"more resets ({d.Reset}) than clean closes ({state.Clean}): a keeping close was reset; {d}");
         if (s_siteCache)
         {
-            Check(d.Cached > 0, $"the site frame cache cleared no hit (counter 58); {d}");
+            CheckReset(d.Cached > 0, $"the site frame cache cleared no hit (counter 58); {d}");
         }
     }
 
@@ -921,6 +958,11 @@ internal static class Program
                 long seed = 1000000 + (id * 100000) + (i * 10);
                 int depth = rnd.Next(0, 12);
                 int kind = rnd.Next(100);
+                // With few closes (--div) the last one keeps if none did.
+                if ((i == scopes - 1) && (kept.Count == 0))
+                {
+                    kind = 0;
+                }
                 if (kind < 4)
                 {
                     kept.Add((AtDepth(depth, () => SmearKeep(seed)), seed));
@@ -1010,7 +1052,7 @@ internal static class Program
             if (keep)
             {
                 keepCloses++;
-                if ((e.Folds + e.Escaped) != 1 || e.Reset != 0)
+                if ((!s_stress && ((e.Folds + e.Escaped) != 1)) || e.Reset != 0)
                 {
                     badKeeps++;
                 }
@@ -1032,7 +1074,7 @@ internal static class Program
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  site-tier: {i} closes over {sw.ElapsedMilliseconds} ms ({keepCloses} keeping): {d}");
         Check(badKeeps == 0, $"{badKeeps} closes that kept the chain were reset; {d}");
-        Check(d.Reset > 0, $"no clean close reset; {d}");
+        CheckReset(d.Reset > 0, $"no clean close reset; {d}");
         Churn(30000);
         for (int k = 0; k < kept.Count; k++)
         {
