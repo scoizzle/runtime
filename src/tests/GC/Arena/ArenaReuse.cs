@@ -126,6 +126,32 @@ internal static class Program
     // writing it inside a scope is allowed.
     private static bool s_lastEntered;
 
+    // --stress (GC stress, JIT stress, tiering modes): a scope may fold where
+    // a default run expects a reset (a GC inside it spills it, a stack slot
+    // the JIT keeps makes the close check fold). Only the "must reset"
+    // expectations (resets, cached regions, lock-free enters, regions
+    // acquired, no slow-path allocation, no GC) are relaxed; every "must
+    // fold" expectation, data check and safety check stays.
+    private static bool s_stress;
+    // --div <n>: divides the long loop counts (stress runs).
+    private static int s_div = 1;
+
+    private static int Scale(int n) => Math.Max(1, n / s_div);
+
+    // DOTNET_GCArenaPoisonReset (1 or 2): a reset quarantines the scope's
+    // region and caches a fresh one from the free list instead of reusing it,
+    // so expectations about what reusing the same region costs do not apply.
+    private static bool s_poison;
+
+    // A "must reset" expectation: relaxed under --stress.
+    private static void CheckReset(bool condition, string what)
+    {
+        if (!s_stress)
+        {
+            Check(condition, what);
+        }
+    }
+
     private static long C(int id) => s_getCounter(id);
 
     private static void PrintSafeCounters()
@@ -159,6 +185,14 @@ internal static class Program
             {
                 violate = args[++i];
             }
+            else if (args[i] == "--stress")
+            {
+                s_stress = true;
+            }
+            else if (args[i] == "--div" && i + 1 < args.Length)
+            {
+                s_div = Math.Max(1, int.Parse(args[++i]));
+            }
             else
             {
                 Console.WriteLine("FAIL: args: unknown argument " + args[i]);
@@ -172,6 +206,8 @@ internal static class Program
             !GCSettings.IsServerGC;
         s_reuse = s_active && Environment.GetEnvironmentVariable("DOTNET_GCArenaReuseAtClose") == "1";
         s_safe = s_reuse && Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1";
+        string poisonText = Environment.GetEnvironmentVariable("DOTNET_GCArenaPoisonReset");
+        s_poison = s_reuse && !string.IsNullOrEmpty(poisonText) && poisonText != "0";
         string verifyText = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose");
         s_verify = s_active && (verifyText == "1" || verifyText == "2" || verifyText == "3");
         s_countMode = s_active && (verifyText == "2" || verifyText == "3");
@@ -236,7 +272,12 @@ internal static class Program
             if (s_verify)
             {
                 s_test = "verify-close";
-                Check(C(VerifyChecks) > verifyChecksBefore, "counter 13 did not grow with GCArenaVerifyClose=" + verifyText);
+                // Under safe reset the oracle checks only closes that reset; under
+                // --stress a run may reset none (every scope spilled at a GC).
+                if (!(s_safe && s_stress))
+                {
+                    Check(C(VerifyChecks) > verifyChecksBefore, "counter 13 did not grow with GCArenaVerifyClose=" + verifyText);
+                }
             }
         }
         catch (TestFailure failure)
@@ -587,13 +628,13 @@ internal static class Program
             if (s_active)
             {
                 Check(C(SizedEnters) - c30 == 1, $"round {round}: counter 30 grew by {C(SizedEnters) - c30}");
-                Check(C(SlowPathAllocs) == c34, $"round {round}: counter 34 grew by {C(SlowPathAllocs) - c34} with a hint that covers the scope");
+                CheckReset(C(SlowPathAllocs) == c34, $"round {round}: counter 34 grew by {C(SlowPathAllocs) - c34} with a hint that covers the scope");
                 long acquired = C(RegionsAcquired) - c5;
                 long fromCache = C(LockFreeEnters) - c31;
-                Check(acquired + fromCache == 1, $"round {round}: {acquired} regions acquired and {fromCache} cached enters, expected one region in all");
+                CheckReset(acquired + fromCache == 1, $"round {round}: {acquired} regions acquired and {fromCache} cached enters, expected one region in all");
                 if (!s_reuse)
                 {
-                    Check(acquired == 1, $"round {round}: {acquired} regions acquired without reuse");
+                    CheckReset(acquired == 1, $"round {round}: {acquired} regions acquired without reuse");
                 }
             }
             else
@@ -608,7 +649,8 @@ internal static class Program
         // About 100 KB with a 16 KB hint, then about 10 MB (more than two
         // regions) with a 64 KB hint.
         long expectedGraph = Graph(4, GraphCount);
-        long expectedChain = Chain(5, 10_000);
+        int chainCount = Math.Max(100, Scale(10_000));
+        long expectedChain = Chain(5, chainCount);
         for (int round = 0; round < 3; round++)
         {
             long c34 = C(SlowPathAllocs);
@@ -616,16 +658,16 @@ internal static class Program
             Check(sum == expectedGraph, $"round {round}: graph checksum {sum} != {expectedGraph}");
             if (s_active)
             {
-                Check(C(SlowPathAllocs) > c34, $"round {round}: counter 34 did not grow beyond the hint");
+                CheckReset(C(SlowPathAllocs) > c34, $"round {round}: counter 34 did not grow beyond the hint");
             }
 
             long c5 = C(RegionsAcquired), c7 = C(RegionsFoldedCap);
-            sum = Scoped(64 * 1024, Body.Chain, 5, 10_000, null);
+            sum = Scoped(64 * 1024, Body.Chain, 5, chainCount, null);
             Check(sum == expectedChain, $"round {round}: chain checksum {sum} != {expectedChain}");
             if (s_active && (C(RegionsFoldedCap) == c7))
             {
                 // Not spilled at a small cap: the scope spans several regions.
-                Check(C(RegionsAcquired) - c5 >= 2, $"round {round}: a 10 MB scope acquired {C(RegionsAcquired) - c5} regions");
+                CheckReset(C(RegionsAcquired) - c5 >= 2, $"round {round}: a 10 MB scope acquired {C(RegionsAcquired) - c5} regions");
             }
 
             // The next scope on the thread still works.
@@ -651,7 +693,7 @@ internal static class Program
 
     private static void TestReuse()
     {
-        const int Scopes = 10_000;
+        int Scopes = Scale(10_000);
         long[] expected = new long[16];
         for (int k = 0; k < 16; k++)
         {
@@ -681,16 +723,16 @@ internal static class Program
         if (s_active)
         {
             Check(C(ScopesOpened) - c1 == Scopes && C(ScopesClosed) - c2 == Scopes, "counters 1/2 did not grow by the scope count");
-            Check(d34 == 0, $"counter 34 grew by {d34}");
+            CheckReset(d34 == 0, $"counter 34 grew by {d34}");
         }
         if (s_reuse)
         {
-            Check(d5 == 1, $"{d5} regions acquired for {Scopes} reused scopes, expected 1");
-            Check(d31 == Scopes - 1, $"counter 31 grew by {d31}, expected {Scopes - 1}");
-            Check(d32 == Scopes, $"counter 32 grew by {d32}, expected {Scopes}");
-            Check(d33 >= Scopes * 80_000L, $"counter 33 grew by only {d33}");
-            Check(d6 == 0, $"counter 6 grew by {d6} in reuse mode");
-            Check(cc0After == cc0, $"{cc0After - cc0} gen0 GCs during {Scopes} reused scopes");
+            CheckReset(d5 == 1, $"{d5} regions acquired for {Scopes} reused scopes, expected 1");
+            CheckReset(d31 == Scopes - 1, $"counter 31 grew by {d31}, expected {Scopes - 1}");
+            CheckReset(d32 == Scopes, $"counter 32 grew by {d32}, expected {Scopes}");
+            CheckReset(d33 >= Scopes * 80_000L, $"counter 33 grew by only {d33}");
+            CheckReset(d6 == 0, $"counter 6 grew by {d6} in reuse mode");
+            CheckReset(cc0After == cc0, $"{cc0After - cc0} gen0 GCs during {Scopes} reused scopes");
         }
         else if (s_active)
         {
@@ -732,7 +774,7 @@ internal static class Program
 
     private static void TestGcMidScope()
     {
-        const int Count = 4000;
+        int Count = Math.Max(50, Scale(4000));
         for (int round = 0; round < 3; round++)
         {
             nuint hint = (round == 1) ? 0 : (nuint)(256 * 1024);
@@ -741,7 +783,7 @@ internal static class Program
             Check(expected != long.MinValue, "unscoped run changed across GCs");
 
             pres = MakePres(16);   // fresh gen0 objects for the scope to refer to
-            long c8 = C(8);
+            long c8 = C(8), c32 = C(RegionsResetAtClose);
             long sum = Scoped(hint, Body.GcMid, 300 + round, Count, pres);
             Check(sum == expected, $"round {round}: checksum {sum} != {expected} (MinValue = changed across GCs in the scope)");
             for (int i = 0; i < pres.Length; i++)
@@ -750,7 +792,11 @@ internal static class Program
             }
             if (s_active)
             {
-                Check(C(8) > c8, $"round {round}: the gen2 GC in the scope did not fold it (counter 8)");
+                // Under GC stress every stress GC may be a blocking gen2 GC that
+                // spills the scope before its first allocation (0 regions folded,
+                // counter 8 unchanged): there the scope must still not be reset.
+                Check((C(8) > c8) || (s_stress && (C(RegionsResetAtClose) == c32)),
+                    $"round {round}: the gen2 GC in the scope did not fold it (counter 8)");
             }
 
             // Later scopes on the thread work.
@@ -772,7 +818,7 @@ internal static class Program
     private static void TestThreads()
     {
         const int Threads = 16;
-        int baseScopes = s_verify ? 60 : 400;
+        int baseScopes = Math.Max(2, (s_verify ? 60 : 400) / s_div) & ~1;
         long[] expected = new long[8];
         for (int k = 0; k < expected.Length; k++)
         {
@@ -814,7 +860,7 @@ internal static class Program
         Check(state.Scopes == expectedScopes, $"{state.Scopes} scopes ran, expected {expectedScopes}");
         if (s_reuse)
         {
-            Check(state.ExitedWithCache > 0, "no thread exited while holding a cached region");
+            CheckReset(state.ExitedWithCache > 0, "no thread exited while holding a cached region");
         }
 
         // The exited threads' arena state is gone; this thread still works.
@@ -881,15 +927,17 @@ internal static class Program
         long expectedGraph = Graph(12, GraphCount);
         for (int round = 0; round < 2; round++)
         {
-            long c7 = C(RegionsFoldedCap);
+            long c7 = C(RegionsFoldedCap), c8 = C(8);
             long sum = Scoped(128 * 1024, Body.Chain, 11, count, null);
             Check(sum == expectedChain, $"round {round}: chain checksum {sum} != {expectedChain}");
             if (s_active && spills)
             {
-                Check(C(RegionsFoldedCap) > c7, $"round {round}: a {count}-node scope did not spill at the cap {s_cap} (counter 7)");
+                // Under stress a GC may fold the scope before the cap does (counter 8).
+                bool folded = (C(RegionsFoldedCap) > c7) || (s_stress && (C(8) > c8));
+                Check(folded, $"round {round}: a {count}-node scope did not spill at the cap {s_cap} (counter 7)");
             }
 
-            for (int i = 0; i < 20; i++)
+            for (int i = 0; i < Scale(20); i++)
             {
                 long g = Scoped((i & 1) == 0 ? (nuint)(128 * 1024) : 0, Body.Graph, 12, GraphCount, null);
                 Check(g == expectedGraph, $"round {round}: scope {i} after the spill: checksum {g} != {expectedGraph}");
@@ -903,20 +951,23 @@ internal static class Program
         // scope spans regions; the reset keeps the first and releases the rest.
         // The next scopes (one spanning regions, one small) must see zeroed
         // memory everywhere.
-        long expectedFill = Fill(9, 5000);
+        // --div makes the scopes smaller than a region (single-region resets).
+        int fillCount = Math.Max(60, Scale(5000));
+        int zeroCount = Math.Max(60, Scale(4000));
+        long expectedFill = Fill(9, fillCount);
         foreach (nuint hint in new nuint[] { 128 * 1024, 0 })
         {
             for (int round = 0; round < 3; round++)
             {
                 long c5 = C(RegionsAcquired), c7 = C(RegionsFoldedCap);
-                long sum = Scoped(hint, Body.Fill, 9, 5000, null);
+                long sum = Scoped(hint, Body.Fill, 9, fillCount, null);
                 Check(sum == expectedFill, $"hint {hint} round {round}: fill checksum {sum} != {expectedFill}");
                 if (s_active && (C(RegionsFoldedCap) == c7))
                 {
-                    Check(C(RegionsAcquired) - c5 >= 1, $"hint {hint} round {round}: a 6.5 MB scope acquired {C(RegionsAcquired) - c5} regions");
+                    CheckReset(C(RegionsAcquired) - c5 >= 1, $"hint {hint} round {round}: a 6.5 MB scope acquired {C(RegionsAcquired) - c5} regions");
                 }
 
-                long bad = Scoped(hint, Body.CheckZero, 0, 4000, null);
+                long bad = Scoped(hint, Body.CheckZero, 0, zeroCount, null);
                 Check(bad == 0, $"hint {hint} round {round}: multi-region scope after a multi-region reset saw {bad} non-zero elements");
 
                 bad = Scoped(hint, Body.CheckZero, 0, 60, null);
@@ -990,7 +1041,7 @@ internal static class Program
         // region, an enter clears only what the earlier scopes dirtied.
         const nuint Hint = 4 * 1024 * 1024;
         const int Nodes = 85;   // about 10 KB
-        int scopes = s_reuse ? 1000 : 20;   // without reuse every scope takes (and commits) a fresh region
+        int scopes = Math.Max(2, s_reuse ? Scale(1000) : 20);   // without reuse every scope takes (and commits) a fresh region
         long expected = Graph(31, Nodes);
 
         long c30 = C(SizedEnters);
@@ -1014,9 +1065,9 @@ internal static class Program
         {
             Check(C(SizedEnters) - c30 == scopes, $"counter 30 grew by {C(SizedEnters) - c30}, expected {scopes}");
         }
-        if (s_reuse)
+        if (s_reuse && !s_poison)
         {
-            Check(maxCleared < 64 * 1024,
+            CheckReset(maxCleared < 64 * 1024,
                 $"an enter after the first cleared {maxCleared} bytes (counter 35; {totalCleared} over {scopes - 1} scopes)");
         }
     }
@@ -1029,6 +1080,11 @@ internal static class Program
         if (!s_reuse)
         {
             Check(C(CachedOnContext) == 0, "counter 36 is set without reuse");
+            return;
+        }
+        if (s_stress)
+        {
+            // Every check below is about the idle cached region.
             return;
         }
 
@@ -1112,7 +1168,8 @@ internal static class Program
         Check(bad == 0, $"{bad} clean scopes had a wrong checksum");
         Check(d37 == Escapes, $"counter 37 grew by {d37}, expected {Escapes}");
         Check(d38 == Escapes, $"counter 38 (heap) grew by {d38}, expected {Escapes}");
-        Check(d32 == Scopes - Escapes, $"counter 32 grew by {d32}, expected {Scopes - Escapes}");
+        CheckReset(d32 == Scopes - Escapes, $"counter 32 grew by {d32}, expected {Scopes - Escapes}");
+        Check(d32 <= Scopes - Escapes, $"counter 32 grew by {d32}, more than the {Scopes - Escapes} clean scopes");
 
         // The escaped objects were folded, not reset: they survive later
         // scopes on the thread and GCs of every generation.
@@ -1142,6 +1199,27 @@ internal static class Program
     // DOTNET_GCArenaVerifyClose=1 and reuse on, the GC must report the
     // violation when the scope closes and terminate the process; returning
     // from here is a failure.
+    //
+    // After the close each kind uses the escaped object: it reads it back
+    // (checking its contents) and writes it, through the same path it escaped
+    // by. With DOTNET_GCArenaPoisonReset=2 and an unsafe reset (no safe
+    // reset, no oracle) that use must die with ARENA USE AFTER RESET. A
+    // folded scope (safe reset) keeps the object valid, so the use must
+    // succeed and see the contents. The sync block kind keeps no reference
+    // the test can read: its use is a blocking GC, in which the runtime
+    // reads the object through the sync block table.
+
+    // False once a use after the close saw wrong contents.
+    private static bool s_useOk = true;
+
+    private static void UseCheck(bool ok, string what)
+    {
+        if (!ok)
+        {
+            s_useOk = false;
+            Console.WriteLine("USE FAIL: " + what);
+        }
+    }
 
     private static object s_staticSlot;
     private static nint s_handle;
@@ -1163,7 +1241,9 @@ internal static class Program
         bool entered = s_enterSized(64 * 1024);
         Node n = MakeNode(1);
         s_exit();
-        UseNode(n);
+        UseCheck(UseNode(n) == 1, "stack: the node read back wrong");
+        n.Value = 11;
+        UseCheck(UseNode(n) == 11, "stack: the node did not keep a write");
         return entered ? 1 : 0;
     }
 
@@ -1241,6 +1321,17 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static int RunViolation(string kind)
     {
+        int result = RunViolationCore(kind);
+        if (kind == "stack" || kind == "threadstatic" || kind == "exception")
+        {
+            Console.WriteLine("USED " + kind + " ok=" + (s_useOk ? "True" : "False"));
+        }
+        return result;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static int RunViolationCore(string kind)
+    {
         switch (kind)
         {
             case "stack":
@@ -1254,6 +1345,9 @@ internal static class Program
                     bool e = s_enterSized(64 * 1024);
                     ThreadStaticBody();
                     if (e) s_exit();
+                    // The thread static storage was allocated in the scope.
+                    t_slot = new Node { Value = 6 };
+                    UseCheck(t_slot is Node { Value: 6 }, "threadstatic: the slot read back wrong");
                     result = e ? 1 : 0;
                 });
                 t.Start();
@@ -1274,8 +1368,12 @@ internal static class Program
                         if (e) s_exit();
                     }
                 }
-                catch (InvalidOperationException)
+                catch (InvalidOperationException ex)
                 {
+                    // The exception object was allocated in the scope.
+                    UseCheck(ex.Message == "escapes the scope", "exception: the message read back wrong");
+                    ex.Source = "use after close";
+                    UseCheck(ex.Source == "use after close", "exception: the object did not keep a write");
                     return e ? 1 : 0;
                 }
             }
@@ -1295,7 +1393,64 @@ internal static class Program
                 return -2;
         }
         if (entered) s_exit();
+        UseAfterClose(kind);
         return entered ? 1 : 0;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void UseAfterClose(string kind)
+    {
+        switch (kind)
+        {
+            case "handle":
+            {
+                // Weak: null only if a GC ran and the (folded) object died.
+                object t = GCHandle.FromIntPtr(s_handle).Target;
+                if (t != null)
+                {
+                    Node n = (Node)t;
+                    UseCheck(n.Value == 2, "handle: the node read back wrong");
+                    n.Value = 20;
+                }
+                break;
+            }
+            case "static":
+            {
+                Node n = (Node)s_staticSlot;
+                UseCheck(n.Value == 3, "static: the node read back wrong");
+                n.Value = 30;
+                break;
+            }
+            case "syncblock":
+                GC.Collect();
+                break;
+            case "cctor":
+            {
+                Node n = LazyStatics.Instance;
+                UseCheck(n.Value == 77, "cctor: the static read back wrong");
+                n.Value = 78;
+                break;
+            }
+            case "lock":
+            {
+                int r = 0;
+                lock (s_lockTarget)
+                {
+                    r = 2;
+                }
+                UseCheck(r == 2, "lock: the lock did not run");
+                break;
+            }
+            case "arraypool":
+            {
+                byte[] a = ArrayPool<byte>.Shared.Rent(3000);
+                UseCheck(a.Length >= 3000, "arraypool: the rented array is too short");
+                a[0] = 7;
+                ArrayPool<byte>.Shared.Return(a);
+                break;
+            }
+        }
+        Console.WriteLine("USED " + kind + " ok=" + (s_useOk ? "True" : "False"));
     }
 
     private static int Violate(string kind)
@@ -1335,19 +1490,19 @@ internal static class Program
             long resets = C(RegionsResetAtClose) - resetsBefore;
             long closes = C(ScopesClosed) - closesBefore;
             long misses = C(CheckMisses) + C(SafeMisses) - missesBefore;
-            if ((r == 1) && (closes > 0) && (resets == 0) && (misses == 0))
+            if ((r == 1) && (closes > 0) && (resets == 0) && (misses == 0) && s_useOk)
             {
                 Console.WriteLine("FOLDED violate " + kind + " violations=" + (C(ViolatingCloses) - violationsBefore));
                 return 100;
             }
-            Console.WriteLine("FAIL: violate " + kind + ": safe reset did not fold (entered=" + r + ", closes=" + closes + ", resets=" + resets + ", misses=" + misses + ")");
+            Console.WriteLine("FAIL: violate " + kind + ": safe reset did not fold (entered=" + r + ", closes=" + closes + ", resets=" + resets + ", misses=" + misses + ", useOk=" + s_useOk + ")");
             return 1;
         }
         if (s_countMode && s_reuse && Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose") == "3")
         {
             // Attribution mode folds the violating scope instead of aborting.
             long d37 = C(ViolatingCloses) - violationsBefore;
-            if (d37 > 0)
+            if ((d37 > 0) && s_useOk)
             {
                 Console.WriteLine("FOLDED violate " + kind + " violations=" + d37);
                 return 100;

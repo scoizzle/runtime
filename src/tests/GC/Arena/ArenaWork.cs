@@ -1868,6 +1868,9 @@ internal static class Program
             if (a == "--cold") { o.Cold = true; continue; }
             if (a == "--fresh-seeds") { o.FreshSeeds = true; continue; }
             if (a == "--escape-stats") { o.EscapeStats = true; continue; }
+            // Accepted for the stress matrix (as in the other arena tests): this
+            // test has no "must reset" expectation to relax, only checksums.
+            if (a == "--stress") { continue; }
             string v = i + 1 < args.Length ? args[i + 1] : throw new ArgumentException("missing value for " + a);
             i++;
             switch (a)

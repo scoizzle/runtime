@@ -33,6 +33,12 @@ extern void FinalizeWeakReference(Object* obj);
 extern GCHeapHardLimitInfo g_gcHeapHardLimitInfo;
 extern bool g_gcHeapHardLimitInfoSpecified;
 
+#ifdef TARGET_UNIX
+// Defined by the PAL (pal/src/exception/signal.cpp): called by its SIGSEGV
+// handler with the fault address; true means "reported, abort".
+extern "C" bool (*g_arena_poison_fault_hook)(void* address);
+#endif // TARGET_UNIX
+
 #include <generatedumpflags.h>
 #include "gcrefmap.h"
 #include "arenaclosecheck.h"
@@ -1215,6 +1221,15 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
         // where StompWriteBarrierResize will not bash g_ephemeral_low when
         // called with the parameters (true, false), as it is above.
         stompWBCompleteActions |= ::StompWriteBarrierEphemeral(true);
+
+#ifdef TARGET_UNIX
+        // Arena poison mode (GCArenaPoisonReset): the PAL's SIGSEGV handler
+        // asks the GC whether a fault hit memory of a reset scope.
+        if (args->arena_poison_fault != nullptr)
+        {
+            g_arena_poison_fault_hook = args->arena_poison_fault;
+        }
+#endif // TARGET_UNIX
 
         if (args->arena_escape_table != nullptr)
         {

@@ -5889,6 +5889,267 @@ void gc_heap::arena_initialize()
     arena_verify_target = nullptr;
     arena_open_list = nullptr;
     memset (arena_counters, 0, sizeof (arena_counters));
+    arena_poison_initialize();
+}
+
+// GCArenaPoisonReset: a detector for use of memory after its scope was reset,
+// independent of the escape tracking and the close check it tests. At every
+// reset each region of the scope goes into a FIFO quarantine instead of being
+// cached or freed, so nothing reuses it until GCArenaPoisonQuarantine later
+// regions have followed it (fewer when the quarantine would hold more than
+// arena_quarantine_max_bytes committed, or the GC runs out of free regions).
+// Mode 1 fills the scope's objects (headers and method table words included)
+// with a poison word that points into a reserved, never committed range;
+// mode 2 instead decommits the region, so that any read or write faults at
+// the instruction that does it. The SIGSEGV handler asks arena_poison_fault
+// about the fault address and aborts with ARENA USE AFTER RESET when it is
+// either. To keep the cached-region behavior (lock-free enters) the reset
+// caches a fresh region from the free list, committed as far as the old one
+// was handed out.
+static const size_t arena_poison_span = 0x10000;
+
+void gc_heap::arena_poison_initialize()
+{
+    arena_poison_mode = 0;
+    arena_quarantine = nullptr;
+    arena_quarantine_capacity = 0;
+    arena_quarantine_first = 0;
+    arena_quarantine_count = 0;
+    arena_poison_seq = 0;
+    arena_quarantine_bytes = 0;
+    arena_poison_base = nullptr;
+
+    int64_t mode = GCConfig::GetGCArenaPoisonReset();
+    if (!arena_reuse_p || (mode <= 0))
+    {
+        return;
+    }
+
+    int64_t capacity = GCConfig::GetGCArenaPoisonQuarantine();
+    capacity = max ((int64_t)1, min (capacity, (int64_t)(1 << 20)));
+    arena_quarantine_entry* ring = new (nothrow) arena_quarantine_entry[(size_t)capacity];
+    uint8_t* base = (uint8_t*)GCToOSInterface::VirtualReserve ((size_t)capacity * arena_poison_span, arena_poison_span, 0);
+    if ((ring == nullptr) || (base == nullptr))
+    {
+        delete[] ring;
+        if (base != nullptr)
+        {
+            GCToOSInterface::VirtualRelease (base, (size_t)capacity * arena_poison_span);
+        }
+        fprintf (stderr, "ARENA POISON OFF: cannot allocate a quarantine of %lld regions\n", (long long)capacity);
+        fflush (stderr);
+        return;
+    }
+
+    memset (ring, 0, sizeof (arena_quarantine_entry) * (size_t)capacity);
+    arena_quarantine = ring;
+    arena_quarantine_capacity = (size_t)capacity;
+    arena_poison_base = base;
+    arena_poison_mode = (mode >= 2) ? 2 : 1;
+}
+
+// Quarantined regions may hold at most this many committed bytes (mode 1
+// keeps the poisoned objects committed); older entries leave early beyond it.
+static const size_t arena_quarantine_max_bytes = (size_t)2 * 1024 * 1024 * 1024;
+
+// Releases the oldest quarantined region to the free list. The caller holds
+// more_space_lock_soh (the EE may be suspended too, by the oracle).
+void gc_heap::arena_quarantine_evict_oldest()
+{
+    assert (arena_quarantine_count > 0);
+    arena_quarantine_entry* oldest = &arena_quarantine[arena_quarantine_first];
+    heap_segment* old_region = oldest->region;
+    bool usable_p = true;
+    if (oldest->raw_decommitted != 0)
+    {
+        // Mode 2: the first page, decommitted behind the GC's books.
+        usable_p = GCToOSInterface::VirtualCommit (oldest->start, oldest->raw_decommitted);
+    }
+    // Unpublished before the region can be reused.
+    VolatileStore (&oldest->region, (heap_segment*)nullptr);
+    assert (arena_quarantine_bytes >= oldest->bytes);
+    arena_quarantine_bytes -= oldest->bytes;
+    if (usable_p)
+    {
+        arena_release_region (old_region);
+        arena_count (arena_cnt_poison_released, 1);
+    }
+    else
+    {
+        // Leaked: it stays flagged arena on no list.
+        fprintf (stderr, "ARENA POISON: recommitting quarantined region %p failed; it is not reused\n", oldest->start);
+        fflush (stderr);
+    }
+    arena_quarantine_first = (arena_quarantine_first + 1) % arena_quarantine_capacity;
+    arena_quarantine_count--;
+}
+
+// Puts a region of a scope being reset into the quarantine, evicting the
+// oldest entries to the free list when the ring is full or holds too many
+// committed bytes. objects_end ends the scope's objects in the region. What
+// the scope did not use (mode 1), or everything (mode 2), is decommitted
+// through the GC's own path, so its books stay true; in mode 2 the first page,
+// which the GC keeps committed for a region, is decommitted behind its back
+// and recommitted when the region leaves the quarantine. The caller holds
+// more_space_lock_soh (the EE may be suspended too, by the oracle).
+void gc_heap::arena_quarantine_region (arena_state* arena, heap_segment* region, uint8_t* objects_end)
+{
+    assert (arena_poison_mode != 0);
+    assert ((region->flags & heap_segment_flags_arena) != 0);
+
+    if (arena_quarantine_count == arena_quarantine_capacity)
+    {
+        arena_quarantine_evict_oldest();
+    }
+
+    size_t slot = (arena_quarantine_first + arena_quarantine_count) % arena_quarantine_capacity;
+    uint8_t* start = get_region_start (region);
+    uint8_t* mem = heap_segment_mem (region);
+    objects_end = max (objects_end, mem);
+
+    if (arena_poison_mode == 1)
+    {
+        // From the first object's header to the end of the last object.
+        size_t word = (size_t)(arena_poison_base + (slot * arena_poison_span) + (arena_poison_span / 2));
+        for (size_t* p = (size_t*)(mem - plug_skew); p < (size_t*)objects_end; p++)
+        {
+            *p = word;
+        }
+        if (heap_segment_used (region) < objects_end)
+        {
+            heap_segment_used (region) = objects_end;
+        }
+    }
+
+    heap_segment_allocated (region) = mem;
+    heap_segment_next (region) = nullptr;
+    if (arena_safe_p)
+    {
+        arena_set_escape_byte (region, GC_ARENA_ESC_NONE);
+    }
+
+    size_t raw_decommitted = 0;
+    if (!never_decommit_p)
+    {
+        decommit_heap_segment_pages_worker (region, ((arena_poison_mode == 1) ? objects_end : mem));
+        if ((arena_poison_mode == 2) && (heap_segment_committed (region) > start))
+        {
+            raw_decommitted = (size_t)(heap_segment_committed (region) - start);
+            if (!GCToOSInterface::VirtualDecommit (start, raw_decommitted))
+            {
+                raw_decommitted = 0;
+            }
+        }
+    }
+
+    arena_quarantine_entry* entry = &arena_quarantine[slot];
+    entry->start = start;
+    entry->end = heap_segment_reserved (region);
+    entry->objects_end = objects_end;
+    entry->close_seq = arena_poison_seq;
+    entry->thread_close = arena->resets;
+    entry->os_thread = arena->os_thread;
+    entry->bytes = (size_t)(heap_segment_committed (region) - start);
+    entry->raw_decommitted = raw_decommitted;
+    VolatileStore (&entry->region, region);
+    arena_quarantine_count++;
+    arena_quarantine_bytes += entry->bytes;
+
+    while ((arena_quarantine_bytes > arena_quarantine_max_bytes) && (arena_quarantine_count > 1))
+    {
+        arena_quarantine_evict_oldest();
+    }
+
+    arena_count (arena_cnt_poison_quarantined, 1);
+}
+
+// Gives the arena a fresh idle cached region in place of the one just
+// quarantined, committed up to committed_size bytes from its start (as far as
+// the old one was handed out), so the thread's next scope enters it as it
+// would have entered the old one. more_space_lock_soh is held. Not counted as an acquired region.
+void gc_heap::arena_cache_fresh_region (arena_state* arena, size_t committed_size)
+{
+    assert (arena->cached == nullptr);
+    heap_segment* region = get_free_region (max_generation);
+    if ((region == nullptr) && (arena_quarantine_count > 1))
+    {
+        // Out of regions: the quarantine gives one back early.
+        arena_quarantine_evict_oldest();
+        region = get_free_region (max_generation);
+    }
+    if (region == nullptr)
+    {
+        return;
+    }
+
+    region->flags |= heap_segment_flags_arena;
+    heap_segment_next (region) = nullptr;
+    if (arena_safe_p)
+    {
+        arena_set_escape_byte (region, GC_ARENA_ESC_CLEAN);
+    }
+    size_t end_brick = brick_of (heap_segment_reserved (region) - 1);
+    for (size_t b = brick_of (heap_segment_mem (region)); b <= end_brick; b++)
+    {
+        set_brick (b, -1);
+    }
+
+    uint8_t* high = get_region_start (region) + committed_size;
+    if (high > heap_segment_committed (region))
+    {
+        grow_heap_segment (region, min (high, heap_segment_reserved (region)));
+    }
+    arena->cached = region;
+}
+
+// Runs in the SIGSEGV handler of any thread; reads the ring without a lock.
+bool gc_heap::arena_poison_fault (void* address)
+{
+    if ((arena_poison_mode == 0) || (arena_quarantine == nullptr))
+    {
+        return false;
+    }
+
+    uint8_t* a = (uint8_t*)address;
+    size_t capacity = arena_quarantine_capacity;
+    const char* how = nullptr;
+    size_t slot = 0;
+    arena_quarantine_entry* hit = nullptr;
+    if ((a >= arena_poison_base) && (a < (arena_poison_base + (capacity * arena_poison_span))))
+    {
+        slot = (size_t)(a - arena_poison_base) / arena_poison_span;
+        hit = &arena_quarantine[slot];
+        how = "a poison word of a reset scope was used as a pointer or method table";
+    }
+    else if ((a >= g_gc_lowest_address) && (a < g_gc_highest_address))
+    {
+        for (size_t i = 0; i < capacity; i++)
+        {
+            arena_quarantine_entry* e = &arena_quarantine[i];
+            if ((VolatileLoadWithoutBarrier (&e->region) != nullptr) && (a >= e->start) && (a < e->end))
+            {
+                slot = i;
+                hit = e;
+                how = "the address is in a quarantined region of a reset scope";
+                break;
+            }
+        }
+    }
+
+    if (hit == nullptr)
+    {
+        return false;
+    }
+
+    fprintf (stderr,
+        "ARENA USE AFTER RESET: address %p: %s. Region [%p, %p), objects up to %p, quarantine slot %zu of %zu%s, "
+        "reset by OS thread %llu at reset #%llu (that thread's reset #%llu); faulting OS thread %llu; poison mode %d\n",
+        address, how, hit->start, hit->end, hit->objects_end, slot, capacity,
+        ((hit->region == nullptr) ? " (since released)" : ""),
+        (unsigned long long)hit->os_thread, (unsigned long long)hit->close_seq, (unsigned long long)hit->thread_close,
+        (unsigned long long)GCToOSInterface::GetCurrentThreadIdForLogging(), arena_poison_mode);
+    fflush (stderr);
+    return true;
 }
 
 // Only valid for addresses inside the GC heap range. Arena regions are always
@@ -6091,6 +6352,7 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
             return false;
         }
         arena->owner = acontext;
+        arena->os_thread = GCToOSInterface::GetCurrentThreadIdForLogging();
 
         // Registered once, for the life of the thread's allocation context.
         enter_spin_lock_msl (&more_space_lock_soh);
@@ -6431,7 +6693,8 @@ int gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
 
     // Reuse mode, one region, no oracle: reset without any lock (the region
     // and the context belong to this thread; a GC cannot run meanwhile).
-    if (reuse_p && !arena_verify_close_p && (arena->state == arena_active) &&
+    // Poison mode quarantines the region, which needs the lock.
+    if (reuse_p && !arena_verify_close_p && (arena_poison_mode == 0) && (arena->state == arena_active) &&
         ((arena->head == nullptr) || (heap_segment_next (arena->head) == nullptr)))
     {
         assert (!arena->diverting);
@@ -6667,6 +6930,11 @@ void gc_heap::arena_reset_scope (arena_state* arena, alloc_context* acontext)
     }
 
     size_t reclaimed = 0;
+    if (arena_poison_mode != 0)
+    {
+        arena_poison_seq++;
+        arena->resets++;
+    }
     if (head != nullptr)
     {
         heap_segment* region = heap_segment_next (head);
@@ -6674,7 +6942,14 @@ void gc_heap::arena_reset_scope (arena_state* arena, alloc_context* acontext)
         {
             heap_segment* next_region = heap_segment_next (region);
             reclaimed += heap_segment_allocated (region) - heap_segment_mem (region);
-            arena_release_region (region);
+            if (arena_poison_mode != 0)
+            {
+                arena_quarantine_region (arena, region, heap_segment_allocated (region));
+            }
+            else
+            {
+                arena_release_region (region);
+            }
             region = next_region;
         }
         heap_segment_next (head) = nullptr;
@@ -6699,31 +6974,44 @@ void gc_heap::arena_reset_scope (arena_state* arena, alloc_context* acontext)
             }
         }
 
-        // Everything at or above heap_segment_used is zero. Below it, only the
-        // scope's objects [mem, objects_end) and whatever was dirty above the
-        // last quantum handed out ([handed_end - plug_skew, used): a region
-        // from the free list arrives dirty up to a high used) can be non-zero;
-        // every quantum was cleared when it was handed out. Clearing the
-        // second part once lets used drop to the end of the objects, so the
-        // next scopes clear only what the earlier ones dirtied.
-        uint8_t* zero_from = (handed_end != nullptr) ? (handed_end - plug_skew) : heap_segment_mem (head);
-        if (heap_segment_used (head) > zero_from)
-        {
-            memclr (zero_from, (size_t)(heap_segment_used (head) - zero_from));
-        }
-        heap_segment_used (head) = max (objects_end, heap_segment_mem (head));
-        heap_segment_allocated (head) = heap_segment_mem (head);
-
-        if (arena_safe_p)
+        if (arena_poison_mode != 0)
         {
             // Safe reset resets only a scope with no recorded escape.
-            assert (arena_escape_byte (head) == GC_ARENA_ESC_CLEAN);
-            arena_set_escape_byte (head, GC_ARENA_ESC_CLEAN);
+            assert (!arena_safe_p || (arena_escape_byte (head) == GC_ARENA_ESC_CLEAN));
+            size_t committed_size = (size_t)(handed_end - get_region_start (head));
+            arena_quarantine_region (arena, head, objects_end);
+            arena_cache_fresh_region (arena, committed_size);
+            arena_count (arena_cnt_regions_reset_close, 1);
+            arena_count (arena_cnt_bytes_reclaimed_close, (int64_t)reclaimed);
         }
+        else
+        {
+            // Everything at or above heap_segment_used is zero. Below it, only the
+            // scope's objects [mem, objects_end) and whatever was dirty above the
+            // last quantum handed out ([handed_end - plug_skew, used): a region
+            // from the free list arrives dirty up to a high used) can be non-zero;
+            // every quantum was cleared when it was handed out. Clearing the
+            // second part once lets used drop to the end of the objects, so the
+            // next scopes clear only what the earlier ones dirtied.
+            uint8_t* zero_from = (handed_end != nullptr) ? (handed_end - plug_skew) : heap_segment_mem (head);
+            if (heap_segment_used (head) > zero_from)
+            {
+                memclr (zero_from, (size_t)(heap_segment_used (head) - zero_from));
+            }
+            heap_segment_used (head) = max (objects_end, heap_segment_mem (head));
+            heap_segment_allocated (head) = heap_segment_mem (head);
 
-        arena->cached = head;
-        arena_count (arena_cnt_regions_reset_close, 1);
-        arena_count (arena_cnt_bytes_reclaimed_close, (int64_t)reclaimed);
+            if (arena_safe_p)
+            {
+                // Safe reset resets only a scope with no recorded escape.
+                assert (arena_escape_byte (head) == GC_ARENA_ESC_CLEAN);
+                arena_set_escape_byte (head, GC_ARENA_ESC_CLEAN);
+            }
+
+            arena->cached = head;
+            arena_count (arena_cnt_regions_reset_close, 1);
+            arena_count (arena_cnt_bytes_reclaimed_close, (int64_t)reclaimed);
+        }
     }
 
     arena->head = nullptr;
@@ -7990,6 +8278,15 @@ size_t gc_heap::arena_open_used_bytes()
 // so that committed-bytes verification still balances. EE suspended.
 void gc_heap::arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes)
 {
+    // Quarantined regions (GCArenaPoisonReset) keep their committed size in
+    // the books even when mode 2 has decommitted them.
+    for (size_t i = 0; i < arena_quarantine_count; i++)
+    {
+        heap_segment* region = arena_quarantine[(arena_quarantine_first + i) % arena_quarantine_capacity].region;
+        assert (heap_segment_next (region) == nullptr);
+        accumulate_committed_bytes (region, committed_bytes, mark_array_committed_bytes);
+    }
+
     if (!arena_any_busy_p())
     {
         return;

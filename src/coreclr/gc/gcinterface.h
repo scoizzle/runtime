@@ -127,6 +127,12 @@ struct WriteBarrierParameters
     // a scope); arena_escape_uncovered names the first such path.
     bool arena_escape_barrier_installed;
     const char* arena_escape_uncovered;
+
+    // Arena scope prototype (GCArenaPoisonReset). Used for WriteBarrierOp::Initialize only.
+    // Null unless poison mode is on. Otherwise the EE calls it from its SIGSEGV handler with
+    // the fault address: it returns true after printing ARENA USE AFTER RESET when the
+    // address is in memory of a reset scope that is still quarantined (the EE then aborts).
+    bool (*arena_poison_fault)(void* address);
 };
 
 // Values of the arena escape table (see WriteBarrierParameters::arena_escape_table).

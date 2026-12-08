@@ -1636,6 +1636,22 @@ struct arena_escape_log
     gc_arena_escape records[GC_ARENA_ESCAPES_MAX];
 };
 
+// GCArenaPoisonReset: a region of a reset scope held back from reuse (see
+// gc_heap::arena_quarantine_region). Entries live in a fixed ring and are
+// read without a lock by the fault report.
+struct arena_quarantine_entry
+{
+    heap_segment* region;
+    uint8_t* start;          // region start
+    uint8_t* end;            // region end (reserved)
+    uint8_t* objects_end;    // end of the poisoned objects
+    uint64_t close_seq;      // global number of the reset that quarantined it
+    uint64_t thread_close;   // the owner's own reset number
+    uint64_t os_thread;      // OS thread id of the owner
+    size_t bytes;            // committed bytes it holds (GC books)
+    size_t raw_decommitted;  // mode 2: bytes from start decommitted outside the GC's books
+};
+
 enum arena_scope_state : uint8_t
 {
     arena_closed = 0,
@@ -1678,6 +1694,10 @@ struct arena_state
     // GCArenaVerifyClose=3: escapes the oracle found in this thread's scopes
     // that the EE has not taken yet (allocated at the first one).
     arena_escape_log* escape_log;
+    // GCArenaPoisonReset: scopes of this thread reset so far, and the OS
+    // thread id of the owner (both only for the use-after-reset report).
+    uint64_t resets;
+    uint64_t os_thread;
 
     ~arena_state() { delete escape_log; }
 };
@@ -1763,7 +1783,11 @@ enum arena_counter_id
     arena_cnt_auto_reset = 61,
     arena_cnt_auto_folded = 62,
     arena_cnt_auto_empty = 63,
-    arena_cnt_count = 64
+    // GCArenaPoisonReset: regions of reset scopes put in quarantine, and
+    // regions that left it for the free list.
+    arena_cnt_poison_quarantined = 64,
+    arena_cnt_poison_released = 65,
+    arena_cnt_count = 66
 };
 
 // Outcome of gc_heap::arena_exit.
@@ -2752,8 +2776,10 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_verify_restart ();
     PER_HEAP_ISOLATED_METHOD void arena_pace_gen0 ();
     PER_HEAP_ISOLATED_METHOD size_t arena_open_used_bytes ();
-    // True when some arena state is not idle (see arena_busy_count).
-    PER_HEAP_ISOLATED_METHOD bool arena_any_busy_p () { return (arena_busy_count != 0); }
+    // True when some arena state is not idle (see arena_busy_count), or
+    // GCArenaPoisonReset holds regions in quarantine (whose committed bytes
+    // the committed-bytes verification must count).
+    PER_HEAP_ISOLATED_METHOD bool arena_any_busy_p () { return (arena_busy_count != 0) || (arena_quarantine_count != 0); }
     PER_HEAP_ISOLATED_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
     // Safe reset (GCArenaSafeReset, see arena_state).
     PER_HEAP_ISOLATED_METHOD bool arena_initialize_escape_table ();
@@ -2762,6 +2788,34 @@ private:
     PER_HEAP_ISOLATED_METHOD uint8_t arena_escape_byte (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD bool arena_escaped_p (arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_count_escape (heap_segment* region);
+    // GCArenaPoisonReset (detector for use after reset).
+    PER_HEAP_ISOLATED_METHOD void arena_poison_initialize ();
+    PER_HEAP_ISOLATED_METHOD void arena_quarantine_region (arena_state* arena, heap_segment* region, uint8_t* objects_end);
+    PER_HEAP_ISOLATED_METHOD void arena_quarantine_evict_oldest ();
+    PER_HEAP_ISOLATED_METHOD void arena_cache_fresh_region (arena_state* arena, size_t committed_size);
+public:
+    // The fault report: true (after printing ARENA USE AFTER RESET) when
+    // address lies in a quarantined region or is a poison word's target.
+    // Handed to the EE with the write barrier parameters; runs in the
+    // SIGSEGV handler.
+    static bool arena_poison_fault (void* address);
+    static bool arena_poison_enabled_p () { return (arena_poison_mode != 0); }
+private:
+
+    // GCArenaPoisonReset: 0 = off, 1 = poison and quarantine, 2 = also decommit.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY int arena_poison_mode;
+    // The quarantine ring (arena_quarantine_capacity entries; the oldest is at
+    // arena_quarantine_first). Changed under more_space_lock_soh.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY arena_quarantine_entry* arena_quarantine;
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_quarantine_capacity;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED size_t arena_quarantine_first;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED size_t arena_quarantine_count;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED uint64_t arena_poison_seq;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED size_t arena_quarantine_bytes;
+    // Reserved, never committed: arena_quarantine_capacity spans of
+    // arena_poison_span bytes. The poison word of ring slot i points into the
+    // middle of span i, so using it as a pointer faults and names the slot.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY uint8_t* arena_poison_base;
 
     // True if arena scopes can be opened (GCArenaUnsafeNoBarrier and not GCArenaForceGen0).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_enabled_p;
