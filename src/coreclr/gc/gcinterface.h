@@ -1140,6 +1140,10 @@ public:
 // GetArenaCounter id (not a counter): 1 if GCArenaSafeReset is in effect
 // (reuse at close is on and arena scopes are enabled), 0 otherwise.
 #define GC_ARENA_SAFE_RESET_ENABLED (-2)
+// GetArenaCounter id (not a counter), per context: 1 if the last scope closed
+// on the context was reset, 0 if it was folded (at close, at a GC or by a
+// spill). Read by the EE's enter back-off right after the exit.
+#define GC_ARENA_LAST_CLOSE_RESET (-3)
 
 // Flags of IGCHeap::ExitArenaScopeChecked.
 #define GC_ARENA_CLOSE_FOLD           0x1   // fold instead of resetting

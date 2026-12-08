@@ -719,12 +719,238 @@ extern "C" int QCALLTYPE GCInterface_EndNoGCRegion(QCallExceptionStatus* qcallEr
     return retVal;
 }
 
+// Enter back-off (DOTNET_GCArenaEnterBackoff, on by default; only while
+// GCArenaSafeReset is in effect). A scope that folds costs more than no scope
+// at all, so a call site whose scopes keep folding stops opening them: its
+// enters return false without calling the GC (the caller then skips the exit
+// and allocates in gen0 as usual), and every Kth enter opens a real scope as a
+// probe. Back-off only ever makes an enter inert; the decision to reset a
+// scope that is opened is the GC's and the close check's, unchanged.
+//
+// Site: the caller-supplied id of GCInterface_EnterArenaScopeAt (the enters
+// without one are never backed off). Per thread, a small table of sites:
+//   learning: the outcomes of the last W closes (a bit per close, 1 = fold).
+//     Once W are known and more than T% of them folded, the site goes inert.
+//   inert: K enters out of K are inert but the last, a probe. A probe that
+//     folds doubles K (up to the cap); one that resets makes the next enter a
+//     probe too, and R consecutive resetting probes end the back-off (the
+//     window starts empty).
+// Thread-local: no synchronization on any enter or exit, and each thread's
+// outcomes are its own; the price is that every thread learns a site on its
+// own (W folded scopes per thread and site, then one probe per K enters).
+namespace
+{
+    // Ids of the back-off counters, after the GC's (gc/gcpriv.h arena_counter_id).
+    const int ARENA_CNT_BACKOFF_INERT_ENTERS = 60;
+    const int ARENA_CNT_BACKOFF_PROBES = 61;
+    const int ARENA_CNT_BACKOFF_PROBE_RESETS = 62;
+    const int ARENA_CNT_BACKOFF_SITES = 63;
+
+    int64_t volatile s_arenaBackoffCounters[4];
+
+    void ArenaBackoffCount(int id, int64_t value)
+    {
+        LIMITED_METHOD_CONTRACT;
+        InterlockedExchangeAdd64(&s_arenaBackoffCounters[id - ARENA_CNT_BACKOFF_INERT_ENTERS], value);
+    }
+
+    struct ArenaBackoffConfig
+    {
+        uint32_t window;        // W, 1 to 64
+        uint32_t threshold;     // T, percent
+        uint32_t probe;         // initial K
+        uint32_t probeCap;      // largest K
+        uint32_t recover;       // R
+    };
+
+    // -1 unknown, 0 off, 1 on.
+    int s_arenaBackoff = -1;
+    ArenaBackoffConfig s_arenaBackoffConfig;
+
+    uint32_t ArenaBackoffSetting(LPCWSTR name, uint32_t defaultValue, uint32_t lo, uint32_t hi)
+    {
+        WRAPPER_NO_CONTRACT;
+        CLRConfig::ConfigDWORDInfo info = { name, defaultValue, CLRConfig::LookupOptions::ParseIntegerAsBase10 };
+        uint32_t value = (uint32_t)CLRConfig::GetConfigValue(info);
+        return min(max(value, lo), hi);
+    }
+
+    bool ArenaBackoffEnabled(gc_alloc_context* acontext)
+    {
+        WRAPPER_NO_CONTRACT;
+        int state = VolatileLoad(&s_arenaBackoff);
+        if (state < 0)
+        {
+            ArenaBackoffConfig* c = &s_arenaBackoffConfig;
+            c->window = ArenaBackoffSetting(W("GCArenaBackoffWindow"), 32, 1, 64);
+            c->threshold = ArenaBackoffSetting(W("GCArenaBackoffThreshold"), 50, 0, 99);
+            c->probe = ArenaBackoffSetting(W("GCArenaBackoffProbe"), 16, 2, 1u << 20);
+            c->probeCap = ArenaBackoffSetting(W("GCArenaBackoffProbeCap"), 1024, c->probe, 1u << 24);
+            c->recover = ArenaBackoffSetting(W("GCArenaBackoffRecover"), 4, 1, 1000);
+            static const CLRConfig::ConfigDWORDInfo info = { W("GCArenaEnterBackoff"), 1, CLRConfig::LookupOptions::Default };
+            state = ((CLRConfig::GetConfigValue(info) != 0) && ArenaCloseCheck::IsEnabled(acontext)) ? 1 : 0;
+            VolatileStore(&s_arenaBackoff, state);
+        }
+        return (state != 0);
+    }
+
+    struct ArenaEnterSite
+    {
+        INT_PTR key;            // the site id; 0 = empty
+        uint64_t history;       // learning: the last closes, newest in bit 0, 1 = folded
+        uint32_t count;         // learning: closes in history (up to W)
+        uint32_t interval;      // inert: K
+        uint32_t countdown;     // inert: enters until the next probe
+        uint32_t resets;        // inert: consecutive probes that reset
+        bool inert;
+    };
+
+    const unsigned ARENA_ENTER_SITE_BITS = 5;
+    const unsigned ARENA_ENTER_SITE_WAYS = 4;
+
+    PLATFORM_THREAD_LOCAL ArenaEnterSite t_arenaEnterSites[1 << ARENA_ENTER_SITE_BITS];
+    PLATFORM_THREAD_LOCAL uint8_t t_arenaEnterVictim;
+    // The scope this thread has open through an enter with a site id: the
+    // site (0 = none) and whether the scope is a probe.
+    PLATFORM_THREAD_LOCAL INT_PTR t_arenaOpenSite;
+    PLATFORM_THREAD_LOCAL bool t_arenaOpenProbe;
+
+    ArenaEnterSite* ArenaFindSite(INT_PTR key, bool add)
+    {
+        LIMITED_METHOD_CONTRACT;
+        const unsigned mask = (1u << ARENA_ENTER_SITE_BITS) - 1;
+        unsigned home = (unsigned)(((TADDR)key * (TADDR)0x9E3779B97F4A7C15ull) >> (64 - ARENA_ENTER_SITE_BITS));
+        ArenaEnterSite* empty = NULL;
+        for (unsigned i = 0; i < ARENA_ENTER_SITE_WAYS; i++)
+        {
+            ArenaEnterSite* s = &t_arenaEnterSites[(home + i) & mask];
+            if (s->key == key)
+            {
+                return s;
+            }
+            if ((s->key == 0) && (empty == NULL))
+            {
+                empty = s;
+            }
+        }
+        if (!add)
+        {
+            return NULL;
+        }
+        if (empty == NULL)
+        {
+            empty = &t_arenaEnterSites[(home + (t_arenaEnterVictim++ % ARENA_ENTER_SITE_WAYS)) & mask];
+            if (empty->inert)
+            {
+                ArenaBackoffCount(ARENA_CNT_BACKOFF_SITES, -1);
+            }
+        }
+        memset(empty, 0, sizeof(*empty));
+        empty->key = key;
+        return empty;
+    }
+
+    // Before the enter: false when this enter is inert. *probe is set when
+    // the site is backed off and this enter is its probe.
+    bool ArenaBackoffEnter(INT_PTR key, bool* probe)
+    {
+        LIMITED_METHOD_CONTRACT;
+        ArenaEnterSite* s = ArenaFindSite(key, true);
+        *probe = false;
+        if (!s->inert)
+        {
+            return true;
+        }
+        if (--s->countdown != 0)
+        {
+            ArenaBackoffCount(ARENA_CNT_BACKOFF_INERT_ENTERS, 1);
+            return false;
+        }
+        // The countdown restarts when the probe closes; a probe the GC made
+        // inert (a scope already open) probes again on the next enter.
+        s->countdown = 1;
+        *probe = true;
+        ArenaBackoffCount(ARENA_CNT_BACKOFF_PROBES, 1);
+        return true;
+    }
+
+    // After the exit of a scope a site opened: reset says whether the GC reset it.
+    void ArenaBackoffClosed(INT_PTR key, bool probe, bool reset)
+    {
+        LIMITED_METHOD_CONTRACT;
+        ArenaEnterSite* s = ArenaFindSite(key, false);
+        if (s == NULL)
+        {
+            return;     // evicted while open
+        }
+        const ArenaBackoffConfig* c = &s_arenaBackoffConfig;
+        if (s->inert)
+        {
+            if (!probe)
+            {
+                return;
+            }
+            if (reset)
+            {
+                ArenaBackoffCount(ARENA_CNT_BACKOFF_PROBE_RESETS, 1);
+                if (++s->resets >= c->recover)
+                {
+                    s->inert = false;
+                    s->history = 0;
+                    s->count = 0;
+                    ArenaBackoffCount(ARENA_CNT_BACKOFF_SITES, -1);
+                }
+                else
+                {
+                    s->countdown = 1;
+                }
+            }
+            else
+            {
+                s->resets = 0;
+                s->interval = min(s->interval * 2, c->probeCap);
+                s->countdown = s->interval;
+            }
+            return;
+        }
+
+        s->history = (s->history << 1) | (reset ? 0 : 1);
+        if (s->count < c->window)
+        {
+            s->count++;
+        }
+        if (s->count < c->window)
+        {
+            return;
+        }
+        uint64_t windowMask = (c->window == 64) ? ~(uint64_t)0 : (((uint64_t)1 << c->window) - 1);
+        uint32_t folds = 0;
+        for (uint64_t bits = s->history & windowMask; bits != 0; bits &= bits - 1)
+        {
+            folds++;
+        }
+        if ((uint64_t)folds * 100 > (uint64_t)c->threshold * c->window)
+        {
+            s->inert = true;
+            s->interval = c->probe;
+            s->countdown = c->probe;
+            s->resets = 0;
+            ArenaBackoffCount(ARENA_CNT_BACKOFF_SITES, 1);
+        }
+    }
+}
+
 extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcallError)
 {
-    return GCInterface_EnterArenaScopeSized(0, qcallError);
+    return GCInterface_EnterArenaScopeAt(0, 0, qcallError);
 }
 
 extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeSized(SIZE_T sizeHint, QCallExceptionStatus* qcallError)
+{
+    return GCInterface_EnterArenaScopeAt(sizeHint, 0, qcallError);
+}
+
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeAt(SIZE_T sizeHint, INT_PTR site, QCallExceptionStatus* qcallError)
 {
     QCALL_CONTRACT;
 
@@ -732,14 +958,27 @@ extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeSized(SIZE_T sizeHint, QCal
 
     BEGIN_QCALL;
 
-    GCX_COOP();
-
     ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
-    if (GCHeapUtilities::IsArenaScopeSupported())
+    bool backoff = (site != 0) && GCHeapUtilities::IsArenaScopeSupported() &&
+        ArenaBackoffEnabled(&pEEAllocContext->m_GCAllocContext);
+    bool probe = false;
+    // An inert enter returns without the switch to cooperative mode.
+    if (!backoff || ArenaBackoffEnter(site, &probe))
     {
-        retVal = GCHeapUtilities::GetGCHeap()->EnterArenaScope(&pEEAllocContext->m_GCAllocContext, (size_t)sizeHint) ? TRUE : FALSE;
+        GCX_COOP();
+
+        if (GCHeapUtilities::IsArenaScopeSupported())
+        {
+            retVal = GCHeapUtilities::GetGCHeap()->EnterArenaScope(&pEEAllocContext->m_GCAllocContext, (size_t)sizeHint) ? TRUE : FALSE;
+        }
+        pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+
+        if (retVal)
+        {
+            t_arenaOpenSite = backoff ? site : 0;
+            t_arenaOpenProbe = probe;
+        }
     }
-    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
 
     END_QCALL;
 
@@ -1234,9 +1473,20 @@ extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcall
         {
             // Safe reset: check this thread's roots and close (see arenaclosecheck.cpp).
             gc_alloc_context* pGCAllocContext = &pEEAllocContext->m_GCAllocContext;
-            if (!ArenaCloseCheck::IsEnabled(pGCAllocContext) || !ArenaCloseCheck::CheckAndExit(pGCAllocContext))
+            // Enter back-off: the site that opened the scope, if any (a probe
+            // always runs the close check, so that a site can come back).
+            INT_PTR openSite = t_arenaOpenSite;
+            bool openProbe = t_arenaOpenProbe;
+            t_arenaOpenSite = 0;
+            if (!ArenaCloseCheck::IsEnabled(pGCAllocContext) ||
+                !ArenaCloseCheck::CheckAndExit(pGCAllocContext, (TADDR)openSite, openProbe))
             {
                 GCHeapUtilities::GetGCHeap()->ExitArenaScope(pGCAllocContext);
+            }
+            if (openSite != 0)
+            {
+                bool reset = GCHeapUtilities::GetGCHeap()->GetArenaCounter(pGCAllocContext, GC_ARENA_LAST_CLOSE_RESET) != 0;
+                ArenaBackoffClosed(openSite, openProbe, reset);
             }
             if (!s_arenaEscapesOff)
             {
@@ -1300,7 +1550,11 @@ extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionSta
 
     GCX_COOP();
 
-    if (GCHeapUtilities::IsArenaScopeSupported())
+    if ((id >= ARENA_CNT_BACKOFF_INERT_ENTERS) && (id <= ARENA_CNT_BACKOFF_SITES))
+    {
+        retVal = InterlockedExchangeAdd64(&s_arenaBackoffCounters[id - ARENA_CNT_BACKOFF_INERT_ENTERS], 0);
+    }
+    else if (GCHeapUtilities::IsArenaScopeSupported())
     {
         ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
         retVal = GCHeapUtilities::GetGCHeap()->GetArenaCounter(&pEEAllocContext->m_GCAllocContext, id);

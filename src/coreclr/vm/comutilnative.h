@@ -193,6 +193,9 @@ extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcal
 
 extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeSized(SIZE_T sizeHint, QCallExceptionStatus* qcallError);
 
+// site: a caller-supplied id of the call site (0 = none) for the enter back-off.
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeAt(SIZE_T sizeHint, INT_PTR site, QCallExceptionStatus* qcallError);
+
 extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcallError);
 
 extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionStatus* qcallError);

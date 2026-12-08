@@ -111,6 +111,14 @@ namespace System
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static safe partial bool _EnterArenaScopeSized(nuint sizeHint);
 
+        // site: an id of the call site, chosen by the caller (0 = none). A site whose
+        // scopes keep folding is backed off: most of its enters return false without
+        // opening a scope (DOTNET_GCArenaEnterBackoff).
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_EnterArenaScopeAt")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static safe partial bool _EnterArenaScopeAt(nuint sizeHint, nint site);
+
         [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_ExitArenaScope")]
         internal static safe partial void _ExitArenaScope();

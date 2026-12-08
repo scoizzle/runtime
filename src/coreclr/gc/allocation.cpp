@@ -6035,6 +6035,12 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
         return arena_safe_reset_p ? 1 : 0;
     }
 
+    if (id == GC_ARENA_LAST_CLOSE_RESET)
+    {
+        arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
+        return ((arena != nullptr) && arena->last_close_reset) ? 1 : 0;
+    }
+
     if (id == arena_cnt_cached_on_context)
     {
         arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
@@ -6161,18 +6167,30 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
         region = arena_get_new_region (arena);
     }
 
+    size_t hand_out_limit = 0;
     if ((region != nullptr) && (size_hint > 0))
     {
         size_t limit = arena_block_size (arena, region, size_hint);
         if ((limit != 0) && grow_heap_segment (region, heap_segment_allocated (region) + limit))
         {
-            arena_hand_out_block (arena, acontext, region, limit);
+            hand_out_limit = limit;
         }
         // Otherwise the first allocation takes the slow path as without a hint.
     }
 
     arena_update_busy (arena);
     leave_spin_lock (&more_space_lock_soh);
+
+    // The block is handed out (and its dirty part cleared) after the lock is
+    // released, as the lock-free enter does and as adjust_limit_clr clears a
+    // gen0 quantum: the region is the scope's own and is committed, and no GC
+    // can start before this thread leaves cooperative mode. Clearing up to a
+    // whole hint under the lock serialized every thread whose last scope
+    // folded (a fold leaves no cached region, so its next enter comes here).
+    if (hand_out_limit != 0)
+    {
+        arena_hand_out_block (arena, acontext, region, hand_out_limit);
+    }
 
     arena_count (arena_cnt_scopes_opened, 1);
     return true;
@@ -6370,6 +6388,8 @@ void gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
     {
         return;
     }
+    // Set by arena_reset_scope; anything else folds.
+    arena->last_close_reset = false;
 
     // Reuse mode: reset the scope instead of folding it. Safe reset resets
     // only a scope with no recorded escape, only when every store path
@@ -6605,6 +6625,7 @@ void gc_heap::arena_reset_scope (arena_state* arena, alloc_context* acontext)
 {
     assert (arena->state == arena_active);
     assert (arena->cached == nullptr);
+    arena->last_close_reset = true;
 
     heap_segment* head = arena->head;
     // The end of the last quantum handed out in the head region, before the

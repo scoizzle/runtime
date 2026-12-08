@@ -51,10 +51,13 @@
 // that folds the scope meanwhile makes it moot.
 //
 // Per-site back-off: a site (the exit call's managed return address and stack
-// depth) whose close folded three times in a row stops running the check and
+// depth, and the enter back-off's site id when the enter passed one) whose close folded three times in a row stops running the check and
 // folds directly, retrying the check every 2^k-th close (k grows by one per
 // retry that folds again, up to ARENA_BACKOFF_MAX_SHIFT; a retry that resets
-// ends the back-off). Skipping the check only ever folds.
+// ends the back-off). Skipping the check only ever folds. A probe of the enter
+// back-off (vm/comutilnative.cpp) always runs the check: a site the enter
+// back-off probes only every Kth time would otherwise rarely line up with a
+// retry of this back-off and never come back.
 //
 // Site frame cache (DOTNET_GCArenaCheckSiteCache, on by default): on real
 // requests almost every close has a hit in the frame of the method that holds
@@ -919,7 +922,7 @@ namespace
     }
 }
 
-bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
+bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext, TADDR enterSite, bool force)
 {
     CONTRACTL
     {
@@ -954,7 +957,8 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
         TADDR scanStart = (TADDR)pICF->GetCallSiteSP();
         TADDR stackBase = (TADDR)pThread->GetCachedStackBase();
 
-        TADDR key = pICF->m_pCallerReturnAddress ^ ((stackBase - scanStart) * (TADDR)0x9E3779B97F4A7C15ull);
+        TADDR key = pICF->m_pCallerReturnAddress ^ ((stackBase - scanStart) * (TADDR)0x9E3779B97F4A7C15ull) ^
+            (enterSite * (TADDR)0xC2B2AE3D27D4EB4Full);
         ArenaSite* site = &t_arenaSites[(key * (TADDR)0x9E3779B97F4A7C15ull) >> (64 - ARENA_SITE_BITS)];
         if (site->key != key)
         {
@@ -964,7 +968,7 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
             site->shift = 0;
         }
 
-        if ((site->shift != 0) && (++site->closes < (1u << site->shift)))
+        if ((site->shift != 0) && (++site->closes < (1u << site->shift)) && !force)
         {
             flags = GC_ARENA_CLOSE_FOLD | GC_ARENA_CLOSE_SKIPPED;
         }
@@ -1062,7 +1066,7 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
 
 #else // TARGET_AMD64 && TARGET_LINUX
 
-bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
+bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext, TADDR enterSite, bool force)
 {
     LIMITED_METHOD_CONTRACT;
     return false;
