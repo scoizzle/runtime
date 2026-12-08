@@ -51,6 +51,7 @@
 #include "perfmap.h"
 
 #include "exinfo.h"
+#include "arenaclosecheck.h"
 
 #ifdef FEATURE_INTERPRETER
 #include "interpexec.h"
@@ -2728,6 +2729,14 @@ void Thread::CooperativeCleanup()
 
     // Clear any outstanding stale EH state that maybe still active on the thread.
     ExInfo::PopTrackers((void*)-1);
+
+    // Arena auto-scope stress mode (GCArenaAutoScope): close the thread's
+    // scope with the safe-reset decision before its roots go away.
+    if (GCHeapUtilities::IsGCHeapInitialized() &&
+        ArenaCloseCheck::IsAutoScopeEnabled(&t_runtime_thread_locals.alloc_context.m_GCAllocContext))
+    {
+        ArenaCloseCheck::AutoScopeClose(&t_runtime_thread_locals.alloc_context.m_GCAllocContext);
+    }
 
 #ifdef FEATURE_MULTITHREADING
     if (m_ThreadLocalDataPtr != NULL)

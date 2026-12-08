@@ -737,6 +737,12 @@ extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeSized(SIZE_T sizeHint, QCal
     ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
     if (GCHeapUtilities::IsArenaScopeSupported())
     {
+        // Auto-scope stress mode: the explicit scope replaces the thread's
+        // auto scope, which is closed first (see arenaclosecheck.cpp).
+        if (ArenaCloseCheck::IsAutoScopeEnabled(&pEEAllocContext->m_GCAllocContext))
+        {
+            ArenaCloseCheck::AutoScopeClose(&pEEAllocContext->m_GCAllocContext);
+        }
         retVal = GCHeapUtilities::GetGCHeap()->EnterArenaScope(&pEEAllocContext->m_GCAllocContext, (size_t)sizeHint) ? TRUE : FALSE;
     }
     pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());

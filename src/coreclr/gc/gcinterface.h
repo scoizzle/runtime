@@ -1134,6 +1134,10 @@ public:
     // *dropped to the escapes it could not keep. Returns -1 when attribution
     // is off (the caller need not call again).
     virtual int TakeArenaEscapes(gc_alloc_context* acontext, gc_arena_escape* escapes, int max_count, int* dropped) PURE_VIRTUAL
+    // Auto-scope stress mode (GCArenaAutoScope): EnterArenaScope with no hint,
+    // counted in counter 60. The EE closes such a scope with
+    // ExitArenaScopeChecked and GC_ARENA_CLOSE_AUTO.
+    virtual bool EnterArenaScopeAuto(gc_alloc_context* acontext) PURE_VIRTUAL
 };
 
 #define GC_ARENA_UNCHARGED_BYTES (-1)
@@ -1147,6 +1151,7 @@ public:
 #define GC_ARENA_CLOSE_STACK_CLEARED  0x4   // ... and the precise walk cleared every hit
 #define GC_ARENA_CLOSE_ROOT_HIT       0x8   // a root outside the stack frames refers into the scope
 #define GC_ARENA_CLOSE_SKIPPED        0x10  // the per-site back-off skipped the check
+#define GC_ARENA_CLOSE_AUTO           0x80  // an auto scope (GCArenaAutoScope): counted in counters 61 to 63
 
 // One reference into an arena scope that broke the contract, recorded by the
 // oracle in attribution mode (GCArenaVerifyClose=3) while the EE is

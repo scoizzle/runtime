@@ -30,6 +30,7 @@
 #include "eeprofinterfaces.inl"
 #include "frozenobjectheap.h"
 #include "cdacstress.h"
+#include "arenaclosecheck.h"
 
 #ifdef FEATURE_COMINTEROP
 #include "runtimecallablewrapper.h"
@@ -378,6 +379,13 @@ inline Object* Alloc(size_t size, GC_ALLOC_FLAGS flags)
     CheckObjectSize(size);
 
     ee_alloc_context *threadContext = GetThreadEEAllocContext();
+    // Arena auto-scope stress mode (GCArenaAutoScope): may close and reopen
+    // the thread's scope here, at a GC-safe point (see arenaclosecheck.cpp).
+    if (ArenaCloseCheck::IsAutoScopeEnabled(&threadContext->m_GCAllocContext))
+    {
+        ArenaCloseCheck::AutoScopeOnAlloc(&threadContext->m_GCAllocContext);
+        threadContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+    }
     CdacStress<cdac_on_alloc>::MaybeVerify();
     GCStress<gc_on_alloc>::MaybeTrigger(&threadContext->m_GCAllocContext);
     retVal = Alloc(threadContext, size, flags);
