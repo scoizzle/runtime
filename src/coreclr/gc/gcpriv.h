@@ -1716,6 +1716,10 @@ struct arena_state
     // The owning thread entered a scope since the last GC started. An idle
     // cached region of a thread that did not is released at GC start.
     bool entered_since_gc;
+    // The last scope closed on this context was reset (not folded, spilled
+    // or folded at a GC). Read by the EE's enter back-off right after the
+    // exit, through GetArenaCounter (GC_ARENA_LAST_CLOSE_RESET).
+    bool last_close_reset;
     // GCArenaVerifyClose=3: escapes the oracle found in this thread's scopes
     // that the EE has not taken yet (allocated at the first one).
     arena_escape_log* escape_log;
@@ -1818,6 +1822,9 @@ enum arena_counter_id
     // the last GC reached GCArenaResetGCBudget (arena_pace_reset_budget).
     arena_cnt_gcs_reset_budget = 66,
     arena_cnt_count = 67
+    // 67 to 70 are the EE's enter back-off counters (vm/comutilnative.cpp),
+    // read through the same GetArenaCounter QCall: enters it made inert,
+    // probes, probes that reset, sites (per thread) currently backed off.
 };
 
 // Outcome of gc_heap::arena_exit.

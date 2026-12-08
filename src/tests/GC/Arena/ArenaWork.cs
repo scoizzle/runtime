@@ -65,6 +65,10 @@ internal sealed class Options
     public BodyKind Body = BodyKind.Alloc;
     public bool Scope;
     public int ScopeSize;
+    // Site id passed to GC._EnterArenaScopeAt (enter back-off); 0 = the enters without a site.
+    public long Site = 1;
+    // Diagnostics: time the enter and exit calls of each iteration (--time-api).
+    public bool TimeApi;
     public int Threads = 1;
     public int Iterations = 10000;
     public int Warmup = 100;
@@ -1201,7 +1205,7 @@ internal static class ArenaApi
     private static void StubExit() { }
     private static long StubCounter(int id) => 0;
 
-    public static void Bind()
+    public static void Bind(long site)
     {
         const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
         MethodInfo enter = typeof(GC).GetMethod("_EnterArenaScope", flags);
@@ -1234,6 +1238,16 @@ internal static class ArenaApi
             Counter = StubCounter;
             Present = false;
         }
+        // Enters with a site id (enter back-off), when the runtime has them.
+        MethodInfo enterAt = typeof(GC).GetMethod("_EnterArenaScopeAt", flags);
+        if (Present && site != 0 && enterAt != null)
+        {
+            var at = (Func<nuint, nint, bool>)enterAt.CreateDelegate(typeof(Func<nuint, nint, bool>));
+            RuntimeHelpers.PrepareMethod(enterAt.MethodHandle);
+            nint id = (nint)site;
+            Enter = () => at(0, id);
+            EnterSized = sizeHint => at(sizeHint, id);
+        }
     }
 }
 
@@ -1248,6 +1262,8 @@ internal sealed class Run
     private readonly long[] _threadAllocated;
     private readonly long[][] _latTicks;      // [thread][iteration] wall ticks of the iteration
     private readonly bool[][] _gcHit;         // [thread][iteration] CollectionCount(0) changed across it
+    private readonly long[][] _enterTicks;    // --time-api: [thread][iteration] ticks in the enter call
+    private readonly long[][] _exitTicks;     // --time-api: [thread][iteration] ticks in the exit call
     private readonly string[] _failure;
     private readonly long[][] _phaseViolations;  // [thread][phase] counter 37 growth (survey loop)
     private readonly ManualResetEventSlim _start = new ManualResetEventSlim(false);
@@ -1264,6 +1280,8 @@ internal sealed class Run
         _threadAllocated = new long[o.Threads];
         _latTicks = new long[o.Threads][];
         _gcHit = new bool[o.Threads][];
+        _enterTicks = new long[o.Threads][];
+        _exitTicks = new long[o.Threads][];
         _failure = new string[o.Threads];
         _phaseViolations = new long[o.Threads][];
     }
@@ -1284,6 +1302,11 @@ internal sealed class Run
             // Recording arrays: allocated here, before measurement, outside any scope.
             _latTicks[t] = new long[_o.Iterations];
             _gcHit[t] = new bool[_o.Iterations];
+            if (_o.TimeApi)
+            {
+                _enterTicks[t] = new long[_o.Iterations];
+                _exitTicks[t] = new long[_o.Iterations];
+            }
 
             Interlocked.Increment(ref _ready);
             _start.Wait();
@@ -1335,6 +1358,8 @@ internal sealed class Run
         bool progress = _o.Progress;
         long[] lat = _latTicks[t];
         bool[] hit = _gcHit[t];
+        bool timeApi = _o.TimeApi;
+        long[] enterLat = _enterTicks[t], exitLat = _exitTicks[t];
         Func<bool> enter = ArenaApi.Enter;
         Func<nuint, bool> enterSized = ArenaApi.EnterSized;
         nuint scopeSize = (nuint)_o.ScopeSize;
@@ -1349,14 +1374,18 @@ internal sealed class Run
             int c0 = GC.CollectionCount(0);
             long t0 = Stopwatch.GetTimestamp();
             bool open = (scopeSize != 0) ? enterSized(scopeSize) : enter();
+            long te = timeApi ? Stopwatch.GetTimestamp() : 0;
+            long tx = 0;
             try
             {
                 sum = Bodies.Run(body, seed, k, rounds, st);
             }
             finally
             {
+                if (timeApi) tx = Stopwatch.GetTimestamp();
                 if (open) exit();
             }
+            if (timeApi) { enterLat[i] = te - t0; exitLat[i] = Stopwatch.GetTimestamp() - tx; }
             lat[i] = Stopwatch.GetTimestamp() - t0;
             hit[i] = GC.CollectionCount(0) != c0;
             if (open) entered++; else inert++;
@@ -1387,6 +1416,8 @@ internal sealed class Run
         bool progress = _o.Progress;
         long[] lat = _latTicks[t];
         bool[] hit = _gcHit[t];
+        bool timeApi = _o.TimeApi;
+        long[] enterLat = _enterTicks[t], exitLat = _exitTicks[t];
         long[] phases = _phaseViolations[t] = new long[Phases];
         Func<bool> enter = ArenaApi.Enter;
         Func<nuint, bool> enterSized = ArenaApi.EnterSized;
@@ -1406,14 +1437,18 @@ internal sealed class Run
             int c0 = GC.CollectionCount(0);
             long t0 = Stopwatch.GetTimestamp();
             bool open = scope && ((scopeSize != 0) ? enterSized(scopeSize) : enter());
+            long te = timeApi ? Stopwatch.GetTimestamp() : 0;
+            long tx = 0;
             try
             {
                 sum = Bodies.Run(body, seed, k, rounds, st);
             }
             finally
             {
+                if (timeApi) tx = Stopwatch.GetTimestamp();
                 if (open) exit();
             }
+            if (timeApi) { enterLat[i] = te - t0; exitLat[i] = Stopwatch.GetTimestamp() - tx; }
             lat[i] = Stopwatch.GetTimestamp() - t0;
             hit[i] = GC.CollectionCount(0) != c0;
             if (stats)
@@ -1536,6 +1571,8 @@ internal sealed class Run
         long seen = 0, withPause = 0, promotedTotal = 0, missingPromoted = 0;
         long listenerGen0 = 0, listenerGen1 = 0, listenerGen2 = 0;
         long[] pauses = new long[window];
+        long[] pausesGen0 = new long[window], pausesOlder = new long[window];
+        long withPauseGen0 = 0, withPauseOlder = 0;
         for (long idx = g0 + 1; idx <= h0; idx++)
         {
             int slot = (int)(idx & (GcListener.Capacity - 1));
@@ -1547,6 +1584,8 @@ internal sealed class Run
             if (pr >= 0) promotedTotal += pr; else missingPromoted++;
             long pt = GcListener.PauseTicks[slot];
             if (pt >= 0) pauses[withPause++] = pt;
+            if (pt >= 0 && depth == 0) pausesGen0[withPauseGen0++] = pt;
+            else if (pt >= 0) pausesOlder[withPauseOlder++] = pt;
         }
         Array.Sort(pauses, 0, (int)withPause);
 
@@ -1610,6 +1649,7 @@ internal sealed class Run
         j.Bool("active", o.Scope && enterFalse == 0 && enterTrue == totalIterations);
         j.Num("enterTrue", enterTrue);
         j.Num("enterFalse", enterFalse);
+        j.Num("site", o.Site);
         j.Dbl("elapsedMs", elapsedMs);
         j.Dbl("iterPerSec", totalIterations / (elapsedMs / 1000.0));
         j.Dbl("cpuMs", (cpuAfter - cpuBefore).TotalMilliseconds);
@@ -1632,6 +1672,18 @@ internal sealed class Run
         j.Dbl("pauseP50Ms", Pct(pauses, withPause, 50) / 10000.0);
         j.Dbl("pauseP99Ms", Pct(pauses, withPause, 99) / 10000.0);
         j.Dbl("pauseMaxMs", withPause > 0 ? pauses[withPause - 1] / 10000.0 : 0);
+        // By the generation collected: gen0 only, gen1 or gen2.
+        Array.Sort(pausesGen0, 0, (int)withPauseGen0);
+        Array.Sort(pausesOlder, 0, (int)withPauseOlder);
+        long sumGen0 = 0, sumOlder = 0;
+        for (long i = 0; i < withPauseGen0; i++) sumGen0 += pausesGen0[i];
+        for (long i = 0; i < withPauseOlder; i++) sumOlder += pausesOlder[i];
+        j.Dbl("pauseGen0MeanMs", withPauseGen0 > 0 ? sumGen0 / 10000.0 / withPauseGen0 : 0);
+        j.Dbl("pauseGen0P99Ms", Pct(pausesGen0, withPauseGen0, 99) / 10000.0);
+        j.Dbl("pauseGen0SumMs", sumGen0 / 10000.0);
+        j.Dbl("pauseOlderMeanMs", withPauseOlder > 0 ? sumOlder / 10000.0 / withPauseOlder : 0);
+        j.Dbl("pauseOlderP99Ms", Pct(pausesOlder, withPauseOlder, 99) / 10000.0);
+        j.Dbl("pauseOlderSumMs", sumOlder / 10000.0);
         j.Num("peakRssBytes", ReadVmHwmBytes());
         j.Num("maxHeapAfterGcBytes", GcListener.MaxHeapAfterGc);
         j.Dbl("latP50Us", Pct(all, n, 50) * usPerTick);
@@ -1645,6 +1697,32 @@ internal sealed class Run
         j.Dbl("latP99GcUs", Pct(withGc, nHit, 99) * usPerTick);
         j.Dbl("latMeanNoGcUs", n - nHit > 0 ? sumNoHit / (n - nHit) * usPerTick : 0);
         j.Dbl("latP99NoGcUs", Pct(noGc, n - nHit, 99) * usPerTick);
+        if (o.TimeApi)
+        {
+            // Enter and exit calls, all iterations (inert ones included).
+            foreach ((string name, long[][] ticks) in new[] { ("enter", _enterTicks), ("exit", _exitTicks) })
+            {
+                long[] v = new long[n];
+                long iv = 0;
+                double sumv = 0;
+                for (int t = 0; t < o.Threads; t++) foreach (long x in ticks[t]) { v[iv++] = x; sumv += x; }
+                Array.Sort(v);
+                j.Dbl(name + "MeanUs", sumv / n * usPerTick);
+                j.Dbl(name + "P99Us", Pct(v, n, 99) * usPerTick);
+                j.Dbl(name + "P999Us", Pct(v, n, 99.9) * usPerTick);
+                j.Dbl(name + "MaxUs", v[n - 1] * usPerTick);
+                // Iterations without a GC inside: the call's own cost.
+                double sumNoGc = 0;
+                long countNoGc = 0;
+                for (int t = 0; t < o.Threads; t++)
+                {
+                    long[] x = ticks[t];
+                    bool[] hit = _gcHit[t];
+                    for (int i = 0; i < x.Length; i++) if (!hit[i]) { sumNoGc += x[i]; countNoGc++; }
+                }
+                j.Dbl(name + "MeanNoGcUs", countNoGc > 0 ? sumNoGc / countNoGc * usPerTick : 0);
+            }
+        }
         foreach (int id in s_reportedCounters) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
         if (s_safeReset)
         {
@@ -1690,13 +1768,13 @@ internal sealed class Run
         _ => "compute-hashonly",
     };
 
-    private const int CounterSlots = 67;
-    private static readonly int[] s_reportedCounters = { 1, 2, 3, 9, 10, 13, 14, 31, 32, 34, 66 };
+    private const int CounterSlots = 71;
+    private static readonly int[] s_reportedCounters = { 1, 2, 3, 5, 6, 8, 9, 10, 13, 14, 31, 32, 34, 35, 66 };
     // Oracle counters (GCArenaVerifyClose=2 or 3), reported with the survey options.
     private static readonly int[] s_oracleCounters = { 37, 38, 39, 40, 41 };
     // Safe reset counters (DOTNET_GCArenaSafeReset=1), always reported with it.
     private static readonly bool s_safeReset = Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1";
-    private static readonly int[] s_safeCounters = { 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 58, 59 };
+    private static readonly int[] s_safeCounters = { 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 58, 59, 67, 68, 69, 70 };
     // Diagnostic counters (DOTNET_GCArenaEscapeTrace set), reported with it.
     private static readonly bool s_trace = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTNET_GCArenaEscapeTrace"));
     private static readonly int[] s_traceCounters = { 55, 56, 57 };
@@ -1711,6 +1789,9 @@ internal sealed class Run
         names[1] = "scopesOpened";
         names[2] = "scopesClosed";
         names[3] = "inertEnters";
+        names[5] = "regionsAcquired";
+        names[6] = "regionsFoldedExit";
+        names[8] = "regionsFoldedGc";
         names[9] = "ephemeralGCsWithArena";
         names[10] = "arenaBytesWalked";
         names[13] = "closeChecks";
@@ -1718,6 +1799,7 @@ internal sealed class Run
         names[31] = "cachedBlockEnters";
         names[32] = "blocksResetAtClose";
         names[34] = "slowPathAllocs";
+        names[35] = "bytesClearedEnter";
         names[37] = "violatingCloses";
         names[38] = "violationsHeap";
         names[39] = "violationsStack";
@@ -1746,6 +1828,11 @@ internal sealed class Run
         names[62] = "autoFolded";
         names[63] = "autoEmpty";
         names[66] = "gcsResetBudget";
+        // Enter back-off counters (kept by the EE, vm/comutilnative.cpp).
+        names[67] = "backoffInertEnters";
+        names[68] = "backoffProbes";
+        names[69] = "backoffProbeResets";
+        names[70] = "backoffSites";
         return names;
     }
 
@@ -1844,7 +1931,7 @@ internal static class Program
         }
 
         using var listener = new GcListener();
-        ArenaApi.Bind();
+        ArenaApi.Bind(o.Site);
         Bodies.Init();
         FrameworkBody.Parts = o.FwParts;
 
@@ -1873,6 +1960,7 @@ internal static class Program
             // Accepted for the stress matrix (as in the other arena tests): this
             // test has no "must reset" expectation to relax, only checksums.
             if (a == "--stress") { continue; }
+            if (a == "--time-api") { o.TimeApi = true; continue; }
             string v = i + 1 < args.Length ? args[i + 1] : throw new ArgumentException("missing value for " + a);
             i++;
             switch (a)
@@ -1896,6 +1984,7 @@ internal static class Program
                 case "--threads": o.Threads = Positive(a, v); break;
                 case "--iterations": o.Iterations = Positive(a, v); break;
                 case "--scope-size": o.ScopeSize = NonNegative(a, v); break;
+                case "--site": o.Site = NonNegative(a, v); break;
                 case "--warmup": o.Warmup = Positive(a, v); break;
                 case "--hash-rounds": o.HashRounds = NonNegative(a, v); break;
                 case "--bg-threads": o.BgThreads = NonNegative(a, v); break;

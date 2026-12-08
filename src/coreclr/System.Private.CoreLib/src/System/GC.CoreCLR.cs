@@ -144,6 +144,21 @@ namespace System
             return entered;
         }
 
+        // site: an id of the call site, chosen by the caller (0 = none). A site whose
+        // scopes keep folding is backed off: most of its enters return false without
+        // opening a scope (DOTNET_GCArenaEnterBackoff), and such an enter leaves
+        // t_inArenaScope as it was, like any other enter that returns false.
+        [DynamicDependency(nameof(_InArenaScope))]
+        internal static bool _EnterArenaScopeAt(nuint sizeHint, nint site)
+        {
+            bool entered = _EnterArenaScopeAtCore(sizeHint, site);
+            if (entered)
+            {
+                OnArenaScopeEntered();
+            }
+            return entered;
+        }
+
         internal static void _ExitArenaScope()
         {
             _ExitArenaScopeCore();
@@ -171,6 +186,11 @@ namespace System
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_EnterArenaScopeSized")]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static safe partial bool _EnterArenaScopeSizedCore(nuint sizeHint);
+
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_EnterArenaScopeAt")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static safe partial bool _EnterArenaScopeAtCore(nuint sizeHint, nint site);
 
         [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_ExitArenaScope")]

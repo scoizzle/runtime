@@ -37,8 +37,11 @@ public:
     // for references into it: resets the scope when none is found, folds it
     // otherwise. Returns false (and closes nothing) when the GC says this
     // close cannot reset, so no check is needed; the caller then exits as
-    // usual. The thread is in cooperative mode.
-    static bool CheckAndExit(gc_alloc_context* acontext);
+    // usual. The thread is in cooperative mode. enterSite is the enter
+    // back-off's site id of the scope (0 = none), part of the key of the
+    // check's own back-off; force runs the check even while that back-off
+    // skips it (the scope is an enter back-off probe).
+    static bool CheckAndExit(gc_alloc_context* acontext, TADDR enterSite = 0, bool force = false);
 
     // Auto-scope stress mode (GCArenaAutoScope=N, see arenaclosecheck.cpp):
     // true when N > 0 and safe reset is in effect.

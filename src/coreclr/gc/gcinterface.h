@@ -1161,6 +1161,10 @@ public:
 // returns true) is a reuse-mode scope (GCArenaReuseAtClose in effect), 0 otherwise.
 // Read by CoreLib (GC._InArenaScope, GC.CoreCLR.cs).
 #define GC_ARENA_REUSE_ENABLED (-4)
+// GetArenaCounter id (not a counter), per context: 1 if the last scope closed
+// on the context was reset, 0 if it was folded (at close, at a GC or by a
+// spill). Read by the EE's enter back-off right after the exit.
+#define GC_ARENA_LAST_CLOSE_RESET (-5)
 
 // Flags of IGCHeap::ExitArenaScopeChecked.
 #define GC_ARENA_CLOSE_FOLD           0x1   // fold instead of resetting
