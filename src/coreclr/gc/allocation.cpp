@@ -6035,6 +6035,11 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
         return arena_safe_reset_p ? 1 : 0;
     }
 
+    if (id == GC_ARENA_REUSE_ENABLED)
+    {
+        return arena_reuse_p ? 1 : 0;
+    }
+
     if (id == arena_cnt_cached_on_context)
     {
         arena_state* arena = (acontext != nullptr) ? (arena_state*)acontext->gc_reserved_1 : nullptr;
