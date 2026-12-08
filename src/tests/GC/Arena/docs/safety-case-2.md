@@ -404,20 +404,24 @@ DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaSafeReset=1 \
   artifacts/arena/Core_Root_cRelease/corerun artifacts/arena/redteam2/Rt2.dll --only <id>
 ```
 
-**Result: no attack broke safe reset. 15 attack sub-tests, on five
-configurations (Release, Checked, `GCArenaCheckSiteCache=0`, 4 KB
-`GCArenaMaxSize`, `HeapVerify=1` on Checked): 75 runs, 0 resets with a live
-reference.** Every close either folded before the check (42/43/44/46), folded
-by the check (47/48), or reset with no reference (32; not observed in these
-tests because every victim was kept alive on purpose). The `nocache`
-configuration produced exactly the same verdict for every attack as the cached
-Release run, so the per-site cache did not change an outcome in this suite.
+**Result: no attack broke safe reset. 15 attack sub-tests (12 Tier 1, 3
+Tier 2), on five configurations (Release, Checked,
+`GCArenaCheckSiteCache=0`, 4 KB `GCArenaMaxSize`, `HeapVerify=1` on Checked):
+75 runs, 0 resets with a live reference.** Every close either folded before
+the check (42/43/44/46), folded by the check (47/48), or reset with no
+reference (32; not observed in these tests because every victim was kept alive
+on purpose). The `nocache` configuration produced exactly the same verdict for
+every attack as the cached Release run, so the per-site cache did not change
+an outcome in this suite.
 
 Positive control (the setup does detect a break): the first team's two known
 Tier 2 breaks, rebuilt from `redteam/*.cs` with the same command, reproduce
-under U X S on `Core_Root_cRelease`. Their program prints its own verdict and
-exits 1; this confirms the runtimes, the switches and the compile line are the
-intended ones. [result pending the run]
+under U X S on `Core_Root_cRelease`. `store-cpblk-gen0` prints
+`BROKEN store-cpblk-gen0 tier=2 claim=B1 32=1 ... read back Filler` and exits
+1; `xthread-stack-read` prints `BROKEN xthread-stack-read tier=2 claim=B6
+32=1 ...` and exits 1. So the runtimes, switches and compile line can show a
+reset with a surviving reference when one exists; the 75 runs above showing
+none is not the setup failing to reset.
 
 | Claim | Enforced at | Attacks (tier) | Result | Residual risk |
 |---|---|---|---|---|
