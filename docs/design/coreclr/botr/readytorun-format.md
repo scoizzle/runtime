@@ -199,6 +199,8 @@ The following section types are defined and described later in this document:
 | ProxyTypeMaps             |   125 | Assembly (added in V18.3, extended in V28)
 | TypeMapAssemblyTargets    |   126 | Assembly (added in V18.3)
 | AuxiliaryModuleMetadata   |   128 | Image (added in V34.1, browser-wasm only)
+| AuxiliaryInstanceMethodEntryPoints | 129 | Image (added in V34.1, browser-wasm only)
+| AuxiliaryMethodDefEntryPoints | 130 | Assembly (added in V34.1, browser-wasm only)
 
 ## ReadyToRunSectionType.CompilerIdentifier
 
@@ -927,13 +929,11 @@ Each type or module fixup is encoded as an import section index followed by a fi
 
 ## ReadyToRunSectionType.AuxiliaryModuleMetadata (v34.1+)
 
-This optional browser-wasm section describes the auxiliary modules that hold part of the image's compiled code. Crossgen2 emits it only when `--auxiliary-modules` is passed. This option requires the default method layout so primary methods precede auxiliary methods. The section starts with a header of six 32-bit fields:
+This optional browser-wasm section describes the auxiliary modules that hold part of the image's compiled code. Crossgen2 emits it only when `--auxiliary-modules` is passed. This option requires the default method layout so primary methods precede auxiliary methods. The section starts with a header of four 32-bit fields:
 
 | Field | Meaning |
 |---|---|
 | `EntryPointsFilenameRVA` | RVA of the auxiliary EntryPoints module's name. |
-| `InstanceMethodEntryPointsRVA` | RVA of the auxiliary `InstanceMethodEntryPoints` section. |
-| `MethodDefEntryPointsInfoRVA` | RVA of an array of `(IMAGE_DATA_DIRECTORY CorHeader, IMAGE_DATA_DIRECTORY MethodDefEntryPoints)` tuples, in `ComponentAssemblies` order. |
 | `EntryPointsModuleActivationStatus` | Nonzero when the auxiliary EntryPoints tables are valid to read. |
 | `PrimaryModuleMethodCount` | Number of `RuntimeFunctions` entries (including funclets) belonging to the primary module, excluding the trailing entry used for virtual IP calculations. |
 | `AuxiliaryModuleCount` | Number of entries that follow the header. |
@@ -947,13 +947,16 @@ Each of the `AuxiliaryModuleCount` entries that follow has four 32-bit fields:
 | `MethodCount` | Number of function-table slots (including funclets) assigned to the auxiliary module. |
 | `ActivationStatus` | Nonzero once the auxiliary module has been activated and its code can execute. |
 
-The primary module's methods come first in `RuntimeFunctions`, and each auxiliary module occupies a contiguous range after them. If Crossgen2 places every method in the primary module, it emits only the header, with `AuxiliaryModuleCount` set to zero, zero RVAs, and `EntryPointsModuleActivationStatus` set to 1.
+The primary module's methods come first in `RuntimeFunctions`, and each auxiliary module occupies a
+contiguous range after them. If Crossgen2 places every method in the primary module, it emits only
+the header, with `AuxiliaryModuleCount` set to zero. The `MethodDefEntryPoints` and
+`InstanceMethodEntryPoints` tables map MethodDef row or method signature to RuntimeFunctions indices
+only for primary methods.
 
-The host-facing exports `getWebcilSize` and `patchWebcilHeader` do not occupy shared function-table slots. When auxiliary module metadata is enabled, they are the first defined WebAssembly functions. In a split image, primary thunks precede compiled methods; auxiliary functions form a contiguous suffix of the function definitions and of the shared table slots. The `RuntimeFunctions` sentinel separately identifies the first compiled method's slot. A ReadyToRun image with no table entries, such as a composite forwarding image, advertises one reserved but uninitialized slot so the browser loader can distinguish it from an IL-only image.
-
-When `--wasm-debug-info` includes `symbol-map`, each emitted module has its own `.symbols` file with module-local WebAssembly function indices. For example, `app.wasm` and `app.1.wasm` use `app.symbols` and `app.1.symbols`, respectively.
-
-When `--perfmap` is enabled, each emitted module has its own ReadyToRun perf map with byte ranges relative to that Wasm file. For example, with `--perfmap-format-version 1`, `app.wasm` and `app.1.wasm` use `app.ni.r2rmap` and `app.1.ni.r2rmap`, respectively.
+When one or more methods are placed into an auxiliary module, the mappings from MethodDef row or
+signature to RuntimeFunctions index are the `AuxiliaryMethodDefEntryPoints` and
+`AuxiliaryInstanceMethodEntryPoints` sections, which have the same formats as the primary tables.
+The RuntimeFunctions indices point to the same single table.
 
 # Native Format
 

@@ -4,9 +4,11 @@
 #nullable enable
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using ILCompiler.DependencyAnalysis;
@@ -17,20 +19,27 @@ using Internal.Text;
 
 namespace ILCompiler.ObjectWriter
 {
-    /// <summary>
     /// Splits the bodies of auxiliary methods into a separate WebAssembly module. The primary module keeps the
     /// Webcil payload, every primary function, and the table slots of primary functions. The auxiliary module
-    /// (<c>&lt;name&gt;.1.wasm</c>) only contains the auxiliary function bodies and an <c>ActivateModule</c>
-    /// export, which installs them into their reserved slots of the shared function table and marks the module
-    /// active in the primary module's auxiliary module metadata.
-    /// </summary>
+    /// (module_name.1.wasm) contains the auxiliary function bodies, deferred EntryPoints and RuntimeFunctions data,
+    /// and an ActivateModule export, which installs them into their reserved ranges of shared memory and the function
+    /// table and marks the module active in the primary module's auxiliary module metadata.
     internal sealed partial class WebCilObjectWriter
     {
         private const string ActivateModuleExportName = "ActivateModule";
 
-        private int _firstAuxiliaryFunctionIndex = -1;
+        // First auxiliary function index in WasmIndexSpace.Function, including imports; also the
+        // exclusive end of the primary function-index span.
+        private int _firstAuxiliaryFunctionIndex;
+
+        // First function-pointer-table slot owned by the auxiliary module (module-relative).
         private int _auxiliarySlotStart;
+
+        // Number of consecutive table-0 slots owned by the auxiliary module, including funclets.
         private int _auxiliarySlotCount;
+
+        // ActivateModule index in the auxiliary module's WasmIndexSpace.Function, including imports;
+        // its Code-section entry ordinal is this value minus the shared function-import count.
         private int _activationFunctionIndex;
 
         private protected override bool CanIdenticalMethodBodiesBeDeduplicated(ObjectNode left, ObjectNode right) =>
@@ -61,6 +70,16 @@ namespace ILCompiler.ObjectWriter
         /// </remarks>
         private bool PrepareAuxiliaryPartition(int[] tableFunctions)
         {
+            // Set up default values to indicate there are no auxiliary functions
+            // so that we can exit early from the method with valid values.
+            int functionImports = _wasmSymbolManager.GetImportCount(WasmIndexSpace.Function);
+            int functionCount = functionImports
+                + _wasmSymbolManager.GetDefinitionCount(WasmIndexSpace.Function);
+
+            _auxiliarySlotStart = tableFunctions.Length;
+            _auxiliarySlotCount = 0;
+            _firstAuxiliaryFunctionIndex = functionCount;
+
             if (_nodeFactory.AuxiliaryModuleMetadata is null)
                 return false;
 
@@ -84,8 +103,6 @@ namespace ILCompiler.ObjectWriter
             if (slotEnd != tableFunctions.Length || slotEnd - slotStart != slotCount)
                 throw new InvalidDataException("Auxiliary methods must occupy a contiguous suffix of the WebAssembly function table.");
 
-            int functionImports = _wasmSymbolManager.GetImportCount(WasmIndexSpace.Function);
-            int functionCount = functionImports + _wasmSymbolManager.GetDefinitionCount(WasmIndexSpace.Function);
             bool[] isAuxiliaryFunction = new bool[functionCount];
             int firstAuxiliaryFunctionIndex = functionCount;
             for (int slot = slotStart; slot < slotEnd; slot++)
@@ -123,6 +140,7 @@ namespace ILCompiler.ObjectWriter
             public required WasmExternallyCountedSection AuxiliaryCode;
             public required WasmExternallyCountedSection AuxiliaryExportSection;
             public WasmNameSection? AuxiliaryNameSection;
+            public required WasmDataSection AuxiliaryDataSection;
             public required ulong CodeBoundary;
 
             public void Dispose()
@@ -136,82 +154,87 @@ namespace ILCompiler.ObjectWriter
         }
 
         /// <summary>
-        /// Splits the Code and Function sections into primary and auxiliary partitions based on the indices calculated in <see cref="PrepareAuxiliaryPartition"/>.
+        /// Splits the Code and Function sections into primary and auxiliary partitions based
+        /// on the indices calculated in <see cref="PrepareAuxiliaryPartition"/>. It is expected
+        /// that relocations have been resolved before calling this method.
         /// </summary>
         private AuxiliaryPartition PreparePartitionedSections(WebcilSection[] webcilSections)
         {
             int functionImports = _wasmSymbolManager.GetImportCount(WasmIndexSpace.Function);
             int functionCount = _wasmSymbolManager.GetDefinitionCount(WasmIndexSpace.Function);
             int primaryFunctionCount = _firstAuxiliaryFunctionIndex - functionImports;
-            int functionSectionIndex = _sections.GetSectionIndex(WasmObjectNodeSection.FunctionSection.Name);
-            Stream functionSection = _sections[functionSectionIndex].ContentReadStream;
-            functionSection.Position = 0;
-            for (int i = 0; i < primaryFunctionCount; i++)
-                DwarfHelper.ReadULEB128(functionSection, out _);
-            int functionBoundary = checked((int)functionSection.Position);
-            byte[] functionEntries = new byte[checked((int)functionSection.Length)];
-            functionSection.Position = 0;
-            functionSection.ReadExactly(functionEntries);
 
-            // Resolve the code section once: function index relocations resolve to the index in the owning module,
-            // which is correct for both modules as long as no direct call crosses modules.
-            int codeSectionIndex = _sections.GetSectionIndex(ObjectNodeSection.WasmCodeSection.Name);
-            Stream originalCode = _sections[codeSectionIndex].ContentReadStream;
-            List<SymbolicRelocation> codeRelocations = _resolvableRelocations.TryGetValue(codeSectionIndex, out List<SymbolicRelocation>? relocations)
-                ? relocations
-                : new List<SymbolicRelocation>();
-            originalCode.Position = 0;
-            ValidateAuxiliaryReferences(ParseCodeBlobs(originalCode), codeRelocations, functionImports);
+            long auxiliaryModuleMetadataSectionRva = ResolveSymbolRVA(webcilSections,
+                _definedSymbols[GetMangledName(_nodeFactory.AuxiliaryModuleMetadata)]);
 
-            MemoryStream resolvedCode = new MemoryStream((int)originalCode.Length);
-            originalCode.Position = 0;
-            ResolveRelocations(codeSectionIndex, originalCode, resolvedCode, codeRelocations, sectionStart: 0, shrink: true);
-            resolvedCode.Position = 0;
-            List<CodeBlob> codeBlobs = ParseCodeBlobs(resolvedCode);
-            if (codeBlobs.Count != functionCount)
-                throw new InvalidDataException("The WebAssembly code section does not match the function index space.");
-            int codeBoundary = GetEntryStart(codeBlobs[primaryFunctionCount]);
+            // Split the RuntimeFunctions table into primary and auxiliary parts
+            (long runtimeFunctionsRva, IWasmDataSegment runtimeFunctionsSegment) = PartitionRuntimeFunctions();
 
-            int metadataRva = checked((int)ResolveSymbolRVA(webcilSections,
-                _definedSymbols[GetMangledName(_nodeFactory.AuxiliaryModuleMetadata)]));
+            // Create parallel arrays of auxiliary data segments and their corresponding destination RVAs
+            List<IWasmDataSegment> auxiliaryDataSegments = [runtimeFunctionsSegment];
+            List<long> destinationRvas = [runtimeFunctionsRva];
+            IEnumerable<AuxiliaryWebcilSection> auxiliaryWebcilSections =
+                webcilSections.OfType<AuxiliaryWebcilSection>();
+            foreach (AuxiliaryWebcilSection auxiliaryWebcilSection in auxiliaryWebcilSections)
+            {
+                auxiliaryDataSegments.Add(auxiliaryWebcilSection.GetAuxiliaryDataSegment());
+                destinationRvas.Add(auxiliaryWebcilSection.Header.VirtualAddress);
+            }
+            WasmDataSection auxiliaryDataSection = new(
+                auxiliaryDataSegments,
+                new Utf8String("data"));
 
-            // Create WASM section structures for the primary Function and Code sections
-            MemoryStream primaryFunctionSectionData = new(functionEntries, 0, functionBoundary, writable: false);
-            MemoryStream primaryCodeSectionData = new(resolvedCode.GetBuffer(), 0, codeBoundary, writable: false);
+            WasmExternallyCountedSection codeSection = GetOrCreateSection<WasmExternallyCountedSection>(
+                ObjectNodeSection.WasmCodeSection, out _);
+            (Stream primaryCodeStream, Stream auxiliaryCodeStream) = PartitionCodeSection(
+                codeSection,
+                primaryFunctionCount,
+                out uint auxiliaryCodeSectionOffset);
+
+            WasmFunctionSection functionSection = GetOrCreateSection<WasmFunctionSection>(
+                WasmObjectNodeSection.FunctionSection, out _);
+            (Stream primaryFunctionSectionData, Stream auxiliaryFunctionSectionData) = PartitionFunctionSection(primaryFunctionCount, functionSection);
+
             WasmExternallyCountedSection primaryFunctionSection = new(
                 WasmSectionType.Function,
                 primaryFunctionSectionData,
-                _sections[functionSectionIndex].SectionName,
-                functionSectionIndex);
+                functionSection.SectionName,
+                functionSection.SectionIndex);
             primaryFunctionSection.SetEntryCount(primaryFunctionCount);
             WasmExternallyCountedSection primaryCodeSection = new(
                 WasmSectionType.Code,
-                primaryCodeSectionData,
-                _sections[codeSectionIndex].SectionName,
-                codeSectionIndex);
+                primaryCodeStream,
+                codeSection.SectionName,
+                codeSection.SectionIndex);
             primaryCodeSection.SetEntryCount(primaryFunctionCount);
 
-            // Copy existing Function section entries, and add the signature for ActivateModule () -> ()
-            int activationSignature = RegisterSignature(RtlRestoreContextTagSignature);
-            MemoryStream auxiliaryTypes = new();
-            auxiliaryTypes.Write(functionEntries.AsSpan(functionBoundary));
-            WriteUnsigned(auxiliaryTypes, activationSignature);
-
-            // Copy existing method bodies and append the ActivateModule() method body
-            MemoryStream auxiliaryCode = new();
-            int auxiliaryCodeLength = checked((int)(resolvedCode.Length - codeBoundary));
-            auxiliaryCode.Write(resolvedCode.GetBuffer().AsSpan(codeBoundary, auxiliaryCodeLength));
             // Write the ActivateModule method into the auxiliary code section
-            int activationStatusRva = metadataRva
-                + AuxiliaryModuleMetadataNode.GetActivationStatusOffset(0);
-            WriteFunctionBody(auxiliaryCode, CreateActivateModuleBody(activationStatusRva));
+            uint activationStatusRva = (uint)(auxiliaryModuleMetadataSectionRva
+                + AuxiliaryModuleMetadataNode.GetActivationStatusOffset(0));
+            uint entryPointsActivationStatusRva = (uint)(auxiliaryModuleMetadataSectionRva
+                + AuxiliaryModuleMetadataNode.GetEntryPointsActivationStatusOffset());
+            WriteFunctionBody(auxiliaryCodeStream,
+                CreateActivateModuleBody(
+                    activationStatusRva,
+                    auxiliaryDataSegments,
+                    destinationRvas,
+                    entryPointsActivationStatusRva));
+            // Write the signature for ActivateModule to the Function section
+            int activateModuleSignature = RegisterSignature(RtlRestoreContextTagSignature);
+            WriteUnsigned(auxiliaryFunctionSectionData, activateModuleSignature);
 
-            // Create the sections
-            WasmExternallyCountedSection auxiliaryFunctionSection = new(WasmSectionType.Function, auxiliaryTypes,
-                _sections[functionSectionIndex].SectionName, functionSectionIndex);
+            // Create the auxiliary sections
+            WasmExternallyCountedSection auxiliaryFunctionSection = new(
+                WasmSectionType.Function,
+                auxiliaryFunctionSectionData,
+                functionSection.SectionName,
+                functionSection.SectionIndex);
             auxiliaryFunctionSection.SetEntryCount(functionCount - primaryFunctionCount + 1 /* ActivateModule() */);
-            WasmExternallyCountedSection auxiliaryCodeSection = new(WasmSectionType.Code, auxiliaryCode,
-                _sections[codeSectionIndex].SectionName, codeSectionIndex);
+            WasmExternallyCountedSection auxiliaryCodeSection = new(
+                WasmSectionType.Code,
+                auxiliaryCodeStream,
+                codeSection.SectionName,
+                codeSection.SectionIndex);
             auxiliaryCodeSection.SetEntryCount(functionCount - primaryFunctionCount + 1 /* ActivateModule() */);
 
             // Both modules use the same function imports, and ActivateModule is the last definition.
@@ -233,11 +256,83 @@ namespace ILCompiler.ObjectWriter
                 AuxiliaryCode = auxiliaryCodeSection,
                 AuxiliaryExportSection = auxiliaryExportSection,
                 AuxiliaryNameSection = auxiliaryNameSection,
-                CodeBoundary = (ulong)codeBoundary,
+                AuxiliaryDataSection = auxiliaryDataSection,
+                CodeBoundary = (ulong)auxiliaryCodeSectionOffset,
             };
+        }
 
-            static int GetEntryStart(CodeBlob blob) =>
-                checked((int)(blob.Start - DwarfHelper.SizeOfULEB128((ulong)blob.Size)));
+        private static (Stream PrimaryFunctionSection, Stream AuxiliaryFunctionSection) PartitionFunctionSection
+            (int primaryFunctionCount, WasmFunctionSection functionSection)
+        {
+            var functionSectionStream = functionSection.ContentReadStream;
+            functionSectionStream.Position = 0;
+            // Parse the Function section to find the boundary between primary and auxiliary functions
+            for (int i = 0; i < primaryFunctionCount; i++)
+                DwarfHelper.ReadULEB128(functionSectionStream, out _);
+            int functionBoundary = (int)functionSectionStream.Position;
+
+            // Create WASM section structures for the primary Function and Code sections
+            MemoryStream primaryFunctionSectionData = new(new byte[functionBoundary]);
+            CopyStream(functionSectionStream, primaryFunctionSectionData, sourceOffset: 0, functionBoundary);
+            // The auxiliary function section must be resizable to add the ActivateModule() signature later.
+            MemoryStream auxiliaryFunctionSectionData = new((int)(functionSectionStream.Length - functionBoundary));
+            CopyStream(functionSectionStream, auxiliaryFunctionSectionData, sourceOffset: functionBoundary, auxiliaryFunctionSectionData.Capacity);
+            return (primaryFunctionSectionData, auxiliaryFunctionSectionData);
+        }
+
+        private (Stream PrimaryCodeSection, Stream AuxiliaryCodeSection) PartitionCodeSection(
+                WasmExternallyCountedSection codeSection,
+                int primaryFunctionCount,
+                out uint auxiliaryCodeSectionOffset)
+        {
+            Stream resolvedCode = codeSection.ContentReadStream;
+            resolvedCode.Position = 0;
+
+            // Parse the code blobs to find the first
+            List<CodeBlob> codeBlobs = ParseCodeBlobs(resolvedCode);
+            auxiliaryCodeSectionOffset = codeBlobs[primaryFunctionCount].EntryStart;
+
+            MemoryStream primaryCodeSectionData = new(new byte[auxiliaryCodeSectionOffset]);
+            CopyStream(resolvedCode, primaryCodeSectionData, sourceOffset: 0, auxiliaryCodeSectionOffset);
+            // The auxiliary stream needs to be resizable to add the ActivateModule() method body later.
+            MemoryStream auxiliaryCodeSectionData = new(capacity: (int)(resolvedCode.Length - auxiliaryCodeSectionOffset));
+            CopyStream(resolvedCode, auxiliaryCodeSectionData, sourceOffset: auxiliaryCodeSectionOffset, resolvedCode.Length - auxiliaryCodeSectionOffset);
+
+            return (primaryCodeSectionData, auxiliaryCodeSectionData);
+        }
+
+        private (long RvaDestination, IWasmDataSegment DataSegment) PartitionRuntimeFunctions()
+        {
+            const long EntrySize = 2 * sizeof(uint);
+            SymbolDefinition definition = _definedSymbols[GetMangledName(_nodeFactory.RuntimeFunctionsTable)];
+            if (_sections[definition.SectionIndex] is not WebcilSection section)
+                throw new InvalidDataException("The RuntimeFunctions table must be in a WebCIL section.");
+            int tableSize = _nodeFactory.RuntimeFunctionsTable.TableSizeExcludingSentinel;
+            if (tableSize < 0 || tableSize % EntrySize != 0 || _auxiliarySlotCount > tableSize / EntrySize)
+                throw new InvalidDataException("The auxiliary runtime-function range does not fit in the RuntimeFunctions table.");
+
+            long totalEntryCount = tableSize / EntrySize;
+            long primaryCount = totalEntryCount - _auxiliarySlotCount;
+            long deferredStartOffset = definition.Value + EntrySize * (primaryCount + 1);
+            long deferredDataSize = checked(Math.Max(0, _auxiliarySlotCount - 2) * EntrySize);
+            Stream content = section.ContentReadStream;
+            Debug.Assert(content.CanWrite, "The section's content stream is assumed to be" +
+                                           " writable after relocation resolution");
+            Debug.Assert(!(deferredStartOffset > content.Length ||
+                deferredDataSize > content.Length - deferredStartOffset),
+                "The deferred runtime-function range is outside its WebCIL section.");
+            // The first auxiliary row bounds pre-activation searches; the last supplies the full virtual-IP range.
+            byte[] deferredData = new byte[deferredDataSize];
+            content.Position = deferredStartOffset;
+            content.ReadExactly(deferredData);
+            content.Position = deferredStartOffset;
+            content.Write(new byte[deferredDataSize]);
+            int deferredDataRva = checked((int)(section.Header.VirtualAddress + deferredStartOffset));
+            return (deferredDataRva,
+                    new WasmByteArrayDataSegment(
+                        deferredData,
+                        new Utf8String("auxiliaryRuntimeFunctionsSegment"u8),
+                        fileAlignment: 1));
         }
 
         // Returns the byte offset in the auxiliary file of the first Code section entry's size prefix,
@@ -266,9 +361,12 @@ namespace ILCompiler.ObjectWriter
                 WriteUnsigned(content, 1);
                 WritePassiveElementSegment(content, tableFunctions, _auxiliarySlotStart, _auxiliarySlotCount);
             });
+            WriteRawSection(auxiliaryOutput, WasmSectionType.DataCount,
+                content => WriteUnsigned(content, partition.AuxiliaryDataSection.SegmentCount));
 
             ulong codeContentFileOffset = GetSectionContentFileOffset(auxiliaryOutput, partition.AuxiliaryCode);
             partition.AuxiliaryCode.EmitToStream(auxiliaryOutput);
+            partition.AuxiliaryDataSection.EmitToStream(auxiliaryOutput);
             partition.AuxiliaryNameSection?.EmitToStream(auxiliaryOutput);
 
             Span<byte> auxiliaryBuildId = stackalloc byte[SHA256.HashSizeInBytes];
@@ -282,6 +380,7 @@ namespace ILCompiler.ObjectWriter
         /// Rejects direct references that would cross a module boundary: direct calls between primary and
         /// auxiliary functions, and auxiliary references to globals the auxiliary module does not import.
         /// </summary>
+        [Conditional("DEBUG")]
         private void ValidateAuxiliaryReferences(List<CodeBlob> blobs, List<SymbolicRelocation> relocations, int functionImports)
         {
             List<SymbolicRelocation> sorted = new(relocations);
@@ -311,27 +410,71 @@ namespace ILCompiler.ObjectWriter
         }
 
         /// <summary>
-        /// Creates the body of <c>ActivateModule</c>: on the first call, copies the passive element segment into the
-        /// module's reserved table range and sets the module's <c>ActivationStatus</c> in the primary image.
+        /// Creates the body of <c>ActivateModule</c>: on the first call, copies the passive data segments into the
+        /// image's zero-filled table ranges, copies the passive element segment into the module's reserved function-table
+        /// range, and then sets the module's <c>ActivationStatus</c> in the primary image.
+        /// The status is published last so the runtime never observes it before the tables and slots are installed.
         /// </summary>
-        private WasmFunctionBody CreateActivateModuleBody(int activationStatusRva) =>
-            new WasmFunctionBody(RtlRestoreContextTagSignature,
+        private WasmFunctionBody CreateActivateModuleBody(uint activationStatusRva,
+           List<IWasmDataSegment> auxiliaryDataSegments,
+           List<long> destinationRvas,
+           uint entryPointsActivationFlagRva)
+        {
+            List<WasmExpr> instructions = [];
+
+            // Activate only while the module's status is zero.
+            instructions.AddRange(
             [
                 Global.Get(ImageBaseGlobalIndex),
                 I32.Load((ulong)activationStatusRva),
                 I32.Eqz,
                 Block.If(WasmBlockType.Empty),
-                Global.Get(TableBaseGlobalIndex),
-                I32.Const(_auxiliarySlotStart),
-                I32.Add,
-                I32.Const(0),
-                I32.Const(_auxiliarySlotCount),
-                Table.Init(0),
-                Global.Get(ImageBaseGlobalIndex),
-                I32.Const(1),
-                I32.Store((ulong)activationStatusRva),
-                Block.End,
             ]);
+            {
+                for (int i = 0; i < auxiliaryDataSegments.Count; i++)
+                {
+                    instructions.AddRange(
+                    [
+                        Global.Get(ImageBaseGlobalIndex),
+                        I32.Const(destinationRvas[i]),
+                        I32.Add,
+                        I32.Const(0),
+                        I32.Const(auxiliaryDataSegments[i].ContentSize),
+                        Memory.Init(i),
+                    ]);
+                }
+
+                // Install the auxiliary function references at table base + their reserved slot range.
+                instructions.AddRange(
+                [
+                    Global.Get(TableBaseGlobalIndex),
+                    I32.Const(_auxiliarySlotStart),
+                    I32.Add,
+                    I32.Const(0),
+                    I32.Const(_auxiliarySlotCount),
+                    Table.Init(0),
+                ]);
+
+                // Publish active only after all primary-image data and table slots are installed.
+                instructions.AddRange(
+                [
+                    Global.Get(ImageBaseGlobalIndex),
+                    I32.Const(1),
+                    I32.Store((ulong)activationStatusRva),
+                ]);
+
+                instructions.AddRange(
+                [
+                    Global.Get(ImageBaseGlobalIndex),
+                    I32.Const(1),
+                    I32.Store((ulong)entryPointsActivationFlagRva),
+                ]);
+
+                instructions.Add(Block.End);
+            }
+
+            return new WasmFunctionBody(RtlRestoreContextTagSignature, instructions.ToArray());
+        }
 
         internal static string GetAuxiliaryModulePath(string primaryModulePath) =>
             Path.Combine(Path.GetDirectoryName(primaryModulePath)!,
