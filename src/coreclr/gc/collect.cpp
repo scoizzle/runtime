@@ -807,6 +807,7 @@ void gc_heap::garbage_collect_pm_full_gc()
     assert (settings.reason == reason_pm_full_gc);
     assert (!settings.concurrent);
 #ifdef ARENA_SCOPES
+    arena_reset_bytes_since_gc = 0;
     if (arena_any_busy_p())
     {
         arena_on_gc_start();
@@ -958,6 +959,9 @@ void gc_heap::garbage_collect (int n)
         record_gcs_during_no_gc();
 
 #ifdef ARENA_SCOPES
+        // The reset budget (GCArenaResetGCBudget) counts from the start of
+        // the last GC, whatever started it.
+        arena_reset_bytes_since_gc = 0;
         // Decide what happens to open arenas before anything looks at the
         // region lists (heap verification, DiagGCStart walks, the GC proper).
         if (arena_any_busy_p())

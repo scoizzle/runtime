@@ -1787,7 +1787,10 @@ enum arena_counter_id
     // regions that left it for the free list.
     arena_cnt_poison_quarantined = 64,
     arena_cnt_poison_released = 65,
-    arena_cnt_count = 66
+    // Reuse mode: gen0 GCs started at a close because the bytes reset since
+    // the last GC reached GCArenaResetGCBudget (arena_pace_reset_budget).
+    arena_cnt_gcs_reset_budget = 66,
+    arena_cnt_count = 67
 };
 
 // Outcome of gc_heap::arena_exit.
@@ -2775,6 +2778,9 @@ private:
     static void arena_check_handle (Object** pRef, Object* pSec, uint32_t flags, ScanContext* sc, bool isDependent);
     PER_HEAP_ISOLATED_METHOD void arena_verify_restart ();
     PER_HEAP_ISOLATED_METHOD void arena_pace_gen0 ();
+    PER_HEAP_ISOLATED_METHOD bool arena_trigger_gen0 ();
+    PER_HEAP_ISOLATED_METHOD bool arena_reset_budget_reached_p ();
+    PER_HEAP_ISOLATED_METHOD void arena_pace_reset_budget ();
     PER_HEAP_ISOLATED_METHOD size_t arena_open_used_bytes ();
     // True when some arena state is not idle (see arena_busy_count), or
     // GCArenaPoisonReset holds regions in quarantine (whose committed bytes
@@ -2847,6 +2853,15 @@ private:
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_block_etw_running;
     // Start a gen0 GC after a fold outside a GC exhausts the gen0 budget.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_pace_at_close_p;
+    // GCArenaResetGCBudget (reuse mode; 0 = off): a close that brings
+    // arena_reset_bytes_since_gc to this many bytes starts a gen0 GC. A reset
+    // charges nothing to the gen0 budget, so without it a thread whose scopes
+    // all reset never starts a GC.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_reset_gc_budget;
+    // Bytes of scope objects reset at close since the last GC began (added
+    // without more_space_lock_soh by the lock-free reset; cleared with the EE
+    // suspended at the start of every GC).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_reset_bytes_since_gc;
     // GCArenaReuseAtClose: reset and cache a closing scope's region instead of folding it.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_reuse_p;
     // GCArenaEscapeTrace (diagnostics): counters 55 to 57.

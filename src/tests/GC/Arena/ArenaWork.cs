@@ -1690,8 +1690,8 @@ internal sealed class Run
         _ => "compute-hashonly",
     };
 
-    private const int CounterSlots = 64;
-    private static readonly int[] s_reportedCounters = { 1, 2, 3, 9, 10, 13, 31, 32, 34 };
+    private const int CounterSlots = 67;
+    private static readonly int[] s_reportedCounters = { 1, 2, 3, 9, 10, 13, 14, 31, 32, 34, 66 };
     // Oracle counters (GCArenaVerifyClose=2 or 3), reported with the survey options.
     private static readonly int[] s_oracleCounters = { 37, 38, 39, 40, 41 };
     // Safe reset counters (DOTNET_GCArenaSafeReset=1), always reported with it.
@@ -1714,6 +1714,7 @@ internal sealed class Run
         names[9] = "ephemeralGCsWithArena";
         names[10] = "arenaBytesWalked";
         names[13] = "closeChecks";
+        names[14] = "gcsPaced";
         names[31] = "cachedBlockEnters";
         names[32] = "blocksResetAtClose";
         names[34] = "slowPathAllocs";
@@ -1744,6 +1745,7 @@ internal sealed class Run
         names[61] = "autoReset";
         names[62] = "autoFolded";
         names[63] = "autoEmpty";
+        names[66] = "gcsResetBudget";
         return names;
     }
 

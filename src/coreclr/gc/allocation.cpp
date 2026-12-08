@@ -5877,6 +5877,9 @@ void gc_heap::arena_initialize()
     arena_block_etw_running = 0;
     arena_pace_at_close_p = arena_enabled_p && GCConfig::GetGCArenaPaceAtClose();
     arena_reuse_p = arena_enabled_p && GCConfig::GetGCArenaReuseAtClose();
+    int64_t reset_gc_budget = GCConfig::GetGCArenaResetGCBudget();
+    arena_reset_gc_budget = (arena_reuse_p && (reset_gc_budget > 0)) ? (size_t)reset_gc_budget : 0;
+    arena_reset_bytes_since_gc = 0;
     arena_trace_p = arena_enabled_p && (GCConfig::GetGCArenaEscapeTrace() != 0);
     arena_safe_reset_p = arena_reuse_p && GCConfig::GetGCArenaSafeReset();
     // Set by arena_initialize_escape_table and arena_note_escape_barrier.
@@ -6702,6 +6705,13 @@ int gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
         arena->state = arena_closed;
         arena_update_busy (arena);
         arena_count (arena_cnt_scopes_closed, 1);
+        // The scope is closed: whatever happens now cannot change how.
+        if (arena_reset_budget_reached_p())
+        {
+            enter_spin_lock_msl (&more_space_lock_soh);
+            arena_pace_reset_budget();
+            leave_spin_lock (&more_space_lock_soh);
+        }
         return (empty_p ? arena_close_empty : arena_close_reset);
     }
 
@@ -6743,10 +6753,15 @@ int gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
     }
     arena_update_busy (arena);
 
-    // After the oracle has restarted the EE, never under its suspension.
+    // After the oracle has restarted the EE, never under its suspension, and
+    // after the scope was reset or folded (the GC cannot change which).
     if (folded_p)
     {
         arena_pace_gen0();
+    }
+    else
+    {
+        arena_pace_reset_budget();
     }
 
     leave_spin_lock (&more_space_lock_soh);
@@ -7012,6 +7027,13 @@ void gc_heap::arena_reset_scope (arena_state* arena, alloc_context* acontext)
             arena_count (arena_cnt_regions_reset_close, 1);
             arena_count (arena_cnt_bytes_reclaimed_close, (int64_t)reclaimed);
         }
+    }
+
+    // Reset budget (GCArenaResetGCBudget): the caller checks it once the
+    // close is complete (arena_pace_reset_budget).
+    if ((arena_reset_gc_budget != 0) && (reclaimed != 0))
+    {
+        Interlocked::ExchangeAdd64 (&arena_reset_bytes_since_gc, (int64_t)reclaimed);
     }
 
     arena->head = nullptr;
@@ -8213,8 +8235,21 @@ void gc_heap::arena_pace_gen0()
         return;
     }
 
-    size_t collection_count = dd_collection_count (dd0);
     dprintf (2, ("arena fold exhausted the gen0 budget (%zd), gc", dd_new_allocation (dd0)));
+    if (arena_trigger_gen0())
+    {
+        arena_count (arena_cnt_gcs_paced, 1);
+    }
+}
+
+// Starts the gen0 GC an ordinary gen0 allocation that found the budget
+// exhausted would start, the same way try_allocate_more_space does. Holding
+// more_space_lock_soh (workstation GC keeps it across the GC), in cooperative
+// mode, never under the oracle's suspension. Returns true if a GC ran.
+bool gc_heap::arena_trigger_gen0()
+{
+    dynamic_data* dd0 = dynamic_data_of (0);
+    size_t collection_count = dd_collection_count (dd0);
     enter_msl_status msl_status = trigger_gc_for_alloc (0, reason_alloc_soh, &more_space_lock_soh, false, mt_try_budget);
     if (msl_status != msl_entered)
     {
@@ -8222,9 +8257,42 @@ void gc_heap::arena_pace_gen0()
         FATAL_GC_ERROR();
     }
 
-    if (dd_collection_count (dd0) != collection_count)
+    return (dd_collection_count (dd0) != collection_count);
+}
+
+// Reset budget (GCArenaResetGCBudget): true when the bytes of scope objects
+// reset at close since the last GC began have reached the budget. A read
+// without the lock; arena_pace_reset_budget reads it again under the lock.
+bool gc_heap::arena_reset_budget_reached_p()
+{
+    return ((arena_reset_gc_budget != 0) &&
+            (VolatileLoadWithoutBarrier (&arena_reset_bytes_since_gc) >= (int64_t)arena_reset_gc_budget));
+}
+
+// Called on the closing thread in cooperative mode after a close that did not
+// fold (reset, or nothing to do), holding more_space_lock_soh and never while
+// arena_verify_suspend has the EE suspended. A reset charges nothing to the
+// gen0 budget (the memory is reused at once), so a thread whose scopes all
+// reset would never start a GC, and code that waits for one by allocating
+// garbage inside such scopes (GC/API/GC/GetGCMemoryInfo under
+// GCArenaAutoScope) would wait for ever. Once the bytes reset since the last
+// GC reach the budget, this starts an ordinary gen0 GC through the same path
+// as arena_pace_gen0. The close is complete by then: the budget never takes
+// part in the decision to reset or fold. Several threads may cross the budget
+// together; the first one's GC clears the count, so the others, re-reading it
+// under the lock, start none.
+void gc_heap::arena_pace_reset_budget()
+{
+    if (!arena_reset_budget_reached_p() || (settings.pause_mode == pause_no_gc))
     {
-        arena_count (arena_cnt_gcs_paced, 1);
+        return;
+    }
+
+    dprintf (2, ("arena resets reached the reset budget (%zd of %zd bytes), gc",
+        (size_t)arena_reset_bytes_since_gc, arena_reset_gc_budget));
+    if (arena_trigger_gen0())
+    {
+        arena_count (arena_cnt_gcs_reset_budget, 1);
     }
 }
 
