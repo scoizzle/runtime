@@ -1140,6 +1140,9 @@ public:
 // GetArenaCounter id (not a counter): 1 if GCArenaSafeReset is in effect
 // (reuse at close is on and arena scopes are enabled), 0 otherwise.
 #define GC_ARENA_SAFE_RESET_ENABLED (-2)
+// GetArenaCounter id (not a counter): 1 if a scope that enters (EnterArenaScope
+// returns true) is a reuse-mode scope (GCArenaReuseAtClose in effect), 0 otherwise.
+#define GC_ARENA_REUSE_ENABLED (-3)
 
 // Flags of IGCHeap::ExitArenaScopeChecked.
 #define GC_ARENA_CLOSE_FOLD           0x1   // fold instead of resetting
