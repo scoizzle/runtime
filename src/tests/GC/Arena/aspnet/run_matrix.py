@@ -29,6 +29,18 @@ SERVER = os.path.join(HERE, "server/bin/Release/net12.0/Server.dll")
 CLIENT = os.path.join(HERE, "client/bin/Release/net12.0/Client.dll")
 URL = "http://127.0.0.1:5077"
 LOCK_FILE = "/tmp/arena-build.lock"
+
+
+def repo_relative(obj):
+    """Recorded results name paths relative to the repo root (server log heads, client stack
+    traces and the output directory carry absolute paths of the checkout)."""
+    if isinstance(obj, str):
+        return obj.replace(REPO + os.sep, "")
+    if isinstance(obj, dict):
+        return {k: repo_relative(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [repo_relative(v) for v in obj]
+    return obj
 SERVER_CPUS = "0-7"
 CLIENT_CPUS = "8-11"
 
@@ -404,7 +416,7 @@ def main():
             ok = ok and line["c52"] == 0 and line["c53"] == 0
             out.append(line)
             print(json.dumps(line))
-        json.dump(out, open(os.path.join(a.out, "safety.json"), "w"), indent=1)
+        json.dump(repo_relative(out), open(os.path.join(a.out, "safety.json"), "w"), indent=1)
         return 0 if ok else 1
 
     if a.smoke:
@@ -441,7 +453,7 @@ def main():
                         raw.append({"cfg": cfg, "endpoint": ep, "conc": conc, "rep": rep, "failure": fail})
                     else:
                         raw.append({"cfg": cfg, "endpoint": ep, "conc": conc, "rep": rep, "result": res})
-                    json.dump({"raw": raw, "failures": failures}, open(os.path.join(a.out, "partial.json"), "w"))
+                    json.dump(repo_relative({"raw": raw, "failures": failures}), open(os.path.join(a.out, "partial.json"), "w"))
     cells = []
     for cfg in cfgs:
         dotnet, env, eps, concs, expect = CONFIGS[cfg]
@@ -453,7 +465,7 @@ def main():
                               "metrics": {m: agg(runs, m) for m in METRICS}})
     results = {"started": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(started)), "elapsedS": time.time() - started,
                "params": vars(a), "cells": cells, "failures": failures, "raw": raw}
-    json.dump(results, open(os.path.join(a.out, "results.json"), "w"), indent=1)
+    json.dump(repo_relative(results), open(os.path.join(a.out, "results.json"), "w"), indent=1)
     (write_heavy_md if a.heavy else write_md)(a.out, cells, failures, a)
     print(os.path.join(a.out, "results.md"))
     return 0

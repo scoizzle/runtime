@@ -1,13 +1,23 @@
 #!/usr/bin/env bash
 # Runs the Rt2 attack program for the requested configurations. Invoked by
-# run.sh under the machine lock; expects MAIN, ROOT, OUT and CSC in the
-# environment.
+# run.sh under the machine lock; expects DOTNET (the dotnet host of the SDK),
+# ROOT, OUT and CSC in the environment.
 set -u
+
+# The runtime roots: ARENA_CORE_ROOT_RELEASE and ARENA_CORE_ROOT_CHECKED, by
+# default artifacts/arena/Core_Root_cRelease and Core_Root_cChecked under ROOT.
+core_root_of() {
+  case "$1" in
+    cRelease) echo "${ARENA_CORE_ROOT_RELEASE:-$ROOT/artifacts/arena/Core_Root_cRelease}" ;;
+    cChecked) echo "${ARENA_CORE_ROOT_CHECKED:-$ROOT/artifacts/arena/Core_Root_cChecked}" ;;
+    *) echo "$ROOT/artifacts/arena/Core_Root_$1" ;;
+  esac
+}
 
 compile() {
   local cfg=$1
-  local crr="$ROOT/artifacts/arena/Core_Root_$cfg"
-  "$MAIN/.dotnet/dotnet" "$CSC" -nologo -nostdlib -noconfig -o+ \
+  local crr; crr="$(core_root_of "$cfg")"
+  "$DOTNET" "$CSC" -nologo -nostdlib -noconfig -o+ \
     $(for f in "$crr"/System.Private.CoreLib.dll "$crr"/System.Runtime.dll "$crr"/System.*.dll; do echo "-r:$f"; done | sort -u) \
     -out:"$OUT/Rt2.dll" \
     "$ROOT/src/tests/GC/Arena/redteam2/Rt2.cs" \
@@ -16,7 +26,7 @@ compile() {
 
 run_cfg() {
   local name=$1 cfg=$2 extra_env=${3:-}
-  local crr="$ROOT/artifacts/arena/Core_Root_$cfg"
+  local crr; crr="$(core_root_of "$cfg")"
   echo "== $name ($cfg) $extra_env"
   env DOTNET_gcServer=0 DOTNET_gcConcurrent=0 \
       DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 DOTNET_GCArenaSafeReset=1 \

@@ -40,6 +40,8 @@ All are off by default. With none set, no arena code path is taken.
 | `GCArenaForceGen0=1` | Every scope inert (all allocation stays in gen0) |
 | `GCArenaMaxSize`, `GCArenaQuantum`, `GCArenaPaceAtClose` | Cap, allocation quantum, gen0 pacing at close |
 | `GCArenaAutoScope=N` | Stress mode (needs U X S): every thread allocates inside scopes closed with the safe-reset decision every N slow-path allocations and at thread exit; `GCArenaAutoScopeLog=<path>` appends counters 60–63 per process. See `repo-suites-results.md` |
+| `GCArenaPoisonReset=1\|2`, `GCArenaPoisonQuarantine` | Detector for use after reset: the regions of a reset scope are poisoned (1) or also decommitted (2) and held in a quarantine of `GCArenaPoisonQuarantine` regions (default 4096) before reuse; a use reports `ARENA USE AFTER RESET` and aborts. Counters 64–65. See `stress-results.md` |
+| `GCArenaResetGCBudget` (default 1 GiB) | Reuse mode: once the bytes reset at close since the last GC reach this, the closing thread starts a gen0 GC (counter 66); 0 = reset bytes never start a GC. See `repo-suites-results.md` (F2) |
 
 Shorthand used below: **U X** = `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1` (unsafe reuse); **U X S** adds `GCArenaSafeReset=1` (safe reset); **V1/V2/V3** = `GCArenaVerifyClose`.
 
