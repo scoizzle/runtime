@@ -1569,6 +1569,8 @@ internal sealed class Run
         long seen = 0, withPause = 0, promotedTotal = 0, missingPromoted = 0;
         long listenerGen0 = 0, listenerGen1 = 0, listenerGen2 = 0;
         long[] pauses = new long[window];
+        long[] pausesGen0 = new long[window], pausesOlder = new long[window];
+        long withPauseGen0 = 0, withPauseOlder = 0;
         for (long idx = g0 + 1; idx <= h0; idx++)
         {
             int slot = (int)(idx & (GcListener.Capacity - 1));
@@ -1580,6 +1582,8 @@ internal sealed class Run
             if (pr >= 0) promotedTotal += pr; else missingPromoted++;
             long pt = GcListener.PauseTicks[slot];
             if (pt >= 0) pauses[withPause++] = pt;
+            if (pt >= 0 && depth == 0) pausesGen0[withPauseGen0++] = pt;
+            else if (pt >= 0) pausesOlder[withPauseOlder++] = pt;
         }
         Array.Sort(pauses, 0, (int)withPause);
 
@@ -1666,6 +1670,18 @@ internal sealed class Run
         j.Dbl("pauseP50Ms", Pct(pauses, withPause, 50) / 10000.0);
         j.Dbl("pauseP99Ms", Pct(pauses, withPause, 99) / 10000.0);
         j.Dbl("pauseMaxMs", withPause > 0 ? pauses[withPause - 1] / 10000.0 : 0);
+        // By the generation collected: gen0 only, gen1 or gen2.
+        Array.Sort(pausesGen0, 0, (int)withPauseGen0);
+        Array.Sort(pausesOlder, 0, (int)withPauseOlder);
+        long sumGen0 = 0, sumOlder = 0;
+        for (long i = 0; i < withPauseGen0; i++) sumGen0 += pausesGen0[i];
+        for (long i = 0; i < withPauseOlder; i++) sumOlder += pausesOlder[i];
+        j.Dbl("pauseGen0MeanMs", withPauseGen0 > 0 ? sumGen0 / 10000.0 / withPauseGen0 : 0);
+        j.Dbl("pauseGen0P99Ms", Pct(pausesGen0, withPauseGen0, 99) / 10000.0);
+        j.Dbl("pauseGen0SumMs", sumGen0 / 10000.0);
+        j.Dbl("pauseOlderMeanMs", withPauseOlder > 0 ? sumOlder / 10000.0 / withPauseOlder : 0);
+        j.Dbl("pauseOlderP99Ms", Pct(pausesOlder, withPauseOlder, 99) / 10000.0);
+        j.Dbl("pauseOlderSumMs", sumOlder / 10000.0);
         j.Num("peakRssBytes", ReadVmHwmBytes());
         j.Num("maxHeapAfterGcBytes", GcListener.MaxHeapAfterGc);
         j.Dbl("latP50Us", Pct(all, n, 50) * usPerTick);
@@ -1693,6 +1709,16 @@ internal sealed class Run
                 j.Dbl(name + "P99Us", Pct(v, n, 99) * usPerTick);
                 j.Dbl(name + "P999Us", Pct(v, n, 99.9) * usPerTick);
                 j.Dbl(name + "MaxUs", v[n - 1] * usPerTick);
+                // Iterations without a GC inside: the call's own cost.
+                double sumNoGc = 0;
+                long countNoGc = 0;
+                for (int t = 0; t < o.Threads; t++)
+                {
+                    long[] x = ticks[t];
+                    bool[] hit = _gcHit[t];
+                    for (int i = 0; i < x.Length; i++) if (!hit[i]) { sumNoGc += x[i]; countNoGc++; }
+                }
+                j.Dbl(name + "MeanNoGcUs", countNoGc > 0 ? sumNoGc / countNoGc * usPerTick : 0);
             }
         }
         foreach (int id in s_reportedCounters) j.Num("arena" + id + "_" + s_counterNames[id], arenaAfter[id] - arenaBefore[id]);
