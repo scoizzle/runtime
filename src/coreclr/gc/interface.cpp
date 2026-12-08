@@ -2895,4 +2895,19 @@ int GCHeap::TakeArenaEscapes(gc_alloc_context* acontext, gc_arena_escape* escape
 #endif //ARENA_SCOPES
 }
 
+bool GCHeap::EnterArenaScopeAuto(gc_alloc_context* acontext)
+{
+#ifdef ARENA_SCOPES
+    if (!gc_heap::arena_enter (static_cast<alloc_context*>(acontext), 0))
+    {
+        return false;
+    }
+    gc_heap::arena_count (arena_cnt_auto_opened, 1);
+    return true;
+#else
+    (void)acontext;
+    return false;
+#endif //ARENA_SCOPES
+}
+
 } // namespace SVR/WKS

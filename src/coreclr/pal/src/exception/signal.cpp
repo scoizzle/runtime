@@ -101,6 +101,12 @@ static bool g_crash_report_before_signal_chaining = false;
 static bool g_registered_sigterm_handler = false;
 static bool g_registered_activation_handler = false;
 
+// Arena poison mode (GCArenaPoisonReset, set by the EE when the GC asks for
+// it): asked about every SIGSEGV that is not a stack overflow; it returns true
+// after printing ARENA USE AFTER RESET when the fault address is memory of a
+// reset arena scope, and the process then aborts.
+extern "C" { bool (*g_arena_poison_fault_hook)(void* address) = nullptr; }
+
 struct sigaction g_previous_sigterm;
 #ifdef INJECT_ACTIVATION_SIGNAL
 struct sigaction g_previous_activation;
@@ -740,6 +746,12 @@ static void sigsegv_handler(int code, siginfo_t *siginfo, void *context)
         }
         else
         {
+            bool (*arenaPoisonFault)(void*) = g_arena_poison_fault_hook;
+            if ((arenaPoisonFault != nullptr) && arenaPoisonFault(siginfo->si_addr))
+            {
+                PROCAbort(SIGSEGV, siginfo, context);
+            }
+
             // Now that we know the SIGSEGV didn't happen due to a stack overflow, execute the common
             // hardware signal handler on the original stack.
 

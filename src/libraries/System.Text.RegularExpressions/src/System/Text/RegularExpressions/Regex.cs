@@ -571,7 +571,7 @@ namespace System.Text.RegularExpressions
                 ThrowHelper.ThrowArgumentOutOfRangeException(ExceptionArgument.length, ExceptionResource.LengthNotNegative);
             }
 
-            RegexRunner runner = Interlocked.Exchange(ref _runner, null) ?? CreateRunner();
+            RegexRunner runner = RentRunner(out bool pooled);
             try
             {
                 runner.InitializeTimeout(internalMatchTimeout);
@@ -603,7 +603,7 @@ namespace System.Text.RegularExpressions
             finally
             {
                 runner.runtext = null; // drop reference to text to avoid keeping it alive in a cache.
-                _runner = runner;
+                ReturnRunner(runner, pooled);
             }
         }
 
@@ -616,7 +616,7 @@ namespace System.Text.RegularExpressions
             // that takes in startat.
             Debug.Assert(startat <= input.Length);
 
-            RegexRunner runner = Interlocked.Exchange(ref _runner, null) ?? CreateRunner();
+            RegexRunner runner = RentRunner(out bool pooled);
             try
             {
                 runner.InitializeTimeout(internalMatchTimeout);
@@ -663,7 +663,7 @@ namespace System.Text.RegularExpressions
             }
             finally
             {
-                _runner = runner;
+                ReturnRunner(runner, pooled);
             }
         }
 
@@ -679,7 +679,7 @@ namespace System.Text.RegularExpressions
             Debug.Assert(inputString is null || inputSpan.SequenceEqual(inputString));
             Debug.Assert((uint)startat <= (uint)inputSpan.Length);
 
-            RegexRunner runner = Interlocked.Exchange(ref _runner, null) ?? CreateRunner();
+            RegexRunner runner = RentRunner(out bool pooled);
             try
             {
                 runner.runtext = inputString;
@@ -749,7 +749,7 @@ namespace System.Text.RegularExpressions
             finally
             {
                 runner.runtext = null; // drop reference to string to avoid keeping it alive in a cache.
-                _runner = runner;
+                ReturnRunner(runner, pooled);
             }
         }
 
@@ -791,6 +791,57 @@ namespace System.Text.RegularExpressions
             match.Text = null;
 
             return RegularExpressions.Match.Empty;
+        }
+
+        /// <summary>Takes the cached runner, or creates one.</summary>
+        /// <param name="pooled">True if the runner goes back to the cache (<see cref="ReturnRunner"/>).</param>
+        /// <remarks>
+        /// Inside an open arena scope (experimental GC prototype, GC._InArenaScope) the runner is created
+        /// fresh and never cached: it is then a scope object, so the input and the <see cref="RegularExpressions.Match"/> it
+        /// holds while it runs are scope-local, and nothing long-lived refers to the scope at its close.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private RegexRunner RentRunner(out bool pooled)
+        {
+            if (ArenaScopeQuery.InScope())
+            {
+                pooled = false;
+                return CreateRunner();
+            }
+
+            pooled = true;
+            return Interlocked.Exchange(ref _runner, null) ?? CreateRunner();
+        }
+
+        /// <summary>Puts a runner taken by <see cref="RentRunner"/> back in the cache if it came from it.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ReturnRunner(RegexRunner runner, bool pooled)
+        {
+            if (pooled)
+            {
+                _runner = runner;
+            }
+        }
+
+        /// <summary>Binds GC._InArenaScope (experimental arena scope prototype) once, if the runtime has it.</summary>
+        private static class ArenaScopeQuery
+        {
+            private static readonly Func<bool>? s_inScope = Bind();
+
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal static bool InScope() => s_inScope is { } inScope && inScope();
+
+            private static Func<bool>? Bind()
+            {
+                try
+                {
+                    return typeof(GC).GetMethod("_InArenaScope", BindingFlags.NonPublic | BindingFlags.Static)?.CreateDelegate<Func<bool>>();
+                }
+                catch (Exception)
+                {
+                    return null;
+                }
+            }
         }
 
         /// <summary>Creates a new runner instance.</summary>

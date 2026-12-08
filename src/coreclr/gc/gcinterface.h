@@ -127,6 +127,12 @@ struct WriteBarrierParameters
     // a scope); arena_escape_uncovered names the first such path.
     bool arena_escape_barrier_installed;
     const char* arena_escape_uncovered;
+
+    // Arena scope prototype (GCArenaPoisonReset). Used for WriteBarrierOp::Initialize only.
+    // Null unless poison mode is on. Otherwise the EE calls it from its SIGSEGV handler with
+    // the fault address: it returns true after printing ARENA USE AFTER RESET when the
+    // address is in memory of a reset scope that is still quarantined (the EE then aborts).
+    bool (*arena_poison_fault)(void* address);
 };
 
 // Values of the arena escape table (see WriteBarrierParameters::arena_escape_table).
@@ -1134,12 +1140,27 @@ public:
     // *dropped to the escapes it could not keep. Returns -1 when attribution
     // is off (the caller need not call again).
     virtual int TakeArenaEscapes(gc_alloc_context* acontext, gc_arena_escape* escapes, int max_count, int* dropped) PURE_VIRTUAL
+    // Auto-scope stress mode (GCArenaAutoScope): EnterArenaScope with no hint,
+    // counted in counter 60. The EE closes such a scope with
+    // ExitArenaScopeChecked and GC_ARENA_CLOSE_AUTO.
+    virtual bool EnterArenaScopeAuto(gc_alloc_context* acontext) PURE_VIRTUAL
 };
 
 #define GC_ARENA_UNCHARGED_BYTES (-1)
+// GetArenaCounter id (not a counter): unused bytes of the quantum this context's
+// open scope has parked (the thread's gen0 quantum, or the arena quantum while an
+// allocation is diverted). They were charged to GetTotalAllocatedBytes when the
+// quantum was handed out but are not in the context, so
+// GetTotalAllocatedBytesPrecise subtracts them as it does the context's own.
+// Valid with the EE suspended.
+#define GC_ARENA_PARKED_UNUSED_BYTES (-3)
 // GetArenaCounter id (not a counter): 1 if GCArenaSafeReset is in effect
 // (reuse at close is on and arena scopes are enabled), 0 otherwise.
 #define GC_ARENA_SAFE_RESET_ENABLED (-2)
+// GetArenaCounter id (not a counter): 1 if a scope that enters (EnterArenaScope
+// returns true) is a reuse-mode scope (GCArenaReuseAtClose in effect), 0 otherwise.
+// Read by CoreLib (GC._InArenaScope, GC.CoreCLR.cs).
+#define GC_ARENA_REUSE_ENABLED (-4)
 
 // Flags of IGCHeap::ExitArenaScopeChecked.
 #define GC_ARENA_CLOSE_FOLD           0x1   // fold instead of resetting
@@ -1147,6 +1168,7 @@ public:
 #define GC_ARENA_CLOSE_STACK_CLEARED  0x4   // ... and the precise walk cleared every hit
 #define GC_ARENA_CLOSE_ROOT_HIT       0x8   // a root outside the stack frames refers into the scope
 #define GC_ARENA_CLOSE_SKIPPED        0x10  // the per-site back-off skipped the check
+#define GC_ARENA_CLOSE_AUTO           0x80  // an auto scope (GCArenaAutoScope): counted in counters 61 to 63
 
 // One reference into an arena scope that broke the contract, recorded by the
 // oracle in attribution mode (GCArenaVerifyClose=3) while the EE is

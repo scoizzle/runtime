@@ -40,9 +40,34 @@ public:
     // usual. The thread is in cooperative mode.
     static bool CheckAndExit(gc_alloc_context* acontext);
 
+    // Auto-scope stress mode (GCArenaAutoScope=N, see arenaclosecheck.cpp):
+    // true when N > 0 and safe reset is in effect.
+    static bool IsAutoScopeEnabled(gc_alloc_context* acontext)
+    {
+        LIMITED_METHOD_CONTRACT;
+        int every = s_autoEvery;
+        if (every < 0)
+        {
+            every = QueryAutoScope(acontext);
+        }
+        return (every > 0);
+    }
+
+    // Called by Alloc (gchelpers.cpp) for every allocation that reaches the
+    // allocation slow path, before the GC allocates: opens the thread's auto
+    // scope, or closes it (with the safe-reset decision) and reopens it every
+    // N calls. Does nothing while the thread is in an explicit scope.
+    static void AutoScopeOnAlloc(gc_alloc_context* acontext);
+
+    // Closes the thread's auto scope with the safe-reset decision, if one is
+    // open: before an explicit scope is entered, and at thread exit.
+    static void AutoScopeClose(gc_alloc_context* acontext);
+
 private:
     static int QueryEnabled(gc_alloc_context* acontext);
+    static int QueryAutoScope(gc_alloc_context* acontext);
     static int s_enabled;
+    static int s_autoEvery;
 };
 
 // gcenv.ee.cpp: reports the thread's roots outside its stack frames the way

@@ -98,11 +98,13 @@
 #include <minipal/time.h>
 #include <minipal/cpufeatures.h>
 #include <dlfcn.h>
+#include <unistd.h>
 #if defined(TARGET_AMD64) && defined(TARGET_LINUX)
 #include <immintrin.h>
 #endif
 
 int ArenaCloseCheck::s_enabled = -1;
+int ArenaCloseCheck::s_autoEvery = -1;
 
 int ArenaCloseCheck::QueryEnabled(gc_alloc_context* acontext)
 {
@@ -1060,12 +1062,276 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Auto-scope stress mode (DOTNET_GCArenaAutoScope=N, needs safe reset). Every
+// managed thread that allocates runs inside arena scopes it never asked for,
+// so code that has never heard of scopes exercises safe reset:
+//   - Opened by AutoScopeOnAlloc, called from Alloc (gchelpers.cpp) for every
+//     allocation that reaches the allocation slow path (the JIT helpers'
+//     fallback RhpGcAlloc and every allocation made by the runtime itself),
+//     when the thread has no scope open.
+//   - Closed there, and reopened at once, on the N-th such allocation after
+//     the open; closed before an explicit scope is entered (the explicit
+//     scope then behaves as today; no auto scope opens inside it); closed at
+//     thread exit (Thread::CooperativeCleanup).
+// Every close is decided as a normal close: the GC folds a scope with a
+// recorded escape (escape record), and otherwise resets it only when no root
+// of the closing thread refers into it. The roots are found exactly, with no
+// conservative scan and no cache: the roots outside the stack frames (step 1
+// of RunCheck) and then a precise walk of every frame of the thread with the
+// GC's own stack crawl callback, from the thread's top Frame, as
+// ScanStackRoots does in a GC. Alloc is a GC-safe point (GC_TRIGGERS; a GC
+// can start inside it, and GCStress forces one at the same line), so what the
+// walk reports there is everything a GC would report: the managed caller's
+// callee-saved registers are reported through the transition Frame the
+// allocation helper pushed (RhpGcAlloc's DynamicHelperFrame over the
+// TransitionBlock that saved them), no GC reference is live in a
+// caller-saved register across a helper call, and native runtime frames
+// protect their references with GCFrames (step 1). A slot no GC would report
+// is dead, by the argument of the explicit close check. At the explicit
+// enter and at thread exit the top Frame is the QCall's InlinedCallFrame or
+// none, which a GC walks the same way.
+
+namespace
+{
+    struct ArenaAuto
+    {
+        uint32_t allocs;    // slow-path allocations since the open
+        bool open;          // this thread's auto scope is open
+        bool busy;          // re-entrancy guard
+    };
+
+    PLATFORM_THREAD_LOCAL ArenaAuto t_arenaAuto;
+
+    StackWalkAction ArenaAutoCrawl(CrawlFrame* pCF, VOID* pData)
+    {
+        WRAPPER_NO_CONTRACT;
+        ArenaCheck* check = (ArenaCheck*)pData;
+        GcStackCrawlCallBack(pCF, &check->gcctx);
+        return check->hit ? SWA_ABORT : SWA_CONTINUE;
+    }
+
+    // GC_ARENA_CLOSE_* flags of an auto close: every root of the thread a GC
+    // would report here, none skipped.
+    uint32_t AutoCheck(Thread* pThread, uint8_t* const* ranges, size_t count)
+    {
+        CONTRACTL
+        {
+            NOTHROW;
+            GC_NOTRIGGER;
+            MODE_COOPERATIVE;
+        }
+        CONTRACTL_END;
+
+        ArenaCheck check;
+        check.ranges = ranges;
+        check.count = count;
+        uint8_t* lo = ranges[0];
+        uint8_t* hi = ranges[1];
+        for (size_t i = 1; i < count; i++)
+        {
+            lo = min(lo, ranges[2 * i]);
+            hi = max(hi, ranges[2 * i + 1]);
+        }
+        check.lo = lo;
+        check.span = (size_t)(hi - lo);
+        check.hit = false;
+        check.hits = NULL;
+        check.hitCount = 0;
+        check.prof = NULL;
+
+        // As ScanStackRoots: the stack limit is the top Frame, or the call-site
+        // SP of an InlinedCallFrame with an active call.
+        Frame* pTopFrame = pThread->GetFrame();
+        TADDR topStack = (TADDR)pTopFrame;
+        if (InlinedCallFrame::FrameHasActiveCall(pTopFrame))
+        {
+            topStack = (TADDR)((InlinedCallFrame*)pTopFrame)->GetCallSiteSP();
+        }
+        check.sc.thread_under_crawl = pThread;
+        check.sc.stack_limit = topStack;
+        check.sc.promotion = TRUE;
+        check.sc._unused1 = &check;
+        if (ArenaCloseCheckScanThreadRoots(pThread, &ArenaCheckPromote, &check.sc) || check.hit)
+        {
+            return GC_ARENA_CLOSE_FOLD | GC_ARENA_CLOSE_ROOT_HIT;
+        }
+
+        check.gcctx.f = &ArenaCheckPromote;
+        check.gcctx.sc = &check.sc;
+        check.gcctx.cf = NULL;
+        check.gcctx.pScannedSlots = NULL;
+        {
+            ENABLE_FORBID_GC_LOADER_USE_IN_THIS_SCOPE();
+            pThread->StackWalkFrames(&ArenaAutoCrawl, &check,
+                ALLOW_ASYNC_STACK_WALK | ALLOW_INVALID_OBJECTS | GC_FUNCLET_REFERENCE_REPORTING | GC_ROOT_SCAN);
+        }
+        delete check.gcctx.pScannedSlots;
+        return check.hit ? (GC_ARENA_CLOSE_FOLD | GC_ARENA_CLOSE_STACK_HIT) : 0;
+    }
+
+    void AutoClose(gc_alloc_context* acontext)
+    {
+        CONTRACTL
+        {
+            NOTHROW;
+            GC_TRIGGERS;
+            MODE_COOPERATIVE;
+        }
+        CONTRACTL_END;
+
+        IGCHeap* pHeap = GCHeapUtilities::GetGCHeap();
+        int64_t start = minipal_hires_ticks();
+        uint32_t flags = GC_ARENA_CLOSE_AUTO;
+        uint8_t* ranges[2 * ARENA_MAX_RANGES];
+        size_t count = pHeap->GetArenaScopeRanges(acontext, ranges, ARENA_MAX_RANGES);
+        if (count > ARENA_MAX_RANGES)
+        {
+            flags |= GC_ARENA_CLOSE_FOLD;
+        }
+        else if (count != 0)
+        {
+            flags |= AutoCheck(GetThread(), ranges, count);
+        }
+        // count == 0: nothing to check (no region, or the GC folds anyway:
+        // an escape was recorded or safe reset is not covered).
+        pHeap->ExitArenaScopeChecked(acontext, flags, (uint64_t)(minipal_hires_ticks() - start));
+        t_arenaAuto.open = false;
+        t_arenaAuto.allocs = 0;
+    }
+
+    // DOTNET_GCArenaAutoScopeLog=<path>: one line appended at process exit
+    // with the auto-scope counters (60 to 63).
+    char s_autoLogPath[512];
+
+    void AutoLogAtExit()
+    {
+        LIMITED_METHOD_CONTRACT;
+        IGCHeap* pHeap = GCHeapUtilities::GetGCHeap();
+        FILE* f = fopen(s_autoLogPath, "a");
+        if (f == NULL)
+        {
+            return;
+        }
+        fprintf(f, "pid=%u opened=%lld reset=%lld folded=%lld empty=%lld\n", (unsigned)getpid(),
+            (long long)pHeap->GetArenaCounter(NULL, 60), (long long)pHeap->GetArenaCounter(NULL, 61),
+            (long long)pHeap->GetArenaCounter(NULL, 62), (long long)pHeap->GetArenaCounter(NULL, 63));
+        fclose(f);
+    }
+}
+
+int ArenaCloseCheck::QueryAutoScope(gc_alloc_context* acontext)
+{
+    LIMITED_METHOD_CONTRACT;
+    static const CLRConfig::ConfigDWORDInfo info = { W("GCArenaAutoScope"), 0, CLRConfig::LookupOptions::Default };
+    int every = (int)CLRConfig::GetConfigValue(info);
+    if ((every < 0) || !IsEnabled(acontext))
+    {
+        every = 0;
+    }
+    if ((every > 0) && (InterlockedCompareExchange((LONG*)&s_autoEvery, every, -1) == -1))
+    {
+        const char* path = getenv("DOTNET_GCArenaAutoScopeLog");
+        size_t length = (path != NULL) ? strlen(path) : 0;
+        if ((length != 0) && (length < sizeof(s_autoLogPath)))
+        {
+            memcpy(s_autoLogPath, path, length + 1);
+            atexit(&AutoLogAtExit);
+        }
+    }
+    s_autoEvery = every;
+    return every;
+}
+
+void ArenaCloseCheck::AutoScopeOnAlloc(gc_alloc_context* acontext)
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_TRIGGERS;
+        MODE_COOPERATIVE;
+    }
+    CONTRACTL_END;
+
+    ArenaAuto* a = &t_arenaAuto;
+    if (a->busy)
+    {
+        return;
+    }
+    a->busy = true;
+    IGCHeap* pHeap = GCHeapUtilities::GetGCHeap();
+    bool openOnContext = (pHeap->GetArenaCounter(acontext, 0) != 0);
+    if (a->open && !openOnContext)
+    {
+        // Closed behind our back (cannot happen today: an explicit exit only
+        // follows an explicit enter, which closes the auto scope first).
+        a->open = false;
+    }
+    if (a->open)
+    {
+        if (++a->allocs >= (uint32_t)s_autoEvery)
+        {
+            AutoClose(acontext);
+            openOnContext = false;
+        }
+    }
+    // An explicit scope is open: today's behaviour.
+    if (!a->open && !openOnContext && pHeap->EnterArenaScopeAuto(acontext))
+    {
+        a->open = true;
+        a->allocs = 0;
+    }
+    a->busy = false;
+}
+
+void ArenaCloseCheck::AutoScopeClose(gc_alloc_context* acontext)
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_TRIGGERS;
+        MODE_COOPERATIVE;
+    }
+    CONTRACTL_END;
+
+    ArenaAuto* a = &t_arenaAuto;
+    if (!a->open || a->busy)
+    {
+        return;
+    }
+    a->busy = true;
+    if (GCHeapUtilities::GetGCHeap()->GetArenaCounter(acontext, 0) != 0)
+    {
+        AutoClose(acontext);
+    }
+    a->open = false;
+    a->allocs = 0;
+    a->busy = false;
+}
+
 #else // TARGET_AMD64 && TARGET_LINUX
 
 bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
 {
     LIMITED_METHOD_CONTRACT;
     return false;
+}
+
+int ArenaCloseCheck::QueryAutoScope(gc_alloc_context* acontext)
+{
+    LIMITED_METHOD_CONTRACT;
+    s_autoEvery = 0;
+    return 0;
+}
+
+void ArenaCloseCheck::AutoScopeOnAlloc(gc_alloc_context* acontext)
+{
+    LIMITED_METHOD_CONTRACT;
+}
+
+void ArenaCloseCheck::AutoScopeClose(gc_alloc_context* acontext)
+{
+    LIMITED_METHOD_CONTRACT;
 }
 
 #endif // TARGET_AMD64 && TARGET_LINUX

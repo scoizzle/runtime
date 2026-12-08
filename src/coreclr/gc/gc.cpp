@@ -640,6 +640,7 @@ void stomp_write_barrier_initialize(uint8_t* ephemeral_low, uint8_t* ephemeral_h
 
 #ifdef ARENA_SCOPES
     args.arena_escape_table = g_gc_arena_escape_table;
+    args.arena_poison_fault = gc_heap::arena_poison_enabled_p() ? &gc_heap::arena_poison_fault : nullptr;
 #endif //ARENA_SCOPES
 
     GCToEEInterface::StompWriteBarrier(&args);
@@ -1400,6 +1401,8 @@ size_t       gc_heap::arena_max_size = 0;
 size_t       gc_heap::arena_quantum = 0;
 bool         gc_heap::arena_verify_close_p = false;
 bool         gc_heap::arena_pace_at_close_p = false;
+size_t       gc_heap::arena_reset_gc_budget = 0;
+int64_t      gc_heap::arena_reset_bytes_since_gc = 0;
 bool         gc_heap::arena_reuse_p = false;
 bool         gc_heap::arena_trace_p = false;
 bool         gc_heap::arena_safe_p = false;
@@ -1419,6 +1422,14 @@ int32_t      gc_heap::arena_busy_count = 0;
 int64_t      gc_heap::arena_block_alloc_pending = 0;
 int64_t      gc_heap::arena_block_etw_running = 0;
 arena_state* gc_heap::arena_open_list = nullptr;
+int          gc_heap::arena_poison_mode = 0;
+arena_quarantine_entry* gc_heap::arena_quarantine = nullptr;
+size_t       gc_heap::arena_quarantine_capacity = 0;
+size_t       gc_heap::arena_quarantine_first = 0;
+size_t       gc_heap::arena_quarantine_count = 0;
+uint64_t     gc_heap::arena_poison_seq = 0;
+size_t       gc_heap::arena_quarantine_bytes = 0;
+uint8_t*     gc_heap::arena_poison_base = nullptr;
 int64_t      gc_heap::arena_counters[arena_cnt_count];
 bool         gc_heap::arena_left_in_place_p = false;
 #endif //ARENA_SCOPES
