@@ -376,13 +376,13 @@ internal static class Program
     // wrongly reset would be corrupted or freed.
     private static void Churn(long seed)
     {
-        for (int i = 0; i < 50; i++)
+        for (int i = 0; i < Scale(50); i++)
         {
             CleanScope(seed + i, 400);
         }
         GC.Collect();
         GC.Collect();
-        for (int i = 0; i < 10; i++)
+        for (int i = 0; i < Scale(10); i++)
         {
             CleanScope(seed + 100 + i, 400);
         }
@@ -707,7 +707,8 @@ internal static class Program
             for (int i = 0; i < scopes; i++)
             {
                 long seed = (id * 100000) + (i * 10);
-                if (rnd.Next(100) < 5)
+                // With few scopes (--div) the last one keeps if none did.
+                if ((rnd.Next(100) < 5) || ((i == scopes - 1) && (kept.Count == 0)))
                 {
                     kept.Add((KeepOpener(seed, 3), seed));
                 }
@@ -957,6 +958,11 @@ internal static class Program
                 long seed = 1000000 + (id * 100000) + (i * 10);
                 int depth = rnd.Next(0, 12);
                 int kind = rnd.Next(100);
+                // With few closes (--div) the last one keeps if none did.
+                if ((i == scopes - 1) && (kept.Count == 0))
+                {
+                    kind = 0;
+                }
                 if (kind < 4)
                 {
                     kept.Add((AtDepth(depth, () => SmearKeep(seed)), seed));

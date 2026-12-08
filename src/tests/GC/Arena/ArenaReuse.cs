@@ -138,6 +138,11 @@ internal static class Program
 
     private static int Scale(int n) => Math.Max(1, n / s_div);
 
+    // DOTNET_GCArenaPoisonReset (1 or 2): a reset quarantines the scope's
+    // region and caches a fresh one from the free list instead of reusing it,
+    // so expectations about what reusing the same region costs do not apply.
+    private static bool s_poison;
+
     // A "must reset" expectation: relaxed under --stress.
     private static void CheckReset(bool condition, string what)
     {
@@ -201,6 +206,8 @@ internal static class Program
             !GCSettings.IsServerGC;
         s_reuse = s_active && Environment.GetEnvironmentVariable("DOTNET_GCArenaReuseAtClose") == "1";
         s_safe = s_reuse && Environment.GetEnvironmentVariable("DOTNET_GCArenaSafeReset") == "1";
+        string poisonText = Environment.GetEnvironmentVariable("DOTNET_GCArenaPoisonReset");
+        s_poison = s_reuse && !string.IsNullOrEmpty(poisonText) && poisonText != "0";
         string verifyText = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose");
         s_verify = s_active && (verifyText == "1" || verifyText == "2" || verifyText == "3");
         s_countMode = s_active && (verifyText == "2" || verifyText == "3");
@@ -265,7 +272,12 @@ internal static class Program
             if (s_verify)
             {
                 s_test = "verify-close";
-                Check(C(VerifyChecks) > verifyChecksBefore, "counter 13 did not grow with GCArenaVerifyClose=" + verifyText);
+                // Under safe reset the oracle checks only closes that reset; under
+                // --stress a run may reset none (every scope spilled at a GC).
+                if (!(s_safe && s_stress))
+                {
+                    Check(C(VerifyChecks) > verifyChecksBefore, "counter 13 did not grow with GCArenaVerifyClose=" + verifyText);
+                }
             }
         }
         catch (TestFailure failure)
@@ -637,7 +649,8 @@ internal static class Program
         // About 100 KB with a 16 KB hint, then about 10 MB (more than two
         // regions) with a 64 KB hint.
         long expectedGraph = Graph(4, GraphCount);
-        long expectedChain = Chain(5, 10_000);
+        int chainCount = Math.Max(100, Scale(10_000));
+        long expectedChain = Chain(5, chainCount);
         for (int round = 0; round < 3; round++)
         {
             long c34 = C(SlowPathAllocs);
@@ -649,7 +662,7 @@ internal static class Program
             }
 
             long c5 = C(RegionsAcquired), c7 = C(RegionsFoldedCap);
-            sum = Scoped(64 * 1024, Body.Chain, 5, 10_000, null);
+            sum = Scoped(64 * 1024, Body.Chain, 5, chainCount, null);
             Check(sum == expectedChain, $"round {round}: chain checksum {sum} != {expectedChain}");
             if (s_active && (C(RegionsFoldedCap) == c7))
             {
@@ -761,7 +774,7 @@ internal static class Program
 
     private static void TestGcMidScope()
     {
-        const int Count = 4000;
+        int Count = Math.Max(50, Scale(4000));
         for (int round = 0; round < 3; round++)
         {
             nuint hint = (round == 1) ? 0 : (nuint)(256 * 1024);
@@ -770,7 +783,7 @@ internal static class Program
             Check(expected != long.MinValue, "unscoped run changed across GCs");
 
             pres = MakePres(16);   // fresh gen0 objects for the scope to refer to
-            long c8 = C(8);
+            long c8 = C(8), c32 = C(RegionsResetAtClose);
             long sum = Scoped(hint, Body.GcMid, 300 + round, Count, pres);
             Check(sum == expected, $"round {round}: checksum {sum} != {expected} (MinValue = changed across GCs in the scope)");
             for (int i = 0; i < pres.Length; i++)
@@ -779,7 +792,11 @@ internal static class Program
             }
             if (s_active)
             {
-                Check(C(8) > c8, $"round {round}: the gen2 GC in the scope did not fold it (counter 8)");
+                // Under GC stress every stress GC may be a blocking gen2 GC that
+                // spills the scope before its first allocation (0 regions folded,
+                // counter 8 unchanged): there the scope must still not be reset.
+                Check((C(8) > c8) || (s_stress && (C(RegionsResetAtClose) == c32)),
+                    $"round {round}: the gen2 GC in the scope did not fold it (counter 8)");
             }
 
             // Later scopes on the thread work.
@@ -934,20 +951,23 @@ internal static class Program
         // scope spans regions; the reset keeps the first and releases the rest.
         // The next scopes (one spanning regions, one small) must see zeroed
         // memory everywhere.
-        long expectedFill = Fill(9, 5000);
+        // --div makes the scopes smaller than a region (single-region resets).
+        int fillCount = Math.Max(60, Scale(5000));
+        int zeroCount = Math.Max(60, Scale(4000));
+        long expectedFill = Fill(9, fillCount);
         foreach (nuint hint in new nuint[] { 128 * 1024, 0 })
         {
             for (int round = 0; round < 3; round++)
             {
                 long c5 = C(RegionsAcquired), c7 = C(RegionsFoldedCap);
-                long sum = Scoped(hint, Body.Fill, 9, 5000, null);
+                long sum = Scoped(hint, Body.Fill, 9, fillCount, null);
                 Check(sum == expectedFill, $"hint {hint} round {round}: fill checksum {sum} != {expectedFill}");
                 if (s_active && (C(RegionsFoldedCap) == c7))
                 {
                     CheckReset(C(RegionsAcquired) - c5 >= 1, $"hint {hint} round {round}: a 6.5 MB scope acquired {C(RegionsAcquired) - c5} regions");
                 }
 
-                long bad = Scoped(hint, Body.CheckZero, 0, 4000, null);
+                long bad = Scoped(hint, Body.CheckZero, 0, zeroCount, null);
                 Check(bad == 0, $"hint {hint} round {round}: multi-region scope after a multi-region reset saw {bad} non-zero elements");
 
                 bad = Scoped(hint, Body.CheckZero, 0, 60, null);
@@ -1045,7 +1065,7 @@ internal static class Program
         {
             Check(C(SizedEnters) - c30 == scopes, $"counter 30 grew by {C(SizedEnters) - c30}, expected {scopes}");
         }
-        if (s_reuse)
+        if (s_reuse && !s_poison)
         {
             CheckReset(maxCleared < 64 * 1024,
                 $"an enter after the first cleared {maxCleared} bytes (counter 35; {totalCleared} over {scopes - 1} scopes)");

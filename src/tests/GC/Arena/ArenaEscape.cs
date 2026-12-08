@@ -85,6 +85,8 @@ internal static class Program
     // counts are relaxed; an escaping scope must still never be reset, and
     // every data check stays.
     private static bool s_stress;
+    // --div <n>: divides the long loop counts (stress runs).
+    private static int s_div = 1;
 
     private static void Check(bool condition, string what)
     {
@@ -109,7 +111,8 @@ internal static class Program
             }
             else if (args[i] == "--div" && i + 1 < args.Length)
             {
-                ScopesPerThread = Math.Max(1, 2000 / Math.Max(1, int.Parse(args[++i])));
+                s_div = Math.Max(1, int.Parse(args[++i]));
+                ScopesPerThread = Math.Max(1, 2000 / s_div);
             }
             else
             {
@@ -514,12 +517,12 @@ internal static class Program
     private static void Churn(Outside outside)
     {
         long expected = Graph(7, 200);
-        for (int i = 0; i < 20; i++)
+        for (int i = 0; i < Math.Max(2, 20 / s_div); i++)
         {
             Check(Scoped(Body.Graph, 7, outside) == expected, "a later scope had a wrong checksum");
         }
         GC.Collect();
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < Math.Max(1, 5 / s_div); i++)
         {
             Check(Scoped(Body.Graph, 7, outside) == expected, "a later scope had a wrong checksum after GC");
         }
@@ -541,7 +544,8 @@ internal static class Program
     private static void TestGen0Object()
     {
         var outside = NewOutside();
-        Check(GC.GetGeneration(outside.Holder) == 0, "the holder is not in gen0");
+        // Under GC stress a stress GC may already have promoted the holder.
+        Check(s_stress || (GC.GetGeneration(outside.Holder) == 0), "the holder is not in gen0");
         Counters d = One(Body.StoreField, 202, outside, out _);
         CheckEscaped(d, EscapesStore);
         Churn(outside);
