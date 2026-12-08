@@ -741,9 +741,11 @@ internal sealed class Model
     private long DeepHash(int uid, Dictionary<int, int> seen)
     {
         if (uid < 0) return 1;
+        MObj o = Objs[uid];
+        // Strings by value: string operations may return an existing instance.
+        if (o.Kind == K.Str) return Shallow(uid);
         if (seen.TryGetValue(uid, out int idx)) return H.Mix(2, idx);
         seen[uid] = seen.Count;
-        MObj o = Objs[uid];
         long h = Shallow(uid);
         if (o.Kind == K.StructArr)
         {
@@ -840,6 +842,7 @@ internal static class Walk
     private static long DeepHash(object a, Dictionary<object, int> seen)
     {
         if (a == null) return 1;
+        if (a is string) return Shallow(a);
         if (seen.TryGetValue(a, out int idx)) return H.Mix(2, idx);
         seen[a] = seen.Count;
         long h = Shallow(a);
