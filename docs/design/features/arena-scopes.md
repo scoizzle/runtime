@@ -176,7 +176,7 @@ No testing proves the absence of a memory-safety bug. This section lists what wa
 
 - *Conservative stack scanning.* With `DOTNET_gcConservative=1` safe reset is unsound: the stock GC then keeps an object alive and in place for a native stack word or an unreported register, and the close check ignores those. Six native-code attacks reproduce it. For the precise GC the same review proved the shortcut in question case by case (`src/tests/GC/Arena/docs/safety-case-3.md`, on `t3/arena-shortcut2`). Being closed as a class: scopes will do nothing in any configuration where stack roots are reported conservatively.
 - *A large object in a scope region* when a size hint above about 85 KB is passed (found by the fuzzer). Fixed on the merged branch; verification in progress.
-- *An unexplained test result*: with diagnostic logging on, one multi-threaded close-check test counts a few more resets than clean closes. Not reproduced without logging or under the oracle. Treated as a possible safe-reset miss until explained.
+- *A test result that looked like a wrongly reset scope, now explained*: one multi-threaded close-check test sometimes counted a few more resets than clean closes. The test's own count was 8 too low (one uncounted clean scope per thread). Checked close by close, no scope holding a live reference was reset in about 148,000 such closes; the integrator reproduced the failure with the original test (11 of 12 runs with logging, 3 of 12 without) and 28 of 28 passes with the corrected one.
 
 | Evidence | Result | Status |
 |---|---|---|
