@@ -22,6 +22,7 @@ The prototype contains more than should be proposed first. The proposal is the s
 | 8 | A public API marked experimental (`[Experimental]`), so it can ship without a compatibility promise | **Not done.** The entry points are internal |
 | 9 | Tests in the repository's conventions, and one diagnostic that re-derives reachability at close (the oracle) | Built; the tests are ordinary `GC` tree tests |
 | 10 | Evidence: real-request measurements, the safety case with the attacks made on it, the repository's suites, and the repository's 48-hour GC stress run | All but the 48-hour run and the fuzzer campaign are done |
+| 11 | A scope that follows an operation across `await` and thread hops (`AsyncAllocationScope`): the arena travels with the `ExecutionContext`, every thread running the operation allocates in it, and its memory is released at the next GC if nothing in it was marked | **Not built.** Added to the minimum after the first drafts, because the awaiting shape is where the stock GC does worst and most server code is asynchronous. A design study exists (`src/tests/GC/Arena/docs/flow-arena-design.md`); implementation and its safety case are in progress. Nothing in the measurements or safety evidence below covers it yet |
 
 **Beyond the minimum** (built or studied, and deliberately not part of the first proposal):
 
@@ -30,7 +31,6 @@ The prototype contains more than should be proposed first. The proposal is the s
 - library changes that keep the gain, starting with Regex creating its runner inside the scope (built and verified);
 - poison mode, the auto-scope stress mode and escape tracing (built; used to produce the evidence);
 - resetting or folding scopes while a background GC is in progress, beyond simply standing aside;
-- scopes that follow a request across `await`;
 - routing by allocation site with dynamic PGO;
 - architectures other than x64, Windows and macOS as supported platforms, NativeAOT (where enabling would be a publish-time choice).
 
@@ -58,7 +58,7 @@ The usual remedy is a larger gen0 budget. On the 145 KB synchronous shape a 256 
 3. No cost when the feature is off.
 4. No new object model: scope objects are ordinary objects of ordinary types, allocated by ordinary `new`, usable by any existing library code.
 
-Non-goals for this prototype: scopes that span an `await`; server GC and background GC; platforms other than Linux x64. Each is discussed under "Limits and open questions".
+Not in the prototype as measured here: scopes that span an `await` (now part of the proposal, being built); background GC; platforms other than Linux x64. Each is discussed under "Limits and open questions".
 
 ## Why existing mechanisms do not cover this
 
@@ -172,6 +172,12 @@ With no switch set, the stock write barrier is installed, so ordinary reference 
 
 No testing proves the absence of a memory-safety bug. This section lists what was tried.
 
+**Known breaks and open questions in the published branch** (each is also in `src/tests/GC/Arena/README.md`):
+
+- *Conservative stack scanning.* With `DOTNET_gcConservative=1` safe reset is unsound: the stock GC then keeps an object alive and in place for a native stack word or an unreported register, and the close check ignores those. Six native-code attacks reproduce it. For the precise GC the same review proved the shortcut in question case by case (`src/tests/GC/Arena/docs/safety-case-3.md`, on `t3/arena-shortcut2`). Being closed as a class: scopes will do nothing in any configuration where stack roots are reported conservatively.
+- *A large object in a scope region* when a size hint above about 85 KB is passed (found by the fuzzer). Fixed on the merged branch; verification in progress.
+- *An unexplained test result*: with diagnostic logging on, one multi-threaded close-check test counts a few more resets than clean closes. Not reproduced without logging or under the oracle. Treated as a possible safe-reset miss until explained.
+
 | Evidence | Result | Status |
 |---|---|---|
 | Functional suites (`ArenaRouting`, `ArenaReuse`, `ArenaEscape`, `ArenaCloseCheck`, `ArenaRegex`): each escape kind stored, read back after later scopes and GCs | Pass on Release and Checked, with `HeapVerify` | Verified |
@@ -205,7 +211,7 @@ Running the repository's own `GC` tree with every thread inside automatic scopes
 
 ## Limits and open questions
 
-- **`await`.** A scope is bound to one thread. In the measurements 71–90% of awaiting requests finish on a different thread, and the awaiting shape is where promotion is worst (53% of wall time paused under server GC). A design study of a scope that follows the `ExecutionContext` concluded it was not yet worth building: the one mechanism tried for references that cross an `await` (re-checking recorded slots at close) needed a stop-the-world pause to be sound.
+- **`await`.** A scope is bound to one thread. In the measurements 71–90% of awaiting requests finish on a different thread, and the awaiting shape is where promotion is worst (53% of wall time paused under server GC). A design study of a scope that follows the `ExecutionContext` (`src/tests/GC/Arena/docs/flow-arena-design.md`) found that completed async building blocks leave no reference behind, rejected one mechanism (re-checking recorded slots at close needs a stop-the-world pause to be sound) and proposed another: retire the arena at close and let the next GC's marking decide, releasing regions with nothing marked. It judged the cost too high at the time; the close check has since dropped below 1 µs and server GC support exists. The async scope is now item 11 of the minimum and is being built. Its open risks are cost, not yet measured (parked arenas are walked at every gen0 GC, and an earlier benchmark with 256 scopes held open across collections ran 9 times as many GCs), and the hook on every `ExecutionContext` install, which must cost nothing when the feature is off.
 - **Server GC and background GC.** Not supported in this branch; with either, scopes do nothing. A design study (`src/tests/GC/Arena/docs/server-gc-design.md`) found no fundamental obstacle to server GC. A first implementation with background GC off exists on a separate branch (+631 / −90 lines in the GC): the suites, the oracle and the red-team programs give the same results as under workstation GC, and on the 145 KB synchronous shape at 256 in flight it measured 38,503 requests/s against 25,188 for stock server GC, at 195 MB against 234 MB (one run set, not independently repeated). Background GC matters more than it may seem: enabling scopes currently turns it off, which is the wrong trade for an application with a large long-lived heap. Resetting a scope while a background GC is marking is the hard part.
 - **Pooled objects in libraries.** A long-lived pooled object that temporarily holds the caller's data makes the scope fold. Regex's cached runner did this on every call; creating the runner inside the scope fixed it. The same pattern exists in `ArrayPool<T>.Shared` users, `StringBuilderCache`, `Utf8JsonWriterCache` and others. Folding is safe; the open question is how much library change is acceptable to keep the gain.
 - **A scope that keeps folding is pure overhead** (p99 about a third worse than no scopes on the Regex-heavy workload with the stock Regex). A per-call-site back-off that stops opening scopes at such sites, and probes now and then, has been built on a separate branch: with it that workload is within 2% of no scopes on throughput and level on p99 (one run set, not independently repeated). It needs the caller to identify the site.
@@ -249,7 +255,7 @@ A `ref struct` cannot be held across an `await`, which matches the synchronous r
 
 ## Future work
 
-- Scopes that follow a request across `await`.
+- Scopes that follow a request across `await`: implementation, safety case and measurements (item 11 of the minimum).
 - Server GC, then background GC, in the stages of the design study.
 - Routing by allocation site: allocation sites whose objects keep escaping could allocate outside the scope, learned by dynamic PGO.
 - Other architectures through the escape-check stub.

@@ -253,3 +253,41 @@ support for arenas is planned.
      request ≤ F's 92 µs, peak RSS ≤ F's 194 MB + 25%; at 64: p99 ≤ 6.63 ms;
   5. req/s at 256 ≥ 48,990 (F + 5%), reported with server and client core use so a client limit
      is visible.
+
+## Addendum (2026-12-08): fan-out shares the arena
+
+Direction set after this study: when two continuations of one flow run at the same time, **both
+threads allocate in the flow's arena**; the second does not fall back to gen0. §5 named this
+("per-thread blocks carved from a shared region list") and left it out of the spike only for size.
+
+- **Why it is the better rule.** With the fallback, the second thread's gen0 objects that point at
+  the request's arena objects are escapes of that arena, so the requests that fan out, which are
+  the ones doing the most work, are the ones most likely to lose the arena. With a shared arena
+  those references stay inside it.
+- **Why it fits the GC.** This is how a generation already works: many threads, each with its own
+  allocation context (a block it bumps through without a lock), refilled from shared regions under
+  a lock. Server GC support (built since this study) already gives an arena an owning heap and
+  takes that heap's lock on the arena's slow path.
+- **What it needs.** (1) An attach count per arena instead of one owner: attach when a thread
+  installs the flow's `ExecutionContext`, detach when it removes it. (2) The flow's current block
+  travels with the flow, so the usual single thread resumes where the last one stopped; only a
+  thread that attaches while another is attached takes a fresh block. Otherwise every resume
+  abandons most of a block (requests here allocate about 7.5 KB over 4 to 8 resumes). (3) Reclaim
+  when no thread is attached and the flow has closed, decided at the next GC from its marking (§4),
+  where every thread's allocation context is retired anyway. A reset at close cannot be made safe
+  with a second thread mid-allocation without stopping it. (4) A thread that attaches after the
+  flow has closed allocates in gen0, as in §5.
+- **Overflow** (decided the same day): every attached thread takes its blocks from the arena as a
+  thread in a synchronous scope does; when the arena's region is used up it takes another, and when
+  the arena reaches its size cap the flow continues in a further arena. It does not fall back to
+  gen0 while the flow is open.
+- **Scope of the proposal** (decided the same day): the async scope is part of the core proposal,
+  not a follow-up. Task brief: build and prove it on `t3/arena-flow`.
+- **Arenas left out of ephemeral GCs** (decided the same day): open and parked arenas are to be
+  scanned through cards, as gen2 is, instead of object by object at every ephemeral GC (§2). The
+  arena barrier already sets a card when a younger reference is stored into an arena object,
+  because an arena reads as gen2 to its generation compare. The risk is a path that skips the
+  barrier because a new object is assumed to be gen0; the full walk is kept as a Checked-build
+  cross-check.
+- **Open.** An arena whose threads are homed on different server GC heaps; a cap on threads per
+  arena.

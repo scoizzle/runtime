@@ -14,9 +14,11 @@ This folder belongs to an experimental, off-by-default GC feature. Start with th
 | `docs/stress-results.md`, `docs/repo-suites-results.md` | The stress matrix, and the repository's own `GC` and `JIT` trees run against the prototype |
 | `docs/server-gc-design.md`, `docs/arch-support-plan.md`, `docs/flow-arena-design.md` | Design studies for server GC, other architectures, and scopes across `await` |
 
-## Known bug in this branch
+## Known bugs in this branch
 
-- With a scope size hint above about 85 KB, a large array allocated inside the scope can be placed in the scope's region instead of the large object heap (found by the fuzzer; Checked builds assert in `Object::ValidateInner`). Do not pass a hint above 80 KB until the fix lands. See "A bug the fuzzer found" in the design document.
+- With a scope size hint above about 85 KB, a large array allocated inside the scope can be placed in the scope's region instead of the large object heap (found by the fuzzer; Checked builds assert in `Object::ValidateInner`). Do not pass a hint above 80 KB until the fix lands. See "A bug the fuzzer found" in the design document. **Fixed on `t3/arena-integration-2` (`364d1c21604`), not yet in this branch:** the fix caps what a thread's allocation block may expose below the large-object threshold; the integrator's verification of that branch is in progress.
+- **Unsound under `DOTNET_gcConservative=1`.** With conservative stack scanning the stock GC keeps an object alive and in place when only a native stack word, or an unreported register or slot, holds its address. The close check ignores exactly those words, resets the scope, and the holder reads reused memory. Found by the third safety review with native-code attacks (six reproduce it; poison mode catches each, the oracle does not). Do not enable scopes together with `gcConservative`. A fix that makes scopes do nothing wherever stack roots are reported conservatively is in progress (`t3/arena-conservative`).
+- **Under investigation:** `ArenaCloseCheck --only site-threads` reports a few more resets than clean closes when `DOTNET_GCArenaCheckLog` is 2 or 3 (not without logging, not under the oracle; the kept objects' contents are intact). That is what a wrongly reset scope would look like, so it is treated as a possible safety bug until explained (`t3/arena-site-threads`).
 
 ## Limits of this branch
 
