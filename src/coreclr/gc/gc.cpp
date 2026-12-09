@@ -1450,6 +1450,7 @@ bool         gc_heap::arena_flow_verify_found_p = false;
 bool         gc_heap::arena_cards_p = false;
 int64_t      gc_heap::arena_flow_pending_regions_budget = 0;
 int64_t      gc_heap::arena_pending_regions = 0;
+size_t       gc_heap::arena_flow_last_in_place = 0;
 #ifdef _DEBUG
 bool         gc_heap::arena_flow_force_release_p = false;
 #endif //_DEBUG

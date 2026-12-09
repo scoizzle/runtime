@@ -10213,8 +10213,13 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
 }
 
 // The bytes of retired arenas since the last GC that start a GC: the
-// configured budget, or the gen0 budget the last GC set (all heaps), so that
-// flows are paced like the gen0 allocation they replace.
+// configured budget, or the largest of the gen0 budget the last GC set (all
+// heaps), twice the open flow bytes the last GC left in place, and 16 MB.
+// The gen0 budget alone collapses to its minimum when flows take most of the
+// allocation (nothing survives into gen0, so the GC sees little allocation
+// and no survival), which would start a GC every few MB and walk the open
+// arenas each time (the study's S3: 9x the GCs). Twice the bytes in place
+// keeps the walk under about half a byte per byte reclaimed.
 size_t gc_heap::arena_flow_pending_budget()
 {
     if (arena_flow_pending_budget_config != 0)
@@ -10231,7 +10236,10 @@ size_t gc_heap::arena_flow_pending_budget()
 #else
     budget = dd_desired_allocation (dynamic_data_of (0));
 #endif //MULTIPLE_HEAPS
-    return max (budget, (size_t)(6 * 1024 * 1024));
+    budget = max (budget, 2 * arena_flow_last_in_place);
+    // About what gen0 holds between GCs on the same requests without flows
+    // (14 MB measured on the heavy awaiting endpoint, workstation GC).
+    return max (budget, (size_t)(16 * 1024 * 1024));
 }
 
 // After a close, in cooperative mode, holding no lock: starts a gen0 GC when
@@ -10610,6 +10618,7 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
         arena_left_in_place_p = true;
         arena_count (arena_cnt_flow_parked_bytes, (int64_t)in_place);
     }
+    arena_flow_last_in_place = in_place;
     return in_place_p;
 }
 

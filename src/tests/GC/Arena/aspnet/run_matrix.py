@@ -91,6 +91,23 @@ HEAVY_CONFIGS = {
     "V4": ("arena", dict(SVR, **UXS), HEAVY_SV_SCOPED, [64, 256], {"isServerGC": True, "concurrent": False}),
 }
 HEAVY_DEFAULT = "S1,S2,S3,S4,S5,S6,S6g"
+
+# Flow arenas (--flow): the awaiting endpoints and their -flow twins (FlowMiddleware begins a flow
+# outermost in the pipeline). FW1-FW4 workstation (stage A), FW5-FW6 server GC with background GC
+# off (stage B), both at 64 and 256 in flight.
+FLOW = {"DOTNET_GCArenaFlow": "1"}
+FLOW_PLAIN = ["/heavy-work", "/work"]
+FLOW_EPS = ["/heavy-work-flow", "/work-flow"]
+FLOW_CONFIGS = {
+    "FW1": ("stock", WKS, FLOW_PLAIN, [64, 256], {"isServerGC": False, "concurrent": False}),
+    "FW2": ("stock", {"DOTNET_gcServer": "1"}, FLOW_PLAIN, [64, 256], {"isServerGC": True}),
+    "FW3": ("arena", WKS, FLOW_PLAIN, [64, 256], {"isServerGC": False, "concurrent": False}),
+    "FW4": ("arena", dict(WKS, **UXS, **FLOW), FLOW_EPS, [64, 256], {"isServerGC": False, "concurrent": False}),
+    "FW5": ("arena", dict(SVR, **UXS, **FLOW), FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False}),
+    "FW6": ("arena", SVR, FLOW_PLAIN, [64, 256], {"isServerGC": True, "concurrent": False}),
+    "FW7": ("stock", SVR, FLOW_PLAIN, [64, 256], {"isServerGC": True, "concurrent": False}),
+}
+FLOW_DEFAULT = "FW1,FW2,FW3,FW4"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]
 
 
@@ -230,6 +247,13 @@ METRICS = [
     "server.gcMissed", "server.gcRecorded", "server.pausePerGcP50Ms", "server.pausePerGcP99Ms", "server.pausePerGcMaxMs",
     "server.promotedPerEphemeralMean", "server.inFlightAtGcMean", "server.arena.bytesAllocated", "server.arena.scopesClosed",
     "server.arena.counters.54", "server.gcConfig.heapCount",
+    "server.arena.flow.begun_71", "server.arena.flow.closed_72", "server.arena.flow.reclaimedWhole_73",
+    "server.arena.flow.foldedSurvivors_74", "server.arena.flow.foldedParkedGcs_75", "server.arena.flow.foldedParkedCap_76",
+    "server.arena.flow.foldedFullGc_77", "server.arena.flow.foldedSizeCap_78", "server.arena.flow.reclaimedWholeShare",
+    "server.arena.flow.attaches_79", "server.arena.flow.fanoutAttaches_80", "server.arena.flow.fastCloses_88",
+    "server.arena.flow.walkedBytesPerGc", "server.arena.flow.walkMicrosPerGc", "server.arena.flow.pendingBytesPerGc",
+    "server.arena.flow.regionsWithCardShare", "server.arena.flow.gcsByPendingBudget_89", "server.arena.flow.oracleChecks_97",
+    "server.cpuPerRequestUs",
 ]
 
 
@@ -370,6 +394,44 @@ def write_heavy_md(out, cells, failures, a):
     open(os.path.join(out, "results.md"), "w").write("\n".join(L) + "\n")
 
 
+def write_flow_md(out, cells, failures, a):
+    I = lambda x: fmt(x, 1, 0)
+    P = lambda x: fmt(x, 100, 2)
+    P1 = lambda x: fmt(x, 100, 1)
+    MS = lambda x: fmt(x, 1 / 1000, 2)
+    MB = lambda x: fmt(x, 1 / (1024 * 1024), 0)
+    KB = lambda x: fmt(x, 1 / 1024, 1)
+    U = lambda x: fmt(x, 1, 1)
+    L = ["# Flow arena matrix\n",
+         f"Each cell: {a.warmup:g} s warm-up, {a.duration:g} s measured, {a.reps} reps; median (min–max). "
+         f"Server on cores {SERVER_CPUS}, client on {CLIENT_CPUS} (dotnet-stock). Latency is client-side.\n",
+         "FW1: stock, wks non-concurrent. FW2: stock, server GC (defaults). FW3: this runtime, wks, switches off. "
+         "FW4: this runtime, wks, U X S + GCArenaFlow, -flow endpoints. FW5: this runtime, server GC (background off), "
+         "U X S + GCArenaFlow, -flow endpoints. FW6: this runtime, server GC (background off), switches off. "
+         "FW7: stock, server GC, background off.\n"]
+    cols = [("req/s", "client.rps", I), ("p50 ms", "client.latP50Us", MS), ("p99 ms", "client.latP99Us", MS),
+            ("pause share %", "server.pauseShareWall", P),
+            ("gen0 GCs", "server.gen0Count", I), ("gen1", "server.gen1Count", I), ("gen2", "server.gen2Count", I),
+            ("peak RSS MB", "server.peakRssBytes", MB), ("CPU µs/req", "server.cpuPerRequestUs", U),
+            ("KB/req", "server.bytesPerRequest", KB), ("% flows reclaimed whole", "server.arena.flow.reclaimedWholeShare", P1),
+            ("walked KB/GC", "server.arena.flow.walkedBytesPerGc", KB), ("walk µs/GC", "server.arena.flow.walkMicrosPerGc", U),
+            ("pending KB/GC", "server.arena.flow.pendingBytesPerGc", KB), ("% walked regions with a card", "server.arena.flow.regionsWithCardShare", P1)]
+    for title, eps in [("heavy-work", ["/heavy-work", "/heavy-work-flow"]), ("work", ["/work", "/work-flow"])]:
+        rows = [c for c in cells if c["endpoint"] in eps]
+        if not rows:
+            continue
+        L.append(f"\n## {title}\n")
+        L.append("| cfg | endpoint | conc | n | " + " | ".join(c[0] for c in cols) + " |")
+        L.append("|---|---|---:|---:|" + "---:|" * len(cols))
+        for c in sorted(rows, key=lambda c: (c["conc"], c["cfg"])):
+            L.append(f"| {c['cfg']} | {c['endpoint']} | {c['conc']} | {c['n']} | " + " | ".join(col[2](c["metrics"][col[1]]) for col in cols) + " |")
+    if failures:
+        L.append("\n## Failures\n")
+        for f in failures:
+            L.append(f"### {f['name']}\n\n{f['error']}\n\nserver log, last 20 lines:\n\n```\n{f.get('serverTail', '')}```\n")
+    open(os.path.join(out, "results.md"), "w").write("\n".join(L) + "\n")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(ROOTS, "matrix"))
@@ -385,7 +447,11 @@ def main():
     ap.add_argument("--roots", default=None)
     ap.add_argument("--endpoints", default=None, help="only these endpoints (comma-separated)")
     ap.add_argument("--heavy-lines", type=int, default=None, help="HEAVY_LINES for the server (order size)")
+    ap.add_argument("--flow", action="store_true", help="the flow arena matrix FW1-FW7 (heavy roots)")
+    ap.add_argument("--poison", action="store_true", help="with --flow --safety: poison mode instead of the oracle")
     a = ap.parse_args()
+    if a.flow:
+        a.heavy = True
     if a.heavy:
         global STOCK, ARENA, SAFETY_ENDPOINTS
         roots = a.roots or HEAVY_ROOTS
@@ -393,13 +459,13 @@ def main():
         ARENA = os.path.join(roots, "dotnet-arena/dotnet")
         CONFIGS.clear()
         only = a.endpoints.split(",") if a.endpoints else None
-        for k, (root, env, eps, concs, expect) in HEAVY_CONFIGS.items():
+        for k, (root, env, eps, concs, expect) in (FLOW_CONFIGS if a.flow else HEAVY_CONFIGS).items():
             if a.heavy_lines:
                 env = dict(env, HEAVY_LINES=str(a.heavy_lines))
             CONFIGS[k] = (STOCK if root == "stock" else ARENA, env, [e for e in eps if only is None or e in only], concs, expect)
         SAFETY_ENDPOINTS = HEAVY_SAFETY_ENDPOINTS
         if a.configs == "A,B,C,D,E,F":
-            a.configs = HEAVY_DEFAULT
+            a.configs = FLOW_DEFAULT if a.flow else HEAVY_DEFAULT
         if a.out == os.path.join(ROOTS, "matrix"):
             a.out = os.path.join(roots, "matrix")
     os.makedirs(os.path.join(a.out, "runs"), exist_ok=True)
@@ -407,6 +473,36 @@ def main():
     for f in (STOCK, ARENA, SERVER, CLIENT):
         if not os.path.exists(f):
             sys.exit(f"missing {f}")
+
+    if a.safety and a.flow:
+        # Flow arenas at 64 in flight: the oracle counting (GCArenaVerifyClose=2), or poison mode.
+        out = []
+        ok = True
+        base_env = dict(SVR if a.server else WKS, **UXS, **FLOW)
+        env = dict(base_env, DOTNET_GCArenaPoisonReset="2") if a.poison else dict(base_env, DOTNET_GCArenaVerifyClose="2")
+        expect = {"isServerGC": a.server, "concurrent": False}
+        for ep in FLOW_EPS:
+            name = ("poison" if a.poison else "safety") + ("_svr" if a.server else "") + ep.replace("/", "_")
+            res, fail = run_one(a.out, name, ARENA, env, ep, 64, a.warmup, a.duration, expect)
+            slog = os.path.join(a.out, "logs", name + ".server.log")
+            uar = open(slog, errors="replace").read().count("ARENA USE AFTER RESET") if os.path.exists(slog) else -1
+            miss = open(slog, errors="replace").read().count("ARENA SAFE RESET MISS") if os.path.exists(slog) else -1
+            if fail:
+                out.append({"endpoint": ep, "failure": fail, "useAfterReset": uar, "missLines": miss}); ok = False
+                print(json.dumps(fail, indent=1))
+                continue
+            ar = res["server"]["arena"]
+            fl = ar["flow"]
+            line = {"endpoint": ep, "requests": res["client"]["requests"], "non200": res["client"]["non200"],
+                    "c52": ar["checkMisses_52"], "c53": ar["safeMisses_53"], "useAfterReset": uar, "missLines": miss,
+                    "flowsBegun": fl["begun_71"], "flowsClosed": fl["closed_72"], "reclaimedWhole": fl["reclaimedWhole_73"],
+                    "foldedSurvivors": fl["foldedSurvivors_74"], "fastCloses": fl["fastCloses_88"],
+                    "oracleChecks": fl["oracleChecks_97"], "regionsReleased": fl["regionsReleased_90"]}
+            ok = ok and line["c52"] == 0 and line["c53"] == 0 and uar == 0 and miss == 0 and line["non200"] == 0
+            out.append(line)
+            print(json.dumps(line))
+        json.dump(repo_relative(out), open(os.path.join(a.out, "flow-safety.json"), "w"), indent=1)
+        return 0 if ok else 1
 
     if a.safety:
         out = []
@@ -477,7 +573,7 @@ def main():
     results = {"started": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(started)), "elapsedS": time.time() - started,
                "params": vars(a), "cells": cells, "failures": failures, "raw": raw}
     json.dump(repo_relative(results), open(os.path.join(a.out, "results.json"), "w"), indent=1)
-    (write_heavy_md if a.heavy else write_md)(a.out, cells, failures, a)
+    (write_flow_md if a.flow else (write_heavy_md if a.heavy else write_md))(a.out, cells, failures, a)
     print(os.path.join(a.out, "results.md"))
     return 0
 

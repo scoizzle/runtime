@@ -3166,6 +3166,8 @@ private:
     // GCArenaFlowPendingRegions: retired regions since the last GC that start one.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY int64_t arena_flow_pending_regions_budget;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_pending_regions;
+    // Bytes of open flow arenas the last GC left in place (and walked).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED size_t arena_flow_last_in_place;
 #ifdef _DEBUG
     // GCArenaFlowForceRelease (Checked only): the deliberate-violation hook.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_force_release_p;

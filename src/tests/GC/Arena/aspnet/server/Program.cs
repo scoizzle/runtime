@@ -42,6 +42,12 @@ Buffered.Init(
 Heavy.Init((JsonTypeInfo<Order>)jsonOptions.GetTypeInfo(typeof(Order)));
 
 Instr.Init();
+// Flow arenas (System.Runtime.ArenaFlowScope): /heavy-work-flow and /work-flow run inside a flow
+// begun by this middleware, outermost in the pipeline; the request's top-level Task is created
+// before the flow begins (FlowMiddleware).
+FlowMiddleware.Bind();
+Console.WriteLine($"ARENA FLOW: {(FlowMiddleware.Present ? "found" : "NOT found")}, enabled={FlowMiddleware.Enabled}");
+app.Use(static (ctx, next) => FlowMiddleware.Invoke(ctx, next));
 app.Use(static (ctx, next) => Instr.Invoke(ctx, next));
 
 // /json: a few dozen small objects, returned as JSON (TechEmpower-style).
@@ -88,6 +94,16 @@ app.MapGet("/sync-scoped", static (HttpContext ctx, OrderService svc, ILogger<Or
 //   /heavy-sync   the same without the await
 //   /heavy-json   build, touch, and serialise the whole order with System.Text.Json (no await)
 app.MapGet("/heavy-work", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Work(ctx, log));
+app.MapGet("/heavy-work-flow", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Work(ctx, log));
+app.MapGet("/work-flow", static async (OrderService svc, ILogger<OrderService> log) =>
+{
+    var order = svc.Build(customerId: 42);
+    log.LogInformation("Built order {OrderId} with {Count} lines for customer {Customer}", order.OrderId, order.Lines.Count, order.Customer);
+    await Task.Delay(2);
+    order.Status = "reserved";
+    log.LogInformation("Reserved inventory for order {OrderId} total {Total}", order.OrderId, order.Total);
+    return order;
+});
 app.MapGet("/heavy-sync", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: false));
 app.MapGet("/heavy-sync-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: true));
 app.MapGet("/heavy-json", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: false));
@@ -368,13 +384,76 @@ sealed class FixedBufferWriter : IBufferWriter<byte>
 }
 
 // Internal arena API, bound by reflection as src/tests/GC/Arena/ArenaWork.cs (ArenaApi.Bind) does.
+static class FlowMiddleware
+{
+    public static bool Present;
+    public static bool Enabled;
+    static Func<IDisposable?> s_begin = static () => null;
+
+    public static void Bind()
+    {
+        Type? t = typeof(object).Assembly.GetType("System.Runtime.ArenaFlowScope");
+        MethodInfo? begin = t?.GetMethod("Begin", BindingFlags.NonPublic | BindingFlags.Static);
+        if (begin != null)
+        {
+            s_begin = (Func<IDisposable?>)begin.CreateDelegate(typeof(Func<IDisposable?>));
+            Present = true;
+            using IDisposable? probe = s_begin();
+            Enabled = probe != null;
+        }
+    }
+
+    static bool IsFlowPath(HttpContext ctx)
+    {
+        string? path = ctx.Request.Path.Value;
+        return path != null && path.EndsWith("-flow", StringComparison.Ordinal);
+    }
+
+    public static Task Invoke(HttpContext ctx, RequestDelegate next)
+    {
+        if (!Enabled || !IsFlowPath(ctx))
+        {
+            return next(ctx);
+        }
+        // Created before the flow begins: the request's Task, held by Kestrel and Hosting frames
+        // that outlive the flow, is not one of its objects.
+        var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        RunInFlow(ctx, next, done);
+        return done.Task;
+    }
+
+    static async void RunInFlow(HttpContext ctx, RequestDelegate next, TaskCompletionSource done)
+    {
+        Exception? error = null;
+        using (s_begin())
+        {
+            try
+            {
+                await next(ctx);
+            }
+            catch (Exception e)
+            {
+                error = e;
+            }
+        }
+        if (error != null)
+        {
+            done.SetException(error);
+        }
+        else
+        {
+            done.SetResult();
+        }
+    }
+}
+
 static class ArenaApi
 {
     public static bool Present;
     public static Func<bool> Enter = static () => false;
     public static Action Exit = static () => { };
     public static Func<int, long> Counter = static _ => 0;
-    public const int CounterCount = 55; // arena_cnt_count in src/coreclr/gc/gcpriv.h
+    public const int CounterCount = 100; // arena_cnt_total in src/coreclr/gc/gcpriv.h
 
     public static void Bind()
     {
@@ -756,6 +835,7 @@ static class Instr
             },
             ["wallMs"] = wallMs,
             ["cpuMs"] = cpuMs,
+            ["cpuPerRequestUs"] = requests > 0 ? cpuMs * 1000.0 / requests : 0,
             ["requests"] = requests,
             ["rps"] = requests / (wallMs / 1000.0),
             ["allocatedBytes"] = alloc1 - s_alloc0,
@@ -941,6 +1021,23 @@ static class Instr
             ["checkNanosPerClose"] = closed > 0 ? (double)delta[54] / closed : null,
             ["gcsInPlace_9"] = delta[9],
             ["bytesWalked_10"] = delta[10],
+            ["flow"] = new Dictionary<string, object?>
+            {
+                ["begun_71"] = delta[71], ["closed_72"] = delta[72],
+                ["reclaimedWhole_73"] = delta[73], ["foldedSurvivors_74"] = delta[74],
+                ["foldedParkedGcs_75"] = delta[75], ["foldedParkedCap_76"] = delta[76], ["foldedFullGc_77"] = delta[77], ["foldedSizeCap_78"] = delta[78],
+                ["reclaimedWholeShare"] = (delta[73] + delta[74] + delta[78]) > 0 ? (double)delta[73] / (delta[73] + delta[74] + delta[78]) : null,
+                ["attaches_79"] = delta[79], ["fanoutAttaches_80"] = delta[80], ["furtherArenas_81"] = delta[81],
+                ["walkedBytes_82"] = delta[82], ["inPlaceBytes_83"] = delta[83], ["regionsNoCard_84"] = delta[84], ["regionsWithCard_85"] = delta[85],
+                ["pendingBytes_86"] = delta[86], ["gcsWithPending_87"] = delta[87], ["fastCloses_88"] = delta[88], ["gcsByPendingBudget_89"] = delta[89],
+                ["regionsReleased_90"] = delta[90], ["regionsFolded_91"] = delta[91], ["bytesReleased_92"] = delta[92],
+                ["walkMicros_93"] = delta[93], ["gcsWalked_94"] = delta[94], ["closeAttached_95"] = delta[95], ["detaches_96"] = delta[96],
+                ["oracleChecks_97"] = delta[97], ["parkedBytes_98"] = delta[98],
+                ["walkedBytesPerGc"] = delta[94] > 0 ? (double)delta[82] / delta[94] : null,
+                ["walkMicrosPerGc"] = delta[94] > 0 ? (double)delta[93] / delta[94] : null,
+                ["pendingBytesPerGc"] = delta[87] > 0 ? (double)delta[86] / delta[87] : null,
+                ["regionsWithCardShare"] = (delta[84] + delta[85]) > 0 ? (double)delta[85] / (delta[84] + delta[85]) : null,
+            },
             ["counters"] = delta,
         };
         return r;
