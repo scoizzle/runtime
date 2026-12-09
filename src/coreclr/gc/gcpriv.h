@@ -1654,6 +1654,8 @@ struct arena_quarantine_entry
     size_t raw_decommitted;  // mode 2: bytes from start decommitted outside the GC's books
 };
 
+struct arena_flow;
+
 enum arena_scope_state : uint8_t
 {
     arena_closed = 0,
@@ -2943,7 +2945,7 @@ private:
     // arena_card_scan in allocation.cpp) and its cross-check.
     PER_HEAP_METHOD void arena_card_scan (card_fn fn, bool relocating);
     PER_HEAP_METHOD size_t arena_card_scan_region (heap_segment* region, card_fn fn, bool relocating);
-    PER_HEAP_ISOLATED_METHOD bool arena_region_has_card_p (heap_segment* region);
+    PER_HEAP_METHOD bool arena_region_has_card_p (heap_segment* region);
     // An arena region left in place by this GC (encoded gen2): references to
     // it keep their cards (mark_through_cards_helper, check_demotion_helper).
     PER_HEAP_ISOLATED_METHOD bool arena_card_child_p (uint8_t* child);
@@ -2963,12 +2965,14 @@ private:
     PER_HEAP_ISOLATED_METHOD bool arena_flow_attach (arena_state* arena, alloc_context* acontext, arena_flow* flow, uint32_t token);
     PER_HEAP_ISOLATED_METHOD void arena_flow_detach (arena_state* arena, alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_flow_trim_block (uint8_t* point, uint8_t* limit);
-    PER_HEAP_ISOLATED_METHOD void arena_flow_free (arena_flow* flow);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_recycle (arena_flow* flow);
     PER_HEAP_ISOLATED_METHOD void arena_flow_retire_arena (arena_flow* flow, uint8_t reason);
     PER_HEAP_METHOD bool arena_flow_try_allocate (arena_state* arena, alloc_context* acontext, size_t size,
                                                   uint32_t flags, int align_const);
     PER_HEAP_METHOD heap_segment* arena_flow_new_region (arena_flow* flow);
-    PER_HEAP_METHOD void arena_flow_fix_blocks (BOOL for_gc_p, BOOL repair_p);
+    PER_HEAP_METHOD void arena_flow_fix_blocks (int op);
+    PER_HEAP_METHOD void arena_fold_one (heap_segment* region);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_capture_survived ();
     PER_HEAP_ISOLATED_METHOD size_t arena_flow_fold_open (arena_flow* flow);
     PER_HEAP_ISOLATED_METHOD bool arena_flow_on_gc_start (bool full_gc_p);
     PER_HEAP_ISOLATED_METHOD void arena_flow_decide_pending ();
@@ -3159,6 +3163,13 @@ private:
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_flow_parked_cap;
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_flow_max_size;
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_flow_pending_budget_config;
+    // GCArenaFlowPendingRegions: retired regions since the last GC that start one.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY int64_t arena_flow_pending_regions_budget;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_pending_regions;
+#ifdef _DEBUG
+    // GCArenaFlowForceRelease (Checked only): the deliberate-violation hook.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_force_release_p;
+#endif //_DEBUG
     // GCArenaCardScan: ephemeral GCs find the references of arenas left in
     // place through cards (arena_card_scan) instead of the full walk.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_card_scan_p;

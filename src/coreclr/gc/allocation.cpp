@@ -5963,6 +5963,12 @@ void gc_heap::arena_initialize()
     int64_t pending_budget = GCConfig::GetGCArenaFlowPendingBudget();
     arena_flow_pending_budget_config = (pending_budget > 0) ? (size_t)pending_budget : 0;
     arena_card_scan_p = arena_enabled_p && GCConfig::GetGCArenaCardScan();
+    int64_t pending_regions = GCConfig::GetGCArenaFlowPendingRegions();
+    arena_flow_pending_regions_budget = (pending_regions > 0) ? pending_regions : INT64_MAX;
+    arena_pending_regions = 0;
+#ifdef _DEBUG
+    arena_flow_force_release_p = arena_flow_enabled_p && GCConfig::GetGCArenaFlowForceRelease();
+#endif //_DEBUG
     arena_flow_slots_used = 0;
     arena_flow_free_list = nullptr;
     arena_flow_list = nullptr;
@@ -9494,7 +9500,7 @@ static void arena_spin_acquire (volatile int32_t* word)
 static void arena_spin_release (volatile int32_t* word)
 {
     assert (*word == 1);
-    VolatileStore (word, (int32_t)0);
+    Interlocked::Exchange (word, (int32_t)0);
 }
 
 void gc_heap::arena_flow_lock (arena_flow* flow)
@@ -9696,7 +9702,7 @@ uint32_t gc_heap::arena_flow_begin (alloc_context* acontext)
     }
     arena_flow_list = flow;
     Interlocked::Increment (&arena_flow_busy);
-    VolatileStore (&flow->fstate, (uint8_t)arena_flow_open);
+    flow->fstate = arena_flow_open;
     arena_flow_global_unlock();
 
     arena_count (arena_cnt_flows_begun, 1);
@@ -9705,7 +9711,7 @@ uint32_t gc_heap::arena_flow_begin (alloc_context* acontext)
 
 // A closed flow with no thread attached: its slot gets a new generation (so
 // every stale token stops matching) and the structure goes on the free list.
-void gc_heap::arena_flow_free (arena_flow* flow)
+void gc_heap::arena_flow_recycle (arena_flow* flow)
 {
     assert (flow->fstate == arena_flow_closed);
     assert (flow->attached == 0);
@@ -9767,12 +9773,14 @@ void gc_heap::arena_flow_retire_arena (arena_flow* flow, uint8_t reason)
     }
 
     size_t bytes = 0;
+    int64_t regions = 0;
     heap_segment* last = head;
     for (heap_segment* region = head; region != nullptr; region = heap_segment_next (region))
     {
         assert ((region->flags & heap_segment_flags_arena) != 0);
         region->flags |= heap_segment_flags_arena_pending;
         bytes += heap_segment_allocated (region) - heap_segment_mem (region);
+        regions++;
         last = region;
     }
 
@@ -9823,6 +9831,7 @@ void gc_heap::arena_flow_retire_arena (arena_flow* flow, uint8_t reason)
         Interlocked::Increment (&arena_flow_busy);
     }
     arena_pending_bytes += (int64_t)bytes;
+    arena_pending_regions += regions;
     arena_flow_global_unlock();
 }
 
@@ -9916,7 +9925,7 @@ void gc_heap::arena_flow_detach (arena_state* arena, alloc_context* acontext)
 
     if (free_p)
     {
-        arena_flow_free (flow);
+        arena_flow_recycle (flow);
     }
     arena_count (arena_cnt_flow_detaches, 1);
 }
@@ -10158,7 +10167,7 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
 #endif //MULTIPLE_HEAPS
         if (fast_p)
         {
-            arena_flow_free (flow);
+            arena_flow_recycle (flow);
             arena_count (arena_cnt_flow_detaches, 1);
             arena_count (arena_cnt_flows_closed, 1);
             return 1;
@@ -10195,7 +10204,7 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
 
     if (free_p)
     {
-        arena_flow_free (flow);
+        arena_flow_recycle (flow);
     }
     arena_count (arena_cnt_flows_closed, 1);
 
@@ -10234,7 +10243,8 @@ void gc_heap::arena_flow_pace_pending()
         return;
     }
     size_t budget = arena_flow_pending_budget();
-    if (VolatileLoadWithoutBarrier (&arena_pending_bytes) < (int64_t)budget)
+    if ((VolatileLoadWithoutBarrier (&arena_pending_bytes) < (int64_t)budget) &&
+        (VolatileLoadWithoutBarrier (&arena_pending_regions) < arena_flow_pending_regions_budget))
     {
         return;
     }
@@ -10246,7 +10256,8 @@ void gc_heap::arena_flow_pace_pending()
     }
 #else
     enter_spin_lock_msl (&more_space_lock_soh);
-    if ((VolatileLoadWithoutBarrier (&arena_pending_bytes) >= (int64_t)budget) && arena_trigger_gen0())
+    if (((VolatileLoadWithoutBarrier (&arena_pending_bytes) >= (int64_t)budget) ||
+         (VolatileLoadWithoutBarrier (&arena_pending_regions) >= arena_flow_pending_regions_budget)) && arena_trigger_gen0())
     {
         arena_count (arena_cnt_flow_gcs_budget, 1);
     }
@@ -10390,7 +10401,7 @@ bool gc_heap::arena_flow_try_allocate (arena_state* arena, alloc_context* aconte
     arena_flow_unlock (flow);
     if (free_p)
     {
-        arena_flow_free (flow);
+        arena_flow_recycle (flow);
     }
     arena_count (arena_cnt_flow_detaches, 1);
     return false;
@@ -10505,6 +10516,7 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
     arena_deciding_list = arena_pending_list;
     arena_pending_list = nullptr;
     arena_pending_bytes = 0;
+    arena_pending_regions = 0;
     size_t pending = 0;
     for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
     {
@@ -10704,7 +10716,13 @@ void gc_heap::arena_flow_decide_pending()
     {
         for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
         {
-            if (heap_segment_survived (region) == 0)
+            bool release_p = (heap_segment_survived (region) == 0);
+#ifdef _DEBUG
+            // GCArenaFlowForceRelease: the deliberate-violation hook (Checked
+            // builds only; the switch is not read in Release builds).
+            release_p = release_p || arena_flow_force_release_p;
+#endif //_DEBUG
+            if (release_p)
             {
                 region->flags |= heap_segment_flags_arena_release;
                 any_release_p = true;
