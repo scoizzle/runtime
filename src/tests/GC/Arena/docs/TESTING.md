@@ -262,10 +262,10 @@ A code audit of the runtime and libraries for stores that carry a reference into
 | Back off at enter for sites that keep folding | `t3/arena-enter-backoff` | Running. Preliminary: an inert scope matches no scopes (17,918 vs 17,958 iterations/s) |
 | Regex creates its runner in the scope | `t3/arena-regex-scope-runner` `4e3822e76a3` | Reported; merged into the integration branch (section 8b) |
 | Poison and quarantine mode; GC stress, JIT stress and tiering matrix; misuse tests; repo GC tests on the current tree | `t3/arena-poison-stress` `1a03c373b82` | Reported: `stress-results.md`; merged into the integration branch (section 8b) |
-| Generative fuzzer with a shadow model, `ArenaFuzz.cs` | `t3/arena-fuzz` `e25f91b232f` | Campaign reported; checked by the integrator on the integrated runtime with seeds the worker did not use: 300 seeds at 1 thread (10,710 scopes, 6,496 reset) and 60 seeds at 8 threads (16,978 scopes, 9,705 reset) on Release, 40 seeds on Checked with the oracle (1,402 scopes, 847 reset), all passing; the same 300 seeds with scopes off give the same digests; under U X the first seed fails with a wrong-type object; the F1 replay aborts 3 of 3 on Checked and passes with scopes off. Worker's campaign under U X S: Release 2,000 seeds at 1 thread and 500 at 8 threads, 200 each with tiering off, MinOpts and PGO off, and Checked with the oracle 300 and 100 seeds: no reachable object freed or reused, no oracle report; 54–62% of scopes reset. Under U X (unchecked) all 19 kinds of outside place are detected at the first seed. **Found F1:** with a size hint above the large-object threshold a large array is bump-allocated into the scope's region (Checked assert in `Object::ValidateInner`; 57 Checked seeds). Fix assigned to the branch being merged (`t3/arena-integration-2`), with a regression test |
+| Generative fuzzer with a shadow model, `ArenaFuzz.cs` | `t3/arena-fuzz` `e25f91b232f` | Campaign reported; checked by the integrator on the integrated runtime with seeds not used in the reported campaign: 300 seeds at 1 thread (10,710 scopes, 6,496 reset) and 60 seeds at 8 threads (16,978 scopes, 9,705 reset) on Release, 40 seeds on Checked with the oracle (1,402 scopes, 847 reset), all passing; the same 300 seeds with scopes off give the same digests; under U X the first seed fails with a wrong-type object; the F1 replay aborts 3 of 3 on Checked and passes with scopes off. The earlier campaign under U X S: Release 2,000 seeds at 1 thread and 500 at 8 threads, 200 each with tiering off, MinOpts and PGO off, and Checked with the oracle 300 and 100 seeds: no reachable object freed or reused, no oracle report; 54–62% of scopes reset. Under U X (unchecked) all 19 kinds of outside place are detected at the first seed. **Found F1:** with a size hint above the large-object threshold a large array is bump-allocated into the scope's region (Checked assert in `Object::ValidateInner`; 57 Checked seeds). Fixed on the candidate (`e4e9cd2a3a8`), verified there (section 8d) |
 | Repo GC and JIT suites (priority 0) on base, switches off, U X S, and under the auto-scope stress mode with and without the oracle | `t3/arena-repo-suites` | Reported: `repo-suites-results.md` (no difference from base with scopes unused; under auto-scope one design finding, one accounting bug fixed, one oracle-only accounting gap open, no miss) |
-| Server GC support, stage 1 (background GC off), `docs/server-gc-stage1-results.md` on its branch | `t3/arena-server-gc-stage1` `52f32a590b7` (+631 / −90 in `src/coreclr/gc`) | Reported, not yet re-run. Arena suites pass under server GC at 1, 2 and 12 heaps with DATAS on and off (60 of 60, and 24 of 24 with `HeapVerify`); oracle clean; red-team verdicts identical to workstation; repo GC tests identical to base under server GC. `/heavy-sync` at 256 in flight: stock server GC 25,188 requests/s, 20.8% paused, 234 MB; scopes on server GC 38,503 (+53%), 1.2% paused, 195 MB. Being merged into the integrated branch (`t3/arena-integration-2`), after which the integrator verifies it once |
-| Integrated branch: Regex change, auto-scope and poison modes, and fixes for the repo-suite findings (test-tree build, reset budget, allocated-bytes counter) | `t3/arena-integration` `763e0c367a4` | Reported: all acceptance steps pass; repo GC tree 119 of 119 in four arena configurations and JIT tree identical to base under auto-scope with the oracle. Integrator's verification from a clean checkout of `775bd60d882` in progress |
+| Server GC support, stage 1 (background GC off), `docs/server-gc-stage1-results.md` on its branch | `t3/arena-server-gc-stage1` `52f32a590b7` (+631 / −90 in `src/coreclr/gc`) | Verified on the candidate (`e4e9cd2a3a8`) except one stage (section 8d). The reported details: arena suites pass under server GC at 1, 2 and 12 heaps with DATAS on and off (60 of 60, and 24 of 24 with `HeapVerify`); oracle clean; red-team verdicts identical to workstation; repo GC tests identical to base under server GC. `/heavy-sync` at 256 in flight: stock server GC 25,188 requests/s, 20.8% paused, 234 MB; scopes on server GC 38,503 (+53%), 1.2% paused, 195 MB |
+| Integrated branch: Regex change, auto-scope and poison modes, and fixes for the repo-suite findings (test-tree build, reset budget, allocated-bytes counter) | `t3/arena-integration` `763e0c367a4` | Reported: all acceptance steps pass; repo GC tree 119 of 119 in four arena configurations and JIT tree identical to base under auto-scope with the oracle. Verified (`775bd60d882`, section 6.1) |
 | Plan for arm64 and other architectures and operating systems, `docs/arch-support-plan.md` | `t3/arena-arch-plan` `9bcb35d2479` | Reported; five code citations spot-checked. Recommends an escape-check stub in front of the unchanged barrier (an estimated 40–60 lines of assembly per assembler syntax, no per-architecture C++), with eight x64 experiments to run before any port. Raises one open safety question: an interpreted caller's operand stack is not seen by the close check |
 | Design study: what server GC and background GC support would take (code reading only), `docs/server-gc-design.md` | `t3/arena-server-gc-study` `bb4016b8a01` | Reported; six of its code citations spot-checked by the integrator. Verdict: no fundamental obstacle; resetting a scope while a background GC is marking is the hardest part. It also found that the oracle scans only threads homed on heap 0, so it would under-report under server GC until fixed |
 
@@ -295,18 +295,102 @@ A game-server-like workload was built as its own project, off this repository, s
 
 Reported on a stock .NET 11 runtime (Apple M3 Pro, macOS arm64), not yet run on the prototype: build clean; smoke in three modes with every response verified; replay digests identical across three seeds, three repeats and three modes; all seven injected faults detected and named; a 20-minute soak with 1,000 clients (89,242,102 responses, 41 invariant checks, no error) and a 5-minute large-world soak; baseline GC pause share at 1,000 clients 39% (workstation) and 7% (server). A sample was re-run independently by a second agent on the same machine and matched: build, smoke in the three modes (about 79,000 responses each, all verified, 5 of 5 invariant checks), the seed-1 replay digests identical across modes and equal to the reported ones, two injected faults detected and named, the same run clean without injection, and the viewer. (Its "clean" build finished in under a second, so it was probably incremental.) Next: run it on the prototype once the large-size-hint fix is in, because its path-finding command allocates large objects inside scopes (scopes off, safe reset, oracle, poison mode; workstation and server GC).
 
+## 8d. Third integration (`t3/arena-integration-3`, `e4e9cd2a3a8`): the integrator's verification, 9 December 2026
+
+The candidate is commit `e4e9cd2a3a8` on `t3/arena-integration-3`, not in this branch yet. It is the integrated branch of these documents, plus:
+
+- arena scopes under server GC with background GC off;
+- a back-off for call sites whose scopes keep folding;
+- the generative fuzzer;
+- a fix for the large-size-hint bug: no thread's allocation block may expose a large-object-sized space; the cost is one extra slow-path allocation per scope at a 128 KB hint, none up to about 83 KB;
+- scopes made inert under conservative stack scanning (`DOTNET_gcConservative=1`);
+- the close check folds when an interpreter frame is on the closing thread's stack;
+- a fix so that GC stress's own long-lived string is not allocated in a scope;
+- a poison-mode fix: the fresh cached region is committed as far as the size hint reached;
+- the corrected `ArenaCloseCheck` test;
+- `ArenaHeapCount` reworked so that it forces heap-count changes in both directions.
+
+The checked record is `docs/int3-verification.md`, produced by `docs/tools/int3-record.py` from the run logs; the script exits non-zero when a result is not as required, and was shown to do so on altered inputs by an independent re-run.
+
+### Verification stages
+
+About 380 correctness runs under workstation and server GC pass or behave as their class requires.
+
+| Stage | Result |
+|---|---|
+| Builds: Release, Checked, Regex library | Pass |
+| Six suites on Release, Checked and with heap verification | Pass or behave as their class requires |
+| Oracle | Pass |
+| Poison mode | Pass |
+| Both earlier attack suites | 78 attacks; the same 6 known unsafe-code breaks, identical under both GC modes |
+| With the safety check off | The oracle reports all 9 deliberate escapes and poison mode faults on all 9, under workstation GC and under server GC with 2 and 12 heaps; the 6 known unsafe-code breaks are caught by poison mode |
+| Fuzzer: 300 fresh seeds under each GC mode | Digests identical to the scopes-off run (0 differing of 300); the replay of the case that found the large-size-hint bug passes (it failed 3 of 3 before the fix) |
+| Third review's native-code attacks: under conservative scanning | All 28 rows are inert with correct contents (6 read reused memory before the fix) |
+| Third review's interpreter case | Folds with correct contents |
+| Third review's six raw-pointer attacks | Still reset and read wrong under the precise GC, as documented (the stock GC invalidates the same pointers; poison mode catches each) |
+| Heap-count changes under server GC | 6 of 6 runs pass, with arena state re-homed between 8 and 65 times per run and no oracle miss |
+| Repository `GC` tree, workstation GC: scopes off, scopes on, and automatic scopes with the oracle | 122 of 122 each |
+| Repository `JIT` tree, automatic scopes with the oracle | 3,751 pass, 156 skipped; no test that passes on the base fails |
+| Repository `GC` tree, server GC: scopes off and scopes on | 121 of 122; the failure, `GC/API/GC/GetConfigurationVariables`, is an assert of the base commit (`dynamic_heap_count_data.new_n_heaps != old_n_heaps`, `gc/dynamic_heap_count.cpp:1029`) reproduced on the unmodified base runtime in 6 of 6 runs |
+| Repository `GC` tree, server GC: automatic scopes with the oracle | Stopped after 38 of 122 tests: `GC/Scenarios/BinTree/thdtreegrowingobj` ended with `System.OutOfMemoryException`, and two test-runner processes crashed (exit codes 1 and 137). The same configuration passes under workstation GC; see the first problem below |
+
+### Measurements on the candidate, verified
+
+Machine: Ryzen 5 2600X, 6 cores / 12 threads; three repeats, medians; background GC off.
+
+ASP.NET Core on Kestrel, heavy synchronous request (about 145 KB allocated), server GC, requests per second:
+
+| In flight | Stock | Candidate, scopes off | Candidate, scopes on |
+|---|--:|--:|--:|
+| 64 | 25,930 | 25,553 | 36,290 |
+| 256 | 25,489 | 25,478 | 39,678 |
+
+At 256 in flight, stock against scopes on: p99 latency 23.4 ms against 12.9 ms; time paused in GC 20.3% against 2.4%; gen1 collections in 20 s 925 against 0; peak memory 237 MB against 171 MB.
+
+Heavy JSON request, requests per second:
+
+| In flight | Stock | Candidate, scopes off | Candidate, scopes on |
+|---|--:|--:|--:|
+| 64 | 8,961 | 9,397 | 10,532 |
+| 256 | 9,336 | 9,310 | 10,659 |
+
+Scopes were reset in all but at most 5 of the 200,000 to 800,000 opened per run; the close check cost 845 to 1,463 ns per close.
+
+Synthetic workloads, 12 threads, iterations per second:
+
+| Workload | Workstation, no scopes | Workstation, scopes | Server, no scopes | Server, scopes |
+|---|--:|--:|--:|--:|
+| Allocation loop | 59,274 | 580,339 | 76,322 | 591,635 |
+| JSON | 20,469 | 45,763 | 34,391 | 41,425 |
+| Framework mix | 18,159 | 42,254 | 29,097 | 41,288 |
+
+Time paused in GC with scopes: 0.25% to 4.3%, against 21% to 50% without. Peak memory with scopes is at or below the same GC mode without them.
+
+With scopes off, the candidate is within about 1% of the base runtime on the allocation loop and JSON (59,809 against 59,274 and 20,231 against 20,469 iterations per second; pause share 48.9% against 48.2% and 40.3% against 41.0%; median pause per collection equal). The framework-mix comparison is not like for like (the base uses the SDK's precompiled Regex library, the candidate a rebuilt one). An 80 KB size hint against a 128 KB one differs by at most 1% on all three workloads.
+
+### Known problems of the candidate under server GC
+
+Found by the server GC review and by the integrator's run. Neither has produced wrong contents; the first can make a correct program fail.
+
+- **Folds can exhaust memory.** A fold puts a whole 4 MB region on gen0's list but charges the GC's budget only for the bytes used, so folds do not start the collection that would free those regions. The review measured 18,463 folds with 12 heaps (no collection in that time), 55,959 with 2 heaps and 93,360 under workstation GC before scopes stopped getting regions; after that every scope runs as ordinary gen0 allocation until a collection happens. In the integrator's run this, or something close to it (the cause is being established), ended in `OutOfMemoryException` (the failing stage above). A fix is in progress (`t3/arena-fold-pacing`). Scopes under server GC should not be used where scopes fold often until it lands.
+- **A slow warm-up makes a call site fold.** While the method that opens a scope still runs unoptimised (tier 0) code, its locals are reported live for the whole method, so every close folds (correctly), and after three folds in a row the close check backs that site off. The site recovers within about half a second of the optimised code arriving. A method called fewer than 30 times is never optimised, so its scopes never reset. A load-free reproduction exists (delaying tier-up); the proposed change is not to count folds from unoptimised code towards the back-off. Not started.
+
+### Cost when off (interim, reported)
+
+Interim, reported, not verified, from 15 rounds of micro-benchmarks counting instructions. With every scope setting off, against the base: plain reference stores are unchanged; `GC.GetTotalAllocatedBytes` +121%; `Interlocked` exchange +7% and compare-and-swap +17% on references (about 15 instructions per call); small bulk reference copies +7% to +14%; creating a `WeakReference` +6% and a dependent handle +7%; `Regex` +2% to +4%. Micro-benchmarks of a collection show +42% (gen0), +54% (gen1) and +8% (gen2) instructions per collection; **the integrator's whole-workload runs show no difference in pause time or collection count with scopes off, and the discrepancy is not explained yet.** With scopes switched on but none open, reference stores through the barrier were 40% to 70% slower in micro-benchmarks and bulk copies up to 450% slower. Changes that remove these (among them installing the escape-tracking barrier only while a scope is open) are built and being measured. Item 4 of the minimum stays "Not met yet".
+
 ## 8-MVP. What is proposed, and what it still lacks
 
 Direction from the owner: propose only the minimum viable version, whatever the runtime team says that must consist of, and treat everything else as a bonus. Our guess at the minimum is the table at the top of `docs/design/features/arena-scopes.md`. Work still needed for that guess, in the order planned:
 
-1. Cost when scopes are not in use: measure and remove (`t3/arena-off-cost`, running).
-2. Server GC and the enter back-off merged into the integrated branch and verified once (`t3/arena-integration-2`, merging). The back-off stays outside the minimum.
+1. Cost when scopes are not in use: measure and remove (`t3/arena-off-cost`, running). Interim instruction-count results are in section 8d, "Cost when off".
+2. Server GC and the enter back-off merged into the integrated branch and verified once: verified on the candidate (`e4e9cd2a3a8`, section 8d) except one server GC stage. The back-off stays outside the minimum.
 3. Coexistence with background GC: scopes stand aside while one is in progress (designed, about 60 lines, not started).
 4. A minimum branch cut from the verified branch: one opt-in setting, the unchecked modes and experiment settings removed, builds everywhere and does nothing where unsupported, the public experimental API. Not started; it waits for 1 to 3 because all of them change the same files.
-5. The fix for the large-size-hint bug the fuzzer found: made on `t3/arena-integration-2` (`364d1c21604`, with server GC, the enter back-off and the fuzzer merged); the worker's gating checks pass (the large-object sub-test, and the fuzzer's replay of the failing case); the integrator's verification is running (first results: the replay passes 3 of 3 on Checked under workstation GC and once under server GC, where it failed 3 of 3 before).
-5a. The close-check shortcut review (`t3/arena-shortcut2` `67c454859aa`, `docs/safety-case-3.md`, 13 native-code attacks): **proven for the precise GC; wrong under `DOTNET_gcConservative=1`**, where six attacks read reused memory (poison mode catches each; the oracle is silent, because it derives roots the same way as the close check). Reported, not yet re-run by the integrator. The shortcut is what lets 13.5% of `ArenaRegex`'s scopes reset and nothing else measured. Fix in progress on `t3/arena-conservative`: scopes inert wherever stack roots are reported conservatively.
+5. The fix for the large-size-hint bug the fuzzer found: fixed on the candidate (`e4e9cd2a3a8`), verified there (section 8d); the replay of the failing case passes, where it failed 3 of 3 before. Still present in this branch.
+5a. The close-check shortcut review (`t3/arena-shortcut2` `67c454859aa`, `docs/safety-case-3.md`, 13 native-code attacks): **proven for the precise GC; wrong under `DOTNET_gcConservative=1`**, where six attacks read reused memory (poison mode catches each; the oracle is silent, because it derives roots the same way as the close check). Fixed on the candidate (`e4e9cd2a3a8`) by making scopes inert under conservative stack scanning, verified there (section 8d); still present in this branch. The shortcut is what lets 13.5% of `ArenaRegex`'s scopes reset and nothing else measured.
 5b. Found by the same review and now explained: `ArenaCloseCheck --only site-threads` failed its accounting (resets 11,101 to 11,108 against 11,100 clean closes), most often with `GCArenaCheckLog` on. **Cause: the test** (`t3/arena-site-threads` `686b84c315b`, test file only). Each of its 8 threads opens one clean scope before the loop that was never counted, so the limit was 8 too low; a gen2 GC landing during a scope normally hides the difference by turning a few clean closes into empty ones, and logging makes that rarer. The corrected test checks every keeping close on the closing thread's own state (`_GetArenaCounter(-5)`). Worker: 0 of 1,060 keeping closes reset in every traced run; original test 43 of 50 fail with logging and 13 of 50 without on Release; corrected test 140 of 140 pass. **Integrator's re-run** on a separate clean build of `364d1c21604` (Release, shared lock): original test 11 of 12 fail with `GCArenaCheckLog=3` (resets 11,102 to 11,108) and 3 of 12 fail without; corrected test 12 of 12 pass with logging, 12 of 12 without, 4 of 4 under the oracle; the full corrected `ArenaCloseCheck` exits 100 (13 tests). Evidence: `artifacts/arena/evidence/2026-12-08-site-threads-686b84c315b/`.
-6. An independent attack on scopes under server GC (`t3/arena-servergc-redteam`, running: heap count changes, threads changing heap, cross-heap references, parallel mark and relocate, lock ordering, the oracle and poison mode on every heap). Server GC support has so far been tested only by the worker who wrote it; it is published only after this and the integrator's own run.
+6. An independent attack on scopes under server GC (`t3/arena-servergc-redteam`: heap count changes, threads changing heap, cross-heap references, parallel mark and relocate, lock ordering, the oracle and poison mode on every heap). It found the fold-exhaustion problem in section 8d; the final table is running. It is published only after this and the integrator's own run. The fold-pacing fix is `t3/arena-fold-pacing`, in progress.
 7. The world-simulation workload on the prototype (`desktop-prototype` in its own repository, running: correctness stress under safe reset, the oracle and poison mode, then performance).
 8. The repository's 48-hour GC stress run (not started; better suited to a rented machine).
 

@@ -16,12 +16,12 @@ The prototype contains more than should be proposed first. The proposal is the s
 | 2 | The safety mechanism: escape tracking in the write barrier, handle table and sync block table, and the check of the closing thread's roots | Built and verified; needs expert review |
 | 3 | One opt-in setting, off by default, and no unchecked mode | **Not done.** The prototype has three stacked settings and two unchecked modes that exist only as measurement baselines |
 | 4 | No cost when off, shown by micro-benchmarks and by comparing the generated code with the base | **Not met yet.** Plain reference stores are unchanged and whole-application comparisons show no difference, but a first round of instruction counts shows a few extra instructions on handle creation, reference copies, atomic exchanges and allocation with scopes off (see "Cost when off"). Being measured and removed |
-| 5 | Works with the GC modes people run: server GC, and background GC left enabled (scopes may simply do nothing while a background GC is in progress) | **Partly.** Server GC is built on a branch and being merged. Coexistence with background GC is designed, small, and not built |
+| 5 | Works with the GC modes people run: server GC, and background GC left enabled (scopes may simply do nothing while a background GC is in progress) | **Partly.** Server GC with background GC off is built and verified on the candidate (`e4e9cd2a3a8`) except for the failing stage of its verification (see "Server GC (candidate `e4e9cd2a3a8`, verified)"). Folds can exhaust memory under server GC, so scopes there should not be used where scopes fold often until the fix in progress (`t3/arena-fold-pacing`) lands. Coexistence with background GC is designed, small, and not built |
 | 6 | A gen0 GC still happens when a program allocates only in resetting scopes (reset budget) | Built and verified |
 | 7 | Builds on every platform the runtime supports, and does nothing where it is not implemented | **Not done.** Implemented for Linux x64 only, and it probably does not compile on Windows |
 | 8 | A public API marked experimental (`[Experimental]`), so it can ship without a compatibility promise | **Not done.** The entry points are internal |
 | 9 | Tests in the repository's conventions, and one diagnostic that re-derives reachability at close (the oracle) | Built; the tests are ordinary `GC` tree tests |
-| 10 | Evidence: real-request measurements, the safety case with the attacks made on it, the repository's suites, and the repository's 48-hour GC stress run | All but the 48-hour run and the fuzzer campaign are done |
+| 10 | Evidence: real-request measurements, the safety case with the attacks made on it, the repository's suites, and the repository's 48-hour GC stress run | The fuzzer campaign is done; the 48-hour run is not |
 | 11 | A scope that follows an operation across `await` and thread hops (`AsyncAllocationScope`): the arena travels with the `ExecutionContext`, every thread running the operation allocates in it, and its memory is released at the next GC if nothing in it was marked | **Not built.** Added to the minimum after the first drafts, because the awaiting shape is where the stock GC does worst and most server code is asynchronous. A design study exists (`src/tests/GC/Arena/docs/flow-arena-design.md`); implementation and its safety case are in progress. Nothing in the measurements or safety evidence below covers it yet |
 
 **Beyond the minimum** (built or studied, and deliberately not part of the first proposal):
@@ -160,13 +160,49 @@ A sweep of request size (one run set, not independently repeated) puts the gain 
 | Framework mix with Regex, stock Regex | 16,576 /s | 16,986 /s | 0% |
 | Framework mix with Regex, Regex creating its runner inside the scope | 14,654 /s | 23,481 /s | 98.9% |
 
+### Server GC (candidate `e4e9cd2a3a8`, verified)
+
+Candidate commit `e4e9cd2a3a8`, three repeats, medians, background GC off.
+
+Real ASP.NET Core requests, heavy synchronous (about 145 KB allocated), server GC, requests per second:
+
+| In flight | Stock | Candidate, scopes off | Candidate, scopes on |
+|---|--:|--:|--:|
+| 64 | 25,930 | 25,553 | 36,290 |
+| 256 | 25,489 | 25,478 | 39,678 |
+
+At 256 in flight, stock against scopes on: p99 latency 23.4 ms against 12.9 ms; time paused in GC 20.3% against 2.4%; gen1 collections in 20 s 925 against 0; peak memory 237 MB against 171 MB.
+
+Heavy JSON request, requests per second:
+
+| In flight | Stock | Candidate, scopes off | Candidate, scopes on |
+|---|--:|--:|--:|
+| 64 | 8,961 | 9,397 | 10,532 |
+| 256 | 9,336 | 9,310 | 10,659 |
+
+Scopes were reset in all but at most 5 of the 200,000 to 800,000 opened per run; the close check cost 845 to 1,463 ns per close.
+
+Synthetic workloads, 12 threads, iterations per second:
+
+| Workload | Workstation, no scopes | Workstation, scopes | Server, no scopes | Server, scopes |
+|---|--:|--:|--:|--:|
+| Allocation loop | 59,274 | 580,339 | 76,322 | 591,635 |
+| JSON | 20,469 | 45,763 | 34,391 | 41,425 |
+| Framework mix | 18,159 | 42,254 | 29,097 | 41,288 |
+
+Time paused in GC with scopes: 0.25% to 4.3%, against 21% to 50% without. Peak memory with scopes is at or below the same GC mode without them.
+
 ### What safety costs
 
 Against the same design with no checking at all (which is not memory safe and crashes on ordinary framework code), on the allocation loop at 12 threads: escape tracking in the barrier costs about 10%, and both checks together cost 15–16% as measured before the per-call-site cache, which has since roughly halved the close check's cost. On the JSON, text and compute bodies the total was 1–4% (one run set, not independently repeated).
 
 ### Cost when off
 
-With no switch set, the stock write barrier is installed, so ordinary reference stores run the same code as on the base runtime. **Other paths are not yet free.** Several runtime helpers test a global before taking the stock path even when scopes are off: handle creation (`gc/handletable.inl`) and bulk reference copies (`vm/gchelpers.inl`) by reading the code, and more by measurement. A first round of instruction counts against the base runtime (in progress; one round, not yet repeated or independently re-run) shows no extra instruction on nine kinds of plain reference store, 2 to 4 extra on reference copies and handle creation, 15 extra on `Interlocked.Exchange` and `CompareExchange` of references, 1.5–2.5% more on small allocations, and 35 extra per `Regex.IsMatch` from the Regex change listed under "Beyond the minimum". Its GC-time comparisons are single samples and are not quoted. Removing these costs is in progress, and item 4 of the minimum is not met until each path measures the same as the base. What whole-program runs show: the repository's `GC` and `JIT` test trees (4,019 tests, priority 0, Checked runtime) give identical results on the base runtime, on the prototype with switches off, and on the prototype with the escape-tracking barrier installed and no scope opened. On the ASP.NET matrix the prototype with switches off is within run-to-run spread of the stock runtime. `libcoreclr.so` (Release, x64) grows by 63,408 bytes, 1.3%, including the diagnostics.
+With no switch set, the stock write barrier is installed, so ordinary reference stores run the same code as on the base runtime. **Other paths are not yet free.** Several runtime helpers test a global before taking the stock path even when scopes are off: handle creation (`gc/handletable.inl`) and bulk reference copies (`vm/gchelpers.inl`) by reading the code, and more by measurement.
+
+Interim, reported, not verified, from 15 rounds of micro-benchmarks counting instructions. With every scope setting off, against the base: plain reference stores are unchanged; `GC.GetTotalAllocatedBytes` +121%; `Interlocked` exchange +7% and compare-and-swap +17% on references (about 15 instructions per call); small bulk reference copies +7% to +14%; creating a `WeakReference` +6% and a dependent handle +7%; `Regex` +2% to +4%. Micro-benchmarks of a collection show +42% (gen0), +54% (gen1) and +8% (gen2) instructions per collection; **the integrator's whole-workload runs show no difference in pause time or collection count with scopes off, and the discrepancy is not explained yet.** With scopes switched on but none open, reference stores through the barrier were 40% to 70% slower in micro-benchmarks and bulk copies up to 450% slower. Changes that remove these (among them installing the escape-tracking barrier only while a scope is open) are built and being measured. Item 4 of the minimum stays "Not met yet".
+
+What whole-program runs show: the repository's `GC` and `JIT` test trees (4,019 tests, priority 0, Checked runtime) give identical results on the base runtime, on the prototype with switches off, and on the prototype with the escape-tracking barrier installed and no scope opened. On the ASP.NET matrix the prototype with switches off is within run-to-run spread of the stock runtime. `libcoreclr.so` (Release, x64) grows by 63,408 bytes, 1.3%, including the diagnostics.
 
 ## Safety evidence
 
@@ -174,9 +210,15 @@ No testing proves the absence of a memory-safety bug. This section lists what wa
 
 **Known breaks and open questions in the published branch** (each is also in `src/tests/GC/Arena/README.md`):
 
-- *Conservative stack scanning.* With `DOTNET_gcConservative=1` safe reset is unsound: the stock GC then keeps an object alive and in place for a native stack word or an unreported register, and the close check ignores those. Six native-code attacks reproduce it. For the precise GC the same review proved the shortcut in question case by case (`src/tests/GC/Arena/docs/safety-case-3.md`, on `t3/arena-shortcut2`). Being closed as a class: scopes will do nothing in any configuration where stack roots are reported conservatively.
-- *A large object in a scope region* when a size hint above about 85 KB is passed (found by the fuzzer). Fixed on the merged branch; verification in progress.
+- *Conservative stack scanning.* With `DOTNET_gcConservative=1` safe reset is unsound: the stock GC then keeps an object alive and in place for a native stack word or an unreported register, and the close check ignores those. Six native-code attacks reproduce it. For the precise GC the same review proved the shortcut in question case by case (`src/tests/GC/Arena/docs/safety-case-3.md`, on `t3/arena-shortcut2`). Fixed on the candidate (`e4e9cd2a3a8`) by making scopes inert there, verified there; still present in this branch.
+- *A large object in a scope region* when a size hint above about 85 KB is passed (found by the fuzzer). Fixed on the candidate (`e4e9cd2a3a8`), verified there; still present in this branch.
+- *Unsound with the interpreter enabled.* With `DOTNET_Interpreter` a reference held in an interpreted method's local is not on the thread's stack where the close check looks, so the scope is reset while the reference is live. Fixed on the candidate (`e4e9cd2a3a8`) by folding when an interpreter frame is on the closing thread's stack, verified there on a Checked build; still present in this branch. A follow-up check found that stores made by interpreted code that has already returned do record the escape (reported: seven kinds of store, handles, sync blocks and thread statics, each folds with correct contents).
 - *A test result that looked like a wrongly reset scope, now explained*: one multi-threaded close-check test sometimes counted a few more resets than clean closes. The test's own count was 8 too low (one uncounted clean scope per thread). Checked close by close, no scope holding a live reference was reset in about 148,000 such closes; the integrator reproduced the failure with the original test (11 of 12 runs with logging, 3 of 12 without) and 28 of 28 passes with the corrected one.
+
+**Problems of the candidate, not in this branch** (both under server GC). Neither has produced wrong contents; the first can make a correct program fail.
+
+- *Folds can exhaust memory.* A fold puts a whole 4 MB region on gen0's list but charges the GC's budget only for the bytes used, so folds do not start the collection that would free those regions. The review measured 18,463 folds with 12 heaps (no collection in that time), 55,959 with 2 heaps and 93,360 under workstation GC before scopes stopped getting regions; after that every scope runs as ordinary gen0 allocation until a collection happens. In the integrator's run this, or something close to it (the cause is being established), ended in `OutOfMemoryException`. A fix is in progress (`t3/arena-fold-pacing`). Scopes under server GC should not be used where scopes fold often until it lands.
+- *A slow warm-up makes a call site fold.* While the method that opens a scope still runs unoptimised (tier 0) code, its locals are reported live for the whole method, so every close folds (correctly), and after three folds in a row the close check backs that site off. The site recovers within about half a second of the optimised code arriving. A method called fewer than 30 times is never optimised, so its scopes never reset. A load-free reproduction exists (delaying tier-up); the proposed change is not to count folds from unoptimised code towards the back-off. Not started.
 
 | Evidence | Result | Status |
 |---|---|---|
