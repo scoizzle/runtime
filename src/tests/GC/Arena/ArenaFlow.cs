@@ -1,0 +1,1277 @@
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
+// Flow arena test (experimental GC prototype, DOTNET_GCArenaFlow with the safe
+// reset switches): an arena that follows a logical operation's
+// ExecutionContext across await and thread hops (System.Runtime.ArenaFlowScope),
+// reclaimed at the next GC from its marking.
+//
+// Every case runs async code inside one or more flows, leaves objects with
+// known contents somewhere that outlives the flow (the returned value,
+// statics, caches, AsyncLocal, a queue consumed later, handles, a
+// ConditionalWeakTable, an exception, a closure, a cancellation callback, a
+// pending timer, a task still running), closes the flow, then runs churn
+// (other flows that allocate and close, and GCs, so that wrongly released
+// memory is reused and overwritten) and checks every surviving object's
+// contents. Counters show that the threads really attached (and at the same
+// time for fan-out) and that the arena was used.
+//
+// Run plain, with the oracle (DOTNET_GCArenaVerifyClose=1 or 2: any reachable
+// object in a region about to be released is ARENA SAFE RESET MISS) and with
+// poison mode (DOTNET_GCArenaPoisonReset=1 or 2: a use of a released region
+// faults with ARENA USE AFTER RESET). Exit code 100 is a pass.
+//
+// --violate <kind> (Checked runtime, DOTNET_GCArenaFlowForceRelease=1, a
+// switch compiled only into Checked builds): the GC releases every retired
+// region whatever its marking, and the case keeps an object of the flow alive
+// the way <kind> says. The oracle must report ARENA SAFE RESET MISS (mode 1
+// aborts; mode 2 counts it in counter 53, folds the region and the case
+// prints FOLDED and exits 100) and poison mode must report ARENA USE AFTER
+// RESET.
+
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+
+internal sealed class TestFailure : Exception
+{
+    public TestFailure(string message) : base(message) { }
+}
+
+// Known contents: a chain of nodes, each with an array, a string and a back
+// reference, all derived from (id, n).
+internal sealed class Payload
+{
+    public long Id;
+    public long[] Data;
+    public string Text;
+    public Payload Next;
+    public object Back;
+
+    public static Payload Make(long id, int n)
+    {
+        Payload head = null;
+        for (int k = 2; k >= 0; k--)
+        {
+            var p = new Payload { Id = id * 10 + k, Data = new long[n], Text = "p" + (id * 10 + k).ToString(), Next = head };
+            for (int i = 0; i < n; i++)
+            {
+                p.Data[i] = p.Id * 1000003 + i;
+            }
+            p.Back = p.Data;
+            head = p;
+        }
+        return head;
+    }
+
+    public static void Check(Payload head, long id, int n, string where)
+    {
+        Payload p = head;
+        for (int k = 0; k < 3; k++)
+        {
+            if (p == null)
+            {
+                throw new TestFailure(where + ": chain too short at " + k);
+            }
+            long expect = id * 10 + k;
+            if (p.Id != expect || p.Text != "p" + expect.ToString() || p.Data == null || p.Data.Length != n || !ReferenceEquals(p.Back, p.Data))
+            {
+                throw new TestFailure(where + ": node " + k + " corrupted (id " + p.Id + ", expected " + expect + ")");
+            }
+            for (int i = 0; i < n; i++)
+            {
+                if (p.Data[i] != expect * 1000003 + i)
+                {
+                    throw new TestFailure(where + ": node " + k + " data[" + i + "] corrupted");
+                }
+            }
+            p = p.Next;
+        }
+        if (p != null)
+        {
+            throw new TestFailure(where + ": chain too long");
+        }
+    }
+}
+
+internal sealed class PayloadException : Exception
+{
+    public Payload Payload;
+    public PayloadException(Payload p) : base("payload") { Payload = p; }
+}
+
+// Runs every posted callback on one dedicated thread.
+internal sealed class SingleThreadContext : SynchronizationContext, IDisposable
+{
+    private readonly BlockingCollection<(SendOrPostCallback, object)> _queue = new BlockingCollection<(SendOrPostCallback, object)>();
+    private readonly Thread _thread;
+    public int Posted;
+
+    public SingleThreadContext()
+    {
+        _thread = new Thread(() =>
+        {
+            SetSynchronizationContext(this);
+            foreach (var (d, state) in _queue.GetConsumingEnumerable())
+            {
+                d(state);
+            }
+        }) { IsBackground = true, Name = "SingleThreadContext" };
+        _thread.Start();
+    }
+
+    public override void Post(SendOrPostCallback d, object state)
+    {
+        Interlocked.Increment(ref Posted);
+        _queue.Add((d, state));
+    }
+
+    public void Dispose() => _queue.CompleteAdding();
+}
+
+// An awaiter that completes from the thread pool (UnsafeOnCompleted queues the
+// continuation without the context; the async machinery restores it).
+internal readonly struct PoolHop : ICriticalNotifyCompletion
+{
+    public PoolHop GetAwaiter() => this;
+    public bool IsCompleted => false;
+    public void GetResult() { }
+    public void OnCompleted(Action continuation) => ThreadPool.QueueUserWorkItem(_ => continuation());
+    public void UnsafeOnCompleted(Action continuation) => ThreadPool.UnsafeQueueUserWorkItem(_ => continuation(), null);
+}
+
+internal static class Program
+{
+    private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Static;
+
+    private static readonly Type s_flowType = typeof(object).Assembly.GetType("System.Runtime.ArenaFlowScope", throwOnError: true)!;
+    private static readonly Func<IDisposable> s_begin =
+        (Func<IDisposable>)s_flowType.GetMethod("Begin", Flags)!.CreateDelegate(typeof(Func<IDisposable>));
+    private static readonly Func<int, long> s_counter =
+        (Func<int, long>)typeof(GC).GetMethod("_GetArenaCounter", Flags)!.CreateDelegate(typeof(Func<int, long>));
+    private static readonly Func<bool> s_enterSync =
+        (Func<bool>)typeof(GC).GetMethod("_EnterArenaScope", Flags)!.CreateDelegate(typeof(Func<bool>));
+    private static readonly Action s_exitSync =
+        (Action)typeof(GC).GetMethod("_ExitArenaScope", Flags)!.CreateDelegate(typeof(Action));
+
+    // Counter ids (contract with the GC, gc/gcpriv.h).
+    private const int BytesAllocated = 4;
+    private const int RegionsAcquired = 5;
+    private const int SafeMisses = 53;
+    private const int FlowsBegun = 71;
+    private const int FlowsClosed = 72;
+    private const int ReclaimedWhole = 73;
+    private const int FoldedSurvivors = 74;
+    private const int FoldedParkedGcs = 75;
+    private const int FoldedParkedCap = 76;
+    private const int FoldedFullGc = 77;
+    private const int FoldedSizeCap = 78;
+    private const int Attaches = 79;
+    private const int FanoutAttaches = 80;
+    private const int FurtherArenas = 81;
+    private const int PendingBytes = 86;
+    private const int PendingGcs = 87;
+    private const int FastCloses = 88;
+    private const int RegionsReleased = 90;
+    private const int RegionsFolded = 91;
+    private const int CloseAttached = 95;
+    private const int Detaches = 96;
+    private const int VerifyChecks = 97;
+    private const int FlowEnabledId = -6;
+
+    private static readonly int[] s_reportIds = { 4, 5, 53, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98 };
+
+    private static bool s_enabled;
+    private static bool s_countMode;
+
+    // Places that outlive the flows.
+    private static Payload s_static;
+    private static readonly Dictionary<long, Payload> s_cache = new Dictionary<long, Payload>();
+    private static readonly AsyncLocal<Payload> s_local = new AsyncLocal<Payload>();
+    private static readonly ConcurrentQueue<Payload> s_queue = new ConcurrentQueue<Payload>();
+    private static readonly ConditionalWeakTable<object, Payload> s_cwt = new ConditionalWeakTable<object, Payload>();
+    private static readonly object s_cwtKey = new object();
+    private static readonly ConcurrentBag<(long Id, Payload P)> s_bag = new ConcurrentBag<(long, Payload)>();
+    private static Payload[] s_old = new Payload[64];
+
+    private static long C(int id) => s_counter(id);
+
+    private static IDisposable Begin()
+    {
+        IDisposable scope = s_begin();
+        if (s_enabled && scope == null)
+        {
+            throw new TestFailure("ArenaFlowScope.Begin returned null with flows enabled");
+        }
+        return scope ?? new NoScope();
+    }
+
+    private sealed class NoScope : IDisposable
+    {
+        public void Dispose() { }
+    }
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+        {
+            throw new TestFailure(message);
+        }
+    }
+
+    // Allocates and closes other flows and runs GCs, so that memory released
+    // by mistake is reused and overwritten.
+    private static void Churn(int rounds = 3)
+    {
+        for (int r = 0; r < rounds; r++)
+        {
+            Task[] tasks = new Task[8];
+            for (int t = 0; t < tasks.Length; t++)
+            {
+                int seed = r * 100 + t;
+                tasks[t] = Task.Run(async () =>
+                {
+                    using (Begin())
+                    {
+                        long sum = 0;
+                        for (int i = 0; i < 40; i++)
+                        {
+                            Payload g = Payload.Make(-1000 - seed * 50 - i, 64);
+                            sum += g.Id;
+                            if ((i & 7) == 0)
+                            {
+                                await Task.Yield();
+                            }
+                        }
+                        GC.KeepAlive(sum);
+                    }
+                });
+            }
+            Task.WaitAll(tasks);
+            GC.Collect(0);
+            GC.Collect(1);
+        }
+        GC.Collect(0);
+    }
+
+    // --- hops ---------------------------------------------------------------
+
+    private static async Task<Payload> HopYield()
+    {
+        using (Begin())
+        {
+            Payload a = Payload.Make(1, 32);
+            await Task.Yield();
+            Payload b = Payload.Make(2, 32);
+            await Task.Yield();
+            a.Next.Next.Next = b;
+            return a;
+        }
+    }
+
+    private static async Task<Payload> HopDelay(bool configureAwait)
+    {
+        using (Begin())
+        {
+            Payload a = Payload.Make(3, 16);
+            await Task.Delay(2).ConfigureAwait(configureAwait);
+            Payload b = Payload.Make(4, 16);
+            await Task.Delay(1).ConfigureAwait(configureAwait);
+            return new Payload { Id = 34, Next = a, Back = b };
+        }
+    }
+
+    private static async Task<Payload> HopTaskRun()
+    {
+        using (Begin())
+        {
+            Payload a = await Task.Run(() => Payload.Make(5, 64));
+            Payload b = await Task.Run(async () => { await Task.Yield(); return Payload.Make(6, 64); });
+            a.Back = b;
+            return a;
+        }
+    }
+
+    private static async ValueTask<Payload> ValueTaskInner(long id)
+    {
+        await Task.Yield();
+        return Payload.Make(id, 8);
+    }
+
+    private static async Task<Payload> HopValueTask()
+    {
+        using (Begin())
+        {
+            Payload a = await ValueTaskInner(7);
+            Payload b = await ValueTaskInner(8);
+            return new Payload { Id = 78, Next = a, Back = b };
+        }
+    }
+
+    private static async IAsyncEnumerable<Payload> Produce(int count)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            await Task.Yield();
+            yield return Payload.Make(100 + i, 8);
+        }
+    }
+
+    private static async Task<List<Payload>> HopAsyncEnumerable()
+    {
+        using (Begin())
+        {
+            var list = new List<Payload>();
+            await foreach (Payload p in Produce(10))
+            {
+                list.Add(p);
+            }
+            return list;
+        }
+    }
+
+    private static async Task<Payload> HopSynchronous()
+    {
+        using (Begin())
+        {
+            Payload a = Payload.Make(9, 8);
+            await Task.CompletedTask;
+            int x = await Task.FromResult(3);
+            a.Back = new long[] { x };
+            return a;
+        }
+    }
+
+    private static async Task<Payload> HopTcsOutside()
+    {
+        var tcs = new TaskCompletionSource<int>();
+        var completer = new Thread(() => { Thread.Sleep(5); tcs.SetResult(1); }) { IsBackground = true };
+        using (Begin())
+        {
+            Payload a = Payload.Make(10, 16);
+            completer.UnsafeStart();
+            await tcs.Task;
+            // Runs on the completer thread (synchronous continuation), which
+            // attached to this flow when the continuation installed its context.
+            Payload b = Payload.Make(11, 16);
+            a.Back = b;
+            return a;
+        }
+    }
+
+    private static async Task<Payload> HopCustomAwaiter()
+    {
+        using (Begin())
+        {
+            Payload a = Payload.Make(12, 16);
+            await new PoolHop();
+            Payload b = Payload.Make(13, 16);
+            a.Back = b;
+            return a;
+        }
+    }
+
+    private static async Task<Payload> HopSyncContext(SingleThreadContext ctx)
+    {
+        using (Begin())
+        {
+            Payload a = Payload.Make(14, 16);
+            await Task.Yield();
+            Payload b = Payload.Make(15, 16);
+            a.Back = b;
+            return a;
+        }
+    }
+
+    private static Payload RunOnSyncContext()
+    {
+        using var ctx = new SingleThreadContext();
+        var done = new TaskCompletionSource<Payload>();
+        ctx.Post(async _ =>
+        {
+            try
+            {
+                done.SetResult(await HopSyncContext(ctx));
+            }
+            catch (Exception e)
+            {
+                done.SetException(e);
+            }
+        }, null);
+        Payload result = done.Task.GetAwaiter().GetResult();
+        Require(ctx.Posted >= 2, "sync-context: continuation was not posted to the context");
+        return result;
+    }
+
+    // --- fan-out -------------------------------------------------------------
+
+    // n children allocate at the same time in the parent's flow: each signals
+    // and then keeps allocating until all have signalled.
+    private static async Task<Payload[]> FanOut(int n)
+    {
+        using (Begin())
+        {
+            var started = new CountdownEvent(n);
+            var children = new Task<Payload>[n];
+            for (int i = 0; i < n; i++)
+            {
+                long id = 1000 + i;
+                children[i] = Task.Run(() =>
+                {
+                    Payload p = Payload.Make(id, 16);
+                    started.Signal();
+                    var spin = new SpinWait();
+                    int rounds = 0;
+                    while (!started.IsSet && rounds++ < 200000)
+                    {
+                        GC.KeepAlive(Payload.Make(-id, 4));
+                        spin.SpinOnce(-1);
+                    }
+                    p.Back = Payload.Make(id + 500000, 8);
+                    return p;
+                });
+            }
+            Payload[] results = await Task.WhenAll(children);
+            Require(started.IsSet, "fan-out " + n + ": children did not all start");
+            return results;
+        }
+    }
+
+    private static async Task<Payload[]> ParallelForEach()
+    {
+        using (Begin())
+        {
+            var results = new Payload[32];
+            await Parallel.ForEachAsync(Enumerable.Range(0, results.Length), new ParallelOptions { MaxDegreeOfParallelism = 8 }, async (i, ct) =>
+            {
+                await Task.Yield();
+                results[i] = Payload.Make(2000 + i, 16);
+            });
+            return results;
+        }
+    }
+
+    // Children still running when the parent closes its flow.
+    private static async Task<Task[]> ChildrenOutliveParent(SemaphoreSlim release)
+    {
+        Task[] children = new Task[6];
+        using (Begin())
+        {
+            for (int i = 0; i < children.Length; i++)
+            {
+                long id = 3000 + i;
+                children[i] = Task.Run(async () =>
+                {
+                    Payload early = Payload.Make(id, 8);
+                    await release.WaitAsync();
+                    Payload late = Payload.Make(id + 100, 8);
+                    early.Back = late;
+                    s_bag.Add((id, early));
+                });
+            }
+            await Task.Yield();
+        }
+        return children;
+    }
+
+    // --- outliving places -----------------------------------------------------
+
+    private static Func<Payload> s_closure;
+    private static CancellationTokenSource s_cts;
+    private static Payload s_cancelSeen;
+    private static Timer s_timer;
+    private static Payload s_timerSeen;
+    private static readonly ManualResetEventSlim s_timerFired = new ManualResetEventSlim();
+    private static Task s_fireAndForget;
+    private static GCHandle s_handle;
+
+    private static async Task OutlivePlaces()
+    {
+        s_cts = new CancellationTokenSource();
+        using (Begin())
+        {
+            s_static = Payload.Make(20, 8);
+            await Task.Yield();
+            lock (s_cache)
+            {
+                s_cache[21] = Payload.Make(21, 8);
+            }
+            s_queue.Enqueue(Payload.Make(22, 8));
+            await Task.Delay(1);
+            s_handle = GCHandle.Alloc(Payload.Make(23, 8));
+            s_cwt.AddOrUpdate(s_cwtKey, Payload.Make(24, 8));
+            Payload captured = Payload.Make(25, 8);
+            s_closure = () => captured;
+            Payload forCancel = Payload.Make(26, 8);
+            s_cts.Token.Register(() => s_cancelSeen = forCancel);
+            Payload forTimer = Payload.Make(27, 8);
+            s_timer = new Timer(_ => { s_timerSeen = forTimer; s_timerFired.Set(); }, null, 300, Timeout.Infinite);
+            s_fireAndForget = Task.Run(async () =>
+            {
+                Payload before = Payload.Make(28, 8);
+                await Task.Delay(200);
+                before.Back = Payload.Make(29, 8);
+                lock (s_cache)
+                {
+                    s_cache[28] = before;
+                }
+            });
+            for (int i = 0; i < s_old.Length; i++)
+            {
+                s_old[i] = Payload.Make(40 + i, 4);
+            }
+        }
+    }
+
+    private static async Task<Payload> ThrowOut()
+    {
+        using (Begin())
+        {
+            await Task.Yield();
+            throw new PayloadException(Payload.Make(30, 8));
+        }
+    }
+
+    private static void SetLocalInFlow()
+    {
+        // Synchronous: the AsyncLocal change and the flow stay in the caller's
+        // context after Dispose (which only removes the flow).
+        IDisposable scope = Begin();
+        s_local.Value = Payload.Make(31, 8);
+        scope.Dispose();
+    }
+
+    // --- flow control ---------------------------------------------------------
+
+    private static async Task<Payload[]> SuppressAndUnsafe()
+    {
+        var results = new Payload[2];
+        var done = new CountdownEvent(2);
+        using (Begin())
+        {
+            Payload mine = Payload.Make(50, 8);
+            using (ExecutionContext.SuppressFlow())
+            {
+                ThreadPool.QueueUserWorkItem(_ => { results[0] = Payload.Make(51, 8); done.Signal(); });
+            }
+            ThreadPool.UnsafeQueueUserWorkItem(_ => { results[1] = Payload.Make(52, 8); done.Signal(); }, null);
+            await Task.Yield();
+            done.Wait();
+            results[0].Back = mine;
+        }
+        return results;
+    }
+
+    // ExecutionContext.Run with the captured context of another flow (B) from
+    // inside flow A: the code runs in B's flow and comes back to A.
+    private static async Task<Payload[]> RunOtherContext()
+    {
+        ExecutionContext other;
+        IDisposable b = Begin();
+        other = ExecutionContext.Capture();
+        // Leave B's context on this thread before A begins.
+        ExecutionContext.Restore(ExecutionContext.Capture() ?? other);
+        var results = new Payload[2];
+        using (Begin())
+        {
+            ExecutionContext.Run(other, _ => { results[0] = Payload.Make(60, 8); }, null);
+            await Task.Yield();
+            results[1] = Payload.Make(61, 8);
+        }
+        b.Dispose();
+        return results;
+    }
+
+    private static readonly AsyncLocal<string> s_notified = new AsyncLocal<string>(args => Interlocked.Increment(ref s_notifications));
+    private static int s_notifications;
+
+    private static async Task<Payload> AsyncLocalNotifications()
+    {
+        using (Begin())
+        {
+            s_notified.Value = "in";
+            Payload a = Payload.Make(62, 8);
+            await Task.Yield();
+            Require(s_notified.Value == "in", "asynclocal-notify: value lost across await");
+            await Task.Delay(1);
+            s_notified.Value = "in2";
+            a.Back = Payload.Make(63, 8);
+            return a;
+        }
+    }
+
+    // Flow B awaits a TCS that flow A completes: B's continuation runs inline
+    // on A's thread and must allocate in B's arena, not A's. A closes while B is
+    // still open; at the next GC nothing in A's arena may be alive (B's
+    // objects are B's), so A's arena is reclaimed whole.
+    private static async Task<Payload> InlineContinuationB(TaskCompletionSource<int> tcs, TaskCompletionSource<Payload> made, SemaphoreSlim hold)
+    {
+        using (Begin())
+        {
+            await tcs.Task;
+            Payload p = Payload.Make(70, 64);
+            made.SetResult(p);
+            await hold.WaitAsync();
+            return p;
+        }
+    }
+
+    private static void InlineContinuationA(TaskCompletionSource<int> tcs)
+    {
+        IDisposable a = Begin();
+        GC.KeepAlive(Payload.Make(71, 8));
+        tcs.SetResult(1);
+        a.Dispose();
+    }
+
+    private static async Task<Payload[]> Nested()
+    {
+        var results = new Payload[3];
+        using (Begin())
+        {
+            results[0] = Payload.Make(80, 8);
+            using (Begin())
+            {
+                await Task.Yield();
+                results[1] = Payload.Make(81, 8);
+            }
+            await Task.Yield();
+            results[2] = Payload.Make(82, 8);
+        }
+        return results;
+    }
+
+    private static async Task<Payload> SyncScopeInFlow()
+    {
+        using (Begin())
+        {
+            await Task.Yield();
+            bool entered = s_enterSync();
+            Payload p = Payload.Make(83, 8);
+            if (entered)
+            {
+                s_exitSync();
+                if (s_enabled)
+                {
+                    throw new TestFailure("sync-in-flow: a synchronous scope opened inside a flow");
+                }
+            }
+            return p;
+        }
+    }
+
+    // --- overflow --------------------------------------------------------------
+
+    private static async Task<List<Payload>> Overflow(int megabytes)
+    {
+        using (Begin())
+        {
+            var keep = new List<Payload>();
+            long bytes = 0;
+            int i = 0;
+            while (bytes < (long)megabytes * 1024 * 1024)
+            {
+                keep.Add(Payload.Make(5000 + i, 120));
+                bytes += 3 * (120 * 8 + 128);
+                if ((++i % 500) == 0)
+                {
+                    await Task.Yield();
+                }
+            }
+            return keep;
+        }
+    }
+
+    private static async Task<Payload> LargeObjects()
+    {
+        using (Begin())
+        {
+            Payload p = Payload.Make(90, 16);
+            var big = new long[20000];
+            for (int i = 0; i < big.Length; i++)
+            {
+                big[i] = i * 7;
+            }
+            await Task.Yield();
+            var refs = new Payload[20000];
+            for (int i = 0; i < 64; i++)
+            {
+                refs[i * 300] = Payload.Make(9000 + i, 4);
+            }
+            p.Back = new object[] { big, refs };
+            return p;
+        }
+    }
+
+    // --- lifetime --------------------------------------------------------------
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task NeverDisposed()
+    {
+        Begin();
+        await Task.Yield();
+        GC.KeepAlive(Payload.Make(95, 8));
+    }
+
+    private static async Task<Payload> Parked(TaskCompletionSource<int> gate, long id)
+    {
+        using (Begin())
+        {
+            Payload p = Payload.Make(id, 4);
+            await gate.Task;
+            p.Back = Payload.Make(id + 1, 4);
+            return p;
+        }
+    }
+
+    private static Payload s_threadResult;
+
+    private static async Task ThreadRetiring()
+    {
+        using (Begin())
+        {
+            // A thread started inside the flow runs in it and exits attached.
+            var t = new Thread(() => { s_threadResult = Payload.Make(97, 8); }) { IsBackground = true };
+            t.Start();
+            t.Join();
+            await Task.Yield();
+        }
+    }
+
+    // --- the runner ---------------------------------------------------------------
+
+    private static void Run(string name, string only, Action body, ref int failures)
+    {
+        if (only != null && only != name)
+        {
+            return;
+        }
+        try
+        {
+            body();
+            Console.WriteLine("PASS " + name);
+        }
+        catch (Exception e)
+        {
+            failures++;
+            Console.WriteLine("FAIL " + name + ": " + e);
+        }
+    }
+
+    private static int Main(string[] args)
+    {
+        string only = null;
+        string violate = null;
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--only" && i + 1 < args.Length)
+            {
+                only = args[++i];
+            }
+            else if (args[i] == "--violate" && i + 1 < args.Length)
+            {
+                violate = args[++i];
+            }
+            else
+            {
+                Console.WriteLine("FAIL: unknown argument " + args[i]);
+                return 1;
+            }
+        }
+
+        s_enabled = C(FlowEnabledId) != 0;
+        string verify = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose");
+        s_countMode = verify == "2" || verify == "3";
+        Console.WriteLine("flows enabled: " + s_enabled + ", oracle: " + (verify ?? "off") + ", poison: " + (Environment.GetEnvironmentVariable("DOTNET_GCArenaPoisonReset") ?? "off"));
+        ThreadPool.SetMinThreads(80, 80);
+
+        if (violate != null)
+        {
+            return Violate(violate);
+        }
+
+        int failures = 0;
+
+        Run("hop-yield", only, () =>
+        {
+            Payload p = HopYield().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(p, 1, 32, "hop-yield a");
+            Payload.Check(p.Next.Next.Next, 2, 32, "hop-yield b");
+        }, ref failures);
+
+        Run("hop-delay", only, () =>
+        {
+            Payload p = HopDelay(true).GetAwaiter().GetResult();
+            Payload q = HopDelay(false).GetAwaiter().GetResult();
+            Churn();
+            foreach (Payload r in new[] { p, q })
+            {
+                Require(r.Id == 34, "hop-delay: holder");
+                Payload.Check(r.Next, 3, 16, "hop-delay a");
+                Payload.Check((Payload)r.Back, 4, 16, "hop-delay b");
+            }
+        }, ref failures);
+
+        Run("hop-task-run", only, () =>
+        {
+            Payload p = HopTaskRun().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(p, 5, 64, "hop-task-run a");
+            Payload.Check((Payload)p.Back, 6, 64, "hop-task-run b");
+        }, ref failures);
+
+        Run("hop-valuetask", only, () =>
+        {
+            Payload p = HopValueTask().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(p.Next, 7, 8, "hop-valuetask a");
+            Payload.Check((Payload)p.Back, 8, 8, "hop-valuetask b");
+        }, ref failures);
+
+        Run("hop-async-enumerable", only, () =>
+        {
+            List<Payload> list = HopAsyncEnumerable().GetAwaiter().GetResult();
+            Churn();
+            Require(list.Count == 10, "hop-async-enumerable: count");
+            for (int i = 0; i < list.Count; i++)
+            {
+                Payload.Check(list[i], 100 + i, 8, "hop-async-enumerable " + i);
+            }
+        }, ref failures);
+
+        Run("hop-synchronous", only, () =>
+        {
+            Payload p = HopSynchronous().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(p, 9, 8, "hop-synchronous");
+            Require(((long[])p.Back)[0] == 3, "hop-synchronous: result");
+        }, ref failures);
+
+        Run("hop-tcs-outside", only, () =>
+        {
+            long attaches = C(Attaches);
+            Payload p = HopTcsOutside().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(p, 10, 16, "hop-tcs-outside a");
+            Payload.Check((Payload)p.Back, 11, 16, "hop-tcs-outside b");
+            Require(!s_enabled || C(Attaches) > attaches, "hop-tcs-outside: no attach counted");
+        }, ref failures);
+
+        Run("hop-custom-awaiter", only, () =>
+        {
+            Payload p = HopCustomAwaiter().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(p, 12, 16, "hop-custom-awaiter a");
+            Payload.Check((Payload)p.Back, 13, 16, "hop-custom-awaiter b");
+        }, ref failures);
+
+        Run("hop-sync-context", only, () =>
+        {
+            Payload p = RunOnSyncContext();
+            Churn();
+            Payload.Check(p, 14, 16, "hop-sync-context a");
+            Payload.Check((Payload)p.Back, 15, 16, "hop-sync-context b");
+        }, ref failures);
+
+        foreach (int n in new[] { 2, 8, 64 })
+        {
+            int width = n;
+            Run("fanout-" + n, only, () =>
+            {
+                long fanout = C(FanoutAttaches);
+                long bytes = C(BytesAllocated);
+                Payload[] results = FanOut(width).GetAwaiter().GetResult();
+                long fanoutDelta = C(FanoutAttaches) - fanout;
+                long bytesDelta = C(BytesAllocated) - bytes;
+                Churn();
+                for (int i = 0; i < width; i++)
+                {
+                    Payload.Check(results[i], 1000 + i, 16, "fanout-" + width + " " + i);
+                    Payload.Check((Payload)results[i].Back, 1000 + i + 500000, 8, "fanout-" + width + " late " + i);
+                }
+                if (s_enabled)
+                {
+                    Require(fanoutDelta >= 1, "fanout-" + width + ": no thread attached while another was attached");
+                    Require(bytesDelta > 0, "fanout-" + width + ": nothing allocated in an arena");
+                }
+                Console.WriteLine("  fanout-" + width + ": fan-out attaches " + fanoutDelta + ", arena bytes handed out " + bytesDelta);
+            }, ref failures);
+        }
+
+        Run("parallel-foreachasync", only, () =>
+        {
+            Payload[] results = ParallelForEach().GetAwaiter().GetResult();
+            Churn();
+            for (int i = 0; i < results.Length; i++)
+            {
+                Payload.Check(results[i], 2000 + i, 16, "parallel-foreachasync " + i);
+            }
+        }, ref failures);
+
+        Run("children-outlive-parent", only, () =>
+        {
+            var release = new SemaphoreSlim(0);
+            Task[] children = ChildrenOutliveParent(release).GetAwaiter().GetResult();
+            Churn(1);
+            release.Release(children.Length);
+            Task.WaitAll(children);
+            Churn();
+            var found = s_bag.ToArray();
+            Require(found.Length == children.Length, "children-outlive-parent: count " + found.Length);
+            foreach (var (id, p) in found)
+            {
+                Payload.Check(p, id, 8, "children-outlive-parent early");
+                Payload.Check((Payload)p.Back, id + 100, 8, "children-outlive-parent late");
+            }
+        }, ref failures);
+
+        Run("outlive-places", only, () =>
+        {
+            OutlivePlaces().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(s_static, 20, 8, "static");
+            lock (s_cache)
+            {
+                Payload.Check(s_cache[21], 21, 8, "cache");
+            }
+            Require(s_queue.TryDequeue(out Payload q), "queue: empty");
+            Churn(1);
+            Payload.Check(q, 22, 8, "queue");
+            Payload.Check((Payload)s_handle.Target, 23, 8, "handle");
+            s_handle.Free();
+            Require(s_cwt.TryGetValue(s_cwtKey, out Payload cwt), "cwt: missing");
+            Payload.Check(cwt, 24, 8, "conditional weak table");
+            Payload.Check(s_closure(), 25, 8, "closure");
+            s_cts.Cancel();
+            Payload.Check(s_cancelSeen, 26, 8, "cancellation callback");
+            Require(s_timerFired.Wait(10000), "timer: did not fire");
+            Churn(1);
+            Payload.Check(s_timerSeen, 27, 8, "timer");
+            s_fireAndForget.GetAwaiter().GetResult();
+            Churn(1);
+            lock (s_cache)
+            {
+                Payload.Check(s_cache[28], 28, 8, "fire-and-forget");
+                Payload.Check((Payload)s_cache[28].Back, 29, 8, "fire-and-forget late");
+            }
+            // Promoted holders (the static array is old) of flow objects.
+            GC.Collect();
+            Churn();
+            for (int i = 0; i < s_old.Length; i++)
+            {
+                Payload.Check(s_old[i], 40 + i, 4, "old array " + i);
+            }
+        }, ref failures);
+
+        Run("exception", only, () =>
+        {
+            PayloadException caught = null;
+            try
+            {
+                ThrowOut().GetAwaiter().GetResult();
+            }
+            catch (PayloadException e)
+            {
+                caught = e;
+            }
+            Require(caught != null, "exception: not thrown");
+            Churn();
+            Payload.Check(caught.Payload, 30, 8, "exception");
+        }, ref failures);
+
+        Run("asynclocal", only, () =>
+        {
+            SetLocalInFlow();
+            Churn();
+            Payload.Check(s_local.Value, 31, 8, "asynclocal");
+            s_local.Value = null;
+        }, ref failures);
+
+        Run("suppress-unsafe-queue", only, () =>
+        {
+            Payload[] r = SuppressAndUnsafe().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(r[0], 51, 8, "suppress-flow");
+            Payload.Check((Payload)r[0].Back, 50, 8, "suppress-flow owner");
+            Payload.Check(r[1], 52, 8, "unsafe-queue");
+        }, ref failures);
+
+        Run("run-other-context", only, () =>
+        {
+            Payload[] r = RunOtherContext().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(r[0], 60, 8, "run-other-context B");
+            Payload.Check(r[1], 61, 8, "run-other-context A");
+        }, ref failures);
+
+        Run("asynclocal-notifications", only, () =>
+        {
+            int before = s_notifications;
+            Payload p = AsyncLocalNotifications().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(p, 62, 8, "asynclocal-notifications a");
+            Payload.Check((Payload)p.Back, 63, 8, "asynclocal-notifications b");
+            Require(s_notifications > before, "asynclocal-notifications: no notification");
+        }, ref failures);
+
+        Run("inline-continuation", only, () =>
+        {
+            var tcs = new TaskCompletionSource<int>();
+            var made = new TaskCompletionSource<Payload>();
+            var hold = new SemaphoreSlim(0);
+            Task<Payload> b = InlineContinuationB(tcs, made, hold);
+            GC.Collect();
+            long whole = C(ReclaimedWhole);
+            long folded = C(FoldedSurvivors);
+            InlineContinuationA(tcs);
+            Require(made.Task.IsCompleted, "inline-continuation: B did not run inline");
+            // A is closed and B is open: A's arena must have nothing alive.
+            GC.Collect(0);
+            long wholeDelta = C(ReclaimedWhole) - whole;
+            long foldedDelta = C(FoldedSurvivors) - folded;
+            hold.Release();
+            Payload p = b.GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(p, 70, 64, "inline-continuation B");
+            Console.WriteLine("  inline-continuation: A reclaimed whole " + wholeDelta + ", folded " + foldedDelta);
+            if (s_enabled && !s_countMode)
+            {
+                Require(foldedDelta == 0, "inline-continuation: A's arena held live objects (B's continuation allocated in A's arena)");
+            }
+        }, ref failures);
+
+        Run("nested", only, () =>
+        {
+            Payload[] r = Nested().GetAwaiter().GetResult();
+            Churn();
+            for (int i = 0; i < 3; i++)
+            {
+                Payload.Check(r[i], 80 + i, 8, "nested " + i);
+            }
+        }, ref failures);
+
+        Run("sync-in-flow", only, () =>
+        {
+            Payload p = SyncScopeInFlow().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(p, 83, 8, "sync-in-flow");
+        }, ref failures);
+
+        Run("overflow", only, () =>
+        {
+            long regions = C(RegionsAcquired);
+            long further = C(FurtherArenas);
+            List<Payload> keep = Overflow(10).GetAwaiter().GetResult();
+            long regionsDelta = C(RegionsAcquired) - regions;
+            long furtherDelta = C(FurtherArenas) - further;
+            Churn();
+            for (int i = 0; i < keep.Count; i += 37)
+            {
+                Payload.Check(keep[i], 5000 + i, 120, "overflow " + i);
+            }
+            Console.WriteLine("  overflow: regions taken " + regionsDelta + ", further arenas " + furtherDelta);
+            if (s_enabled)
+            {
+                Require(regionsDelta >= 2, "overflow: the flow did not take a second region");
+                Require(furtherDelta >= 1, "overflow: the flow did not continue in a further arena (GCArenaFlowMaxSize)");
+            }
+        }, ref failures);
+
+        Run("large-objects", only, () =>
+        {
+            Payload p = LargeObjects().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(p, 90, 16, "large-objects");
+            object[] pair = (object[])p.Back;
+            long[] big = (long[])pair[0];
+            for (int i = 0; i < big.Length; i++)
+            {
+                Require(big[i] == i * 7, "large-objects: big array");
+            }
+            Payload[] refs = (Payload[])pair[1];
+            for (int i = 0; i < 64; i++)
+            {
+                Payload.Check(refs[i * 300], 9000 + i, 4, "large-objects ref " + i);
+            }
+        }, ref failures);
+
+        Run("never-disposed", only, () =>
+        {
+            long closed = C(FlowsClosed);
+            NeverDisposed().GetAwaiter().GetResult();
+            for (int i = 0; i < 3; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+            }
+            Churn(1);
+            if (s_enabled)
+            {
+                Require(C(FlowsClosed) > closed, "never-disposed: the finalizer did not close the flow");
+            }
+        }, ref failures);
+
+        Run("disposed-twice", only, () =>
+        {
+            long closed = C(FlowsClosed);
+            IDisposable scope = Begin();
+            Payload p = Payload.Make(96, 8);
+            scope.Dispose();
+            scope.Dispose();
+            Churn(1);
+            Payload.Check(p, 96, 8, "disposed-twice");
+            if (s_enabled)
+            {
+                Require(C(FlowsClosed) == closed + 1, "disposed-twice: closed " + (C(FlowsClosed) - closed) + " times");
+            }
+        }, ref failures);
+
+        Run("parked-10000", only, () =>
+        {
+            var gate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var tasks = new Task<Payload>[10000];
+            for (int i = 0; i < tasks.Length; i++)
+            {
+                tasks[i] = Parked(gate, 100000 + i * 2);
+            }
+            long parkedFolds = C(FoldedParkedGcs) + C(FoldedParkedCap);
+            for (int i = 0; i < 6; i++)
+            {
+                GC.Collect(0);
+            }
+            Churn(1);
+            gate.SetResult(1);
+            Payload[] results = Task.WhenAll(tasks).GetAwaiter().GetResult();
+            Churn();
+            for (int i = 0; i < results.Length; i++)
+            {
+                Payload.Check(results[i], 100000 + i * 2, 4, "parked-10000 " + i);
+                Payload.Check((Payload)results[i].Back, 100000 + i * 2 + 1, 4, "parked-10000 late " + i);
+            }
+            Console.WriteLine("  parked-10000: parked folds " + (C(FoldedParkedGcs) + C(FoldedParkedCap) - parkedFolds));
+        }, ref failures);
+
+        Run("parked-many-gcs", only, () =>
+        {
+            var gate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            long folds = C(FoldedParkedGcs);
+            Task<Payload> t = Parked(gate, 200000);
+            for (int i = 0; i < 10; i++)
+            {
+                GC.Collect(0);
+            }
+            gate.SetResult(1);
+            Payload p = t.GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(p, 200000, 4, "parked-many-gcs");
+            Payload.Check((Payload)p.Back, 200001, 4, "parked-many-gcs late");
+            if (s_enabled)
+            {
+                Require(C(FoldedParkedGcs) > folds, "parked-many-gcs: the parked flow was not folded");
+            }
+        }, ref failures);
+
+        Run("thread-retiring", only, () =>
+        {
+            ThreadRetiring().GetAwaiter().GetResult();
+            Churn();
+            Payload.Check(s_threadResult, 97, 8, "thread-retiring");
+        }, ref failures);
+
+        Console.Write("counters:");
+        foreach (int id in s_reportIds)
+        {
+            Console.Write(" " + id + "=" + C(id));
+        }
+        Console.WriteLine();
+
+        if (s_enabled && C(FlowsBegun) == 0)
+        {
+            Console.WriteLine("FAIL: no flow began");
+            failures++;
+        }
+        if (s_countMode && C(SafeMisses) != 0)
+        {
+            Console.WriteLine("FAIL: the oracle counted " + C(SafeMisses) + " missed escapes");
+            failures++;
+        }
+
+        Console.WriteLine(failures == 0 ? "PASSED" : ("FAILED " + failures));
+        return failures == 0 ? 100 : 1;
+    }
+
+    // --- deliberate violations (Checked runtime, DOTNET_GCArenaFlowForceRelease=1) ---
+
+    private static Payload s_violateStatic;
+    private static readonly Payload[] s_violateOld = new Payload[1];
+    private static GCHandle s_violateHandle;
+    private static Payload s_violateOtherFlow;
+
+    private static async Task ViolateBody(string kind, IDisposable other)
+    {
+        using (Begin())
+        {
+            await Task.Yield();
+            Payload p = Payload.Make(777, 8);
+            switch (kind)
+            {
+                case "heap":
+                    s_violateStatic = p;
+                    break;
+                case "old":
+                    s_violateOld[0] = p;
+                    break;
+                case "handle":
+                    s_violateHandle = GCHandle.Alloc(p);
+                    break;
+                case "other-flow":
+                    s_violateOtherFlow = p;
+                    break;
+                default:
+                    throw new TestFailure("unknown violate kind " + kind);
+            }
+        }
+    }
+
+    private static int Violate(string kind)
+    {
+        GC.Collect();
+        long misses = C(SafeMisses);
+        ViolateBody(kind, null).GetAwaiter().GetResult();
+        // The GC that decides the retired arena: with the forced release it
+        // releases the region although the object is reachable.
+        GC.Collect(0);
+        Churn();
+        Payload p = kind switch
+        {
+            "heap" => s_violateStatic,
+            "old" => s_violateOld[0],
+            "handle" => (Payload)s_violateHandle.Target,
+            _ => s_violateOtherFlow,
+        };
+        if (s_countMode && C(SafeMisses) > misses)
+        {
+            Payload.Check(p, 777, 8, "violate " + kind);
+            Console.WriteLine("FOLDED: the oracle counted the reachable object and folded its region");
+            return 100;
+        }
+        try
+        {
+            Payload.Check(p, 777, 8, "violate " + kind);
+            Console.WriteLine("INTACT: the object survived (no forced release, or the region was not reused yet)");
+            return 1;
+        }
+        catch (TestFailure e)
+        {
+            Console.WriteLine("CORRUPTED: " + e.Message);
+            return 1;
+        }
+    }
+}
