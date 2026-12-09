@@ -9419,6 +9419,7 @@ void gc_heap::arena_card_scan (card_fn fn, bool relocating)
         arena_count (arena_cnt_card_bytes_in_place, (int64_t)in_place);
         arena_count (arena_cnt_card_regions_skipped, (int64_t)skipped);
         arena_count (arena_cnt_card_regions_walked, (int64_t)scanned);
+        arena_count (arena_cnt_walk_gcs, 1);
     }
 }
 
