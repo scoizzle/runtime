@@ -1,0 +1,198 @@
+# Flow arenas (arena scopes across `await`): stage A record
+
+Branch `t3/arena-flow`, base `364d1c21604` (`t3/arena-integration-2`). Every result here is
+**Reported** (the worker's own run). Commands are under "How it was run".
+
+## What was built
+
+An arena per logical operation that follows the operation's `ExecutionContext` across `await` and
+thread hops. Internal API: `System.Runtime.ArenaFlowScope.Begin()` (returns null when flows are off)
+and `Dispose()`. Switches: the safe-reset set (`GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1
+GCArenaSafeReset=1`) plus `GCArenaFlow=1`; workstation or server GC with background GC off.
+
+| Piece | Where |
+|---|---|
+| The flow token on the context: four bytes after the two booleans (same offsets and size as the base) | `ExecutionContext.cs` (`m_arenaFlow0..3`, `ArenaFlowToken`, `WithArenaFlow`) |
+| Every write of `Thread._executionContext` goes through `ExecutionContext.SetThreadContext`, which with flows on calls `ArenaFlowScope.OnContextInstalled` (a `static readonly` switch the JIT folds) | `ExecutionContext.cs:101`; the writes: `ExecutionContext.cs:198,214,395,412,429,437,626,631`, `ThreadPoolWorkQueue.cs` (dispatch loop start), `AsyncHelpers.CoreCLR.cs` (`HandleSuspended`, `RestoreContextsOnSuspension`, both `FinishSuspension*`) |
+| Attach/detach: an FCall (`GC._ArenaFlowSwitch` → `GC__ArenaFlowSwitch`, `vm/comutilnative.cpp:1556`) only when the installed token differs from the one the thread last asked for (`[ThreadStatic] t_attached`) | `ArenaFlowScope.CoreCLR.cs`, `gc/allocation.cpp` `arena_flow_switch` |
+| Flow structures, token = slot + reuse generation, never freed | `gc/gcpriv.h` (`arena_flow`), `gc/allocation.cpp` `arena_flow_begin`, `arena_flow_recycle` |
+| Allocation: each attached thread has its own block, handed out from the flow's current region under the flow's spin lock and the owning heap's `more_space_lock_soh` | `arena_flow_try_allocate`, hook in `try_allocate_more_space`, server GC routing in `allocate_more_space` |
+| The travelling block | `arena_flow_detach` (kept), `arena_flow_attach` (handed to a thread attaching alone) |
+| Overflow: another region; at `GCArenaFlowMaxSize` the arena is retired and the flow continues in a further arena | `arena_flow_try_allocate`, `arena_flow_retire_arena` |
+| Close retires the arena (`arena_pending_list`) | `arena_flow_close` |
+| At the next GC: retired regions encoded gen0 (condemned), kept off every list | `arena_flow_on_gc_start` |
+| After marking: survived bytes recorded, then released whole or folded into gen0 before the plan phase | `arena_flow_capture_survived` (`mark_phase.cpp:3362`), `arena_flow_decide_pending` (`mark_phase.cpp:3400`) |
+| Parked limits: fold after `GCArenaFlowParkGCs` (4) GCs parked, fold oldest beyond `GCArenaFlowParkedCap` (64 MB used), fold all open flows at a blocking gen2 GC | `arena_flow_on_gc_start` |
+| Pacing: a GC when retired bytes reach the budget (largest of the gen0 budget, twice the bytes the last GC left in place, 16 MB) or 1,024 retired regions | `arena_flow_pending_budget`, `arena_flow_pace_pending` |
+| Cards for older referrers of open flows kept across ephemeral GCs | `mark_through_cards_helper` (`gcpriv.h`), `check_demotion_helper(_sip)` (`relocate_compact.cpp`), `clear_gen1_cards` (`card_table.cpp`), `compact_phase` argument (`plan_phase.cpp`), `arena_cards_p` |
+| Condemned range includes retired regions; ephemeral range includes arena regions in place | `compute_gc_and_ephemeral_range` (`collect.cpp`), `arena_extend_gc_range` |
+| Synchronous fast path at close (only ever one thread, attached alone, no escape, the EE's close check of this thread finds nothing): regions released at once | `arena_flow_close_ranges`, `arena_flow_reset_fast`, `ArenaCloseCheck::CheckFlowClose` |
+| Oracle for flow reclaim, poison mode for released flow regions | `arena_flow_verify_release`, `arena_flow_release_region` |
+| Checked-only deliberate-violation hook `GCArenaFlowForceRelease` (read under `_DEBUG` only) | `arena_initialize`, `arena_flow_decide_pending` |
+| Server GC: flows have an owning heap; heap count changes re-home open flows and retired regions | `arena_rehome` |
+| Walk of arenas left in place: unchanged mechanism (full walk), now also over flows, with counters; card scan behind `GCArenaCardScan` (off) | `arena_walk_objects`, `arena_card_scan` |
+
+Lifetime decisions: a flow begun inside a flow is separate and its `Dispose` puts the outer token
+back; a synchronous scope inside a flow is inert (the thread keeps allocating in the flow); a flow
+begun inside a synchronous scope does not attach on that thread until it installs the context again
+after the scope closed (switch returns 2); dispose on any thread; dispose twice is a no-op;
+never disposed: the scope's finalizer closes the flow once the scope object is unreachable (until
+then the parked limits fold it); dispose while another thread is attached: the flow is closed and
+its arena retired at once, the other thread keeps allocating in its current block (a retired
+region) until its next slow-path allocation, which detaches it to gen0; the next GC retires its
+context before condemning the region.
+
+## Store paths this code adds (for the store catalogue)
+
+- Attach, detach, travelling block, thread death: move bump ranges between contexts and parked
+  slots; write free-object headers (`make_unused_array`) over unused tails. No reference stores.
+- `Thread._executionContext = ec` through `SetThreadContext`: the same barriered field store as the
+  base. An `ExecutionContext` created inside a flow (an `AsyncLocal` set) is an arena object stored
+  into the (old) `Thread` object: an escape, carded by the barrier.
+- Everything the async machinery allocates inside a flow is an arena object: state machine boxes,
+  `Task`s and promises, `TimerQueueTimer`s, `ValueTask` sources, runtime-async `Continuation`
+  objects (allocated by the runtime-async helpers and filled by JIT-generated code: whether those
+  fills use a barrier when the continuation is fresh is exactly the "destination assumed gen0"
+  class the catalogue must cover), interpreter continuation data (bulk copy with
+  `InlinedSetCardsAfterBulkCopyHelper`, cards set).
+- `ArenaFlowScope` itself is finalizable, so it is diverted to gen0 (`arena_begin_divert` now also
+  diverts for a flow-attached thread).
+
+## Why a retired region with nothing marked holds nothing reachable
+
+The claim: at the GC that decides a retired flow region, if no object in it is marked, no reachable
+location refers into it, so releasing it cannot leave a dangling reference.
+
+1. **The region is condemned like gen0.** `arena_flow_on_gc_start` sets its region-table entry to
+   gen0 and plan gen0 (`set_region_gen_num`) before marking; `compute_gc_and_ephemeral_range`
+   widens `gc_low/gc_high` over it (ephemeral GCs) and the full-GC range already covers it. So every
+   marking path (`gc_mark1` through `is_in_gc_range` and the region generation) treats a reference
+   into it as a reference into the condemned generation. *Existing GC invariant:* whatever the mark
+   phase reaches from a root or a live referrer in a condemned region is marked.
+2. **Roots.** Every thread's stack and registers, explicit frames, thread statics and the
+   finalization queue are reported by `GcScanRoots` / `ScanForFinalization` for every GC, whatever
+   generation is condemned. *Existing.* Retiring a thread's context at GC start
+   (`fix_allocation_contexts`, now also travelling blocks via `arena_flow_fix_blocks`) makes the
+   region parseable; nothing about roots is new.
+3. **Handles.** Strong, pinned, ref-counted and dependent handles are scanned by the mark phase;
+   handle ages of handles to arena objects are kept at gen0 while arenas are in place (GcDemote
+   when `arena_rejuvenate_handles_p`, now true when any flow is in place), so a gen0 GC scans them.
+   Weak handles and the sync-block cache are cleared for unmarked objects before the decision runs
+   (the decision is in the `gc_join_null_dead_syncblk` section, after `GcWeakPtrScan` and
+   `GcWeakPtrScanBySingleThread`). *Existing, plus the rejuvenation condition.*
+4. **Older generations (gen1/gen2/UOH) through cards.** At an ephemeral GC a referrer in a
+   non-condemned generation is found only through its card. The card is set at store time: the
+   arena barrier sets the destination's card unconditionally for a store of an arena reference into
+   another region (`jithelpers_fastwritebarriers.S`, arena flavour), and so do the C++ paths
+   (`ErectWriteBarrier` with `ArenaNoteStore`, bulk copies set every card of the range). *New:* the
+   card must survive the ephemeral GCs between the store and the deciding GC, during which the
+   referred object was in an open flow arena that reads as gen2. Four places would have dropped it,
+   and each now keeps it while a flow is in place (`arena_cards_p`):
+   `mark_through_cards_helper` counts a reference into an arena region as a cross-generation
+   pointer (card not cleared); `check_demotion_helper` and `check_demotion_helper_sip` set the card
+   of a promoted referrer; `compact_phase` copies cards with moved plugs instead of clearing them;
+   `clear_gen1_cards` is skipped. This part is the least proven: it rests on those four being the
+   only places that clear a card or fail to set one for a promoted referrer. The oracle (below)
+   re-derives it at every release without cards, and the store-catalogue work covers the store
+   side.
+5. **Other arenas.** Arenas left in place (open flows and synchronous scopes) are walked as roots
+   for references into condemned regions (`arena_walk_objects`, now including flows), which marks
+   what they refer to. Retired regions being decided are condemned themselves: their marked objects
+   are live, their unmarked ones dead.
+6. **Statics.** Static fields live in pinned-heap holder arrays (UOH): case 4.
+7. **Full GC.** Everything is condemned and marked from roots; cards do not matter. Open flows are
+   folded into gen0 first (`arena_flow_on_gc_start`), as synchronous scopes are.
+
+What is new rather than inherited: condemning regions that are on no generation list (1), the
+decision point after marking (survived bytes from `survived_per_region`, the figure the plan phase
+already relies on for every condemned region, captured before `sort_mark_list` reuses it), and the
+card retention in (4).
+
+**The oracle** (`GCArenaVerifyClose`, `arena_flow_verify_release`) checks every region about to be
+released without trusting cards or the region's own marks: every object of every generation of
+every heap (unmarked objects of condemned generations skipped as dead), every object of arenas in
+place, the marked objects of retired regions being folded, every thread's roots (`GcScanRoots`, once
+per heap number) and every handle. A reference found is `ARENA SAFE RESET MISS flow ...`: mode 1
+aborts, modes 2/3 count it (counter 53) and fold the region instead. Poison mode quarantines and
+poisons released flow regions (`arena_flow_release_region`).
+
+**The escape record's role for a flow arena** is now only the card it causes to be set. The escape
+byte itself is never read for a flow's reclaim decision (the GC's marking decides), except by the
+synchronous fast path, which needs "nothing stored outside" exactly as a synchronous scope does.
+For synchronous scopes nothing changed: an escaped open scope is still folded at the next GC.
+
+## Stage A results (workstation GC, background GC off)
+
+| Check | Result |
+|---|---|
+| F1 builds | Release and Checked `clr.runtime+clr.corelib`, exit 0 |
+| F2 `ArenaFlow` (29 cases; `large-objects` written and skipped until the base-line large-object fix lands) | exit 100, 29 passed, on Release and Checked: plain, `GCArenaVerifyClose=1` and `2`, `GCArenaPoisonReset=1` and `2`, `TieredCompilation=0`; Checked `HeapVerify=1` and `JitStress=2`; five repeats on Release; `GCStress=0xC` on Checked for six cases (16,789 to 22,061 gen0 GCs each), all pass |
+| F2 deliberate violations (Checked, `GCArenaFlowForceRelease=1`; kinds heap, old, handle, other-flow) | oracle mode 1: all four abort with `ARENA SAFE RESET MISS flow heap`; mode 2: all four counted and folded (exit 100, FOLDED); poison mode 2: all four abort with `ARENA USE AFTER RESET`. On Release the switch is not read: the object stays intact (exit 1, INTACT) |
+| F3 existing suites and red teams (flows off), Release and Checked, W and SV | identical to a base build of `364d1c21604`, program by program: all pass except `ArenaRegex` (exit 1 on base and here: `interpreter: only 0 of 600 closes reset`); red team 72 held and the same 6 known unsafe-code breaks; red team 2: no break. One full W run showed `gc-other-thread-during-exits` HELD instead of RESETOK; alone, three runs each, RESETOK on base and here |
+| F4 disassembly, flows off, tier 1 (driver `ArenaFlowDisasm`, base `364d1c21604` against this build) | `TieredPGO=1` (default): the methods that differ between this build and base are exactly the ones that differ between two runs of base (profile-driven layout: `Dispatch`, `RunFromThreadPoolDispatchLoop`, `RunInternal`, `RestoreChangedContextToThread`, `RuntimeAsyncTaskContinuation.Execute`, `RestoreExecutionContext`, `DispatchContinuations`); every other changed method identical. `TieredPGO=0`: `ShallowClone`, `SuppressFlow`, `RestoreFlow`, `SetLocalValue`, `RunFromThreadPoolDispatchLoop`, `RunForThreadPoolUnsafe`, `Dispatch`, `HandleSuspended`, `FinishSuspensionNoContinuationContext`, `QueueUserWorkItemCallback*.Execute` identical; **different**: `RunInternal`, `RestoreInternal`, `AsyncHelpers.RestoreContexts`, `RestoreExecutionContext`, `IndentedTextWriter.WriteAsync`/`OutputTabsAsync`: the JIT no longer inlines `RestoreChangedContextToThread` into them ("unprofitable": the folded branch still counts as IL). Forcing the inline (`AggressiveInlining`) makes them identical with `TieredPGO=0` but changes `DispatchContinuations` (2 more inlined sites) and, with PGO, async method stubs; not kept |
+| F4 instructions (`ArenaFlowBench`, user-mode instructions per await resume on one pinned core, 3 interleaved rounds) | base 346, this build flows off 346 (every round); flows on, no flow open, 456; inside a flow (attach + detach per resume) 834. Time: 29.1–29.4 ns, 28.9–29.4, 37.3–37.5, 84.5–85.0 |
+| F5 ASP.NET safety, 64 in flight, 20 s per endpoint | oracle counting (`GCArenaVerifyClose=2`): `/heavy-work-flow` 117,511 requests, `/work-flow` 284,551; counters 52 and 53 0, no `ARENA SAFE RESET MISS`, all 200; 1,001 and 273 oracle checks of released regions. Poison mode 2: 87,771 and 178,753 requests, no `ARENA USE AFTER RESET`, no crash, all 200 |
+
+Attach and detach cost about 244 instructions and 27 ns each (the study estimated 10–20 ns).
+
+### Parked arenas: what the walk costs (decision 8, `ArenaFlowParked`, Release, 20 gen0 GCs, nothing folded)
+
+| parked flows | each | in place per GC | walk per GC (mark + relocate) | GC pause mean (max) | regions with a card set |
+|---:|---:|---:|---:|---:|---:|
+| 256 | 10 KB | 2.5 MB | 0.66 ms | 1.3 (3.1) ms | 256 of 256 |
+| 256 | 150 KB | 37.5 MB | 8.0 ms | 8.6 (17.2) ms | 256 of 256 |
+| 256 | 1 MB | 256 MB | 53.9 ms | 54.6 (105.9) ms | 256 of 256 |
+| 1,000 | 10 KB | 9.9 MB | 2.6 ms | 3.3 (7.7) ms | 1,000 of 1,000 |
+| 1,000 | 150 KB | 147 MB | 30.9 ms | 31.7 (61.6) ms | 1,000 of 1,000 |
+| 1,000 | 1 MB | 1,000 MB | 208 ms | 209 (397) ms | 1,000 of 1,000 |
+
+About 0.21 ms per MB in place, nearly all of the pause. Every parked region had a card set even
+with no young reference in the program's own objects: the async machinery stores young references
+into arena objects (the box awaiting a younger task). Card scan (`GCArenaCardScan=1`, 256 × 150 KB):
+6.6 ms per GC against 8.0 ms: skipping card-free regions saves nothing here; a scan that starts
+at the carded object instead of the region start would be needed. On the ASP.NET endpoints 99 to
+100% of walked regions had a card set.
+
+### ASP.NET (`run_matrix.py --flow`, 10 s warm-up, 20 s, 3 reps, median)
+
+See `artifacts/arena/aspnet-heavy/f6-stageA/results.md` in the worker checkout for min–max.
+
+| endpoint | in flight | config | req/s | p50 ms | p99 ms | pause % | gen0/gen1/gen2 | peak RSS MB | CPU µs/req | reclaimed whole | walk per GC | retired per GC |
+|---|--:|---|--:|--:|--:|--:|---|--:|--:|--:|--:|--:|
+| heavy-work | 64 | FW1 stock wks | 6,660 | 8.11 | 36.30 | 16.9 | 1/196/3 | 352 | 345 | | | |
+| | | FW2 stock svr | 7,562 | 8.11 | 15.45 | 19.6 | 18/778/0 | 207 | 385 | | | |
+| | | FW3 off | 6,630 | 8.10 | 35.62 | 16.5 | 3/199/4 | 355 | 344 | | | |
+| | | FW4 flow | 6,327 | 9.32 | 17.79 | 22.4 | 1,091/0/0 | 195 | 361 | 98.3% | 5.5 MB, 1.8 ms | 16.4 MB |
+| heavy-work | 256 | FW1 | 13,368 | 11.14 | 63.86 | 45.0 | 0/209/0 | 393 | 307 | | | |
+| | | FW2 | 10,933 | 23.03 | 44.70 | 53.2 | 2/854/82 | 388 | 570 | | | |
+| | | FW3 | 14,179 | 10.87 | 58.96 | 44.4 | 0/214/1 | 394 | 294 | | | |
+| | | FW4 | 12,541 | 20.97 | 39.67 | 42.8 | 518/273/0 | 356 | 316 | 99.2% | 22.2 MB, 6.8 ms | 44.6 MB |
+| work | 64 | FW1 | 15,508 | 4.07 | 7.61 | 2.9 | 267/208/0 | 174 | 102 | | | |
+| | | FW2 | 15,819 | 3.95 | 6.56 | 1.8 | 178/122/0 | 176 | 102 | | | |
+| | | FW3 | 15,820 | 3.98 | 6.62 | 2.8 | 247/217/0 | 172 | 102 | | | |
+| | | FW4 | 13,885 | 4.19 | 15.16 | 8.3 | 271/0/0 | 334 | 160 | 99.8% | 0.18 MB, 0.11 ms | 6.1 MB |
+| work | 256 | FW1 | 45,470 | 5.39 | 12.44 | 8.3 | 39/429/0 | 198 | 94 | | | |
+| | | FW2 | 46,625 | 5.25 | 11.20 | 3.1 | 117/114/0 | 203 | 92 | | | |
+| | | FW3 | 44,812 | 5.45 | 12.61 | 8.2 | 39/428/0 | 214 | 95 | | | |
+| | | FW4 | 34,832 | 6.37 | 19.07 | 18.5 | 449/229/0 | 607 | 129 | 99.7% | 0.72 MB, 0.44 ms | 6.2 MB |
+
+**Where flows are worse.** Throughput is lower than the same runtime with the switches off in all
+four cells (−4.6% and −11.5% on `/heavy-work`, −12% and −22% on `/work`) and lower than stock
+server GC in three (better only on `/heavy-work` at 256: +14.7%). The GC pause share is higher in
+three cells (22.4 against 16.5% on `/heavy-work` at 64; 8.3 against 2.8% and 18.5 against 8.2% on
+`/work`). `/work` uses far more memory (peak RSS 334 and 607 MB against 172 and 214) and 30 to 57%
+more CPU per request. What is better: `/heavy-work` p99 (17.8 against 35.6 ms at 64, 39.7 against
+59.0 at 256, also below stock server GC at 256), and `/heavy-work` peak RSS (195 against 355 MB at
+64, 356 against 394 at 256); 98 to 99.8% of flow arenas are released whole at the next GC.
+
+**Why.** (1) Each flow takes a whole 4 MB region, however little it allocates: `/work` (7.7 KB per
+request) is paced by the 1,024-retired-region trigger (a GC every ~1,024 requests, 6.2 MB retired
+per GC), and every request touches a fresh region's first pages: memory and CPU. (2) GCs are more
+frequent than with stock gen0 (1,091 gen0 GCs against about 200 gen1 GCs at `/heavy-work` 64): each
+GC walks every open flow in full (5.5 MB and 1.8 ms at 64, 22 MB and 6.8 ms at 256). The pending
+budget (twice the bytes in place, at least 16 MB) halves the S3-style count against the gen0
+budget alone (62 against 24 GCs in the same smoke run) but does not reach stock's GC count on the
+heavy shape. (3) Attach and detach (about 27 ns each, 4 to 8 per request) and the flow middleware.
+What would change it: flows sharing regions (blocks carved from per-heap flow regions, a region
+released when all its blocks' flows are retired and nothing in it is marked), and a card scan
+that does not walk whole regions.
