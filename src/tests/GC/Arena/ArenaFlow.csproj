@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Flow arena prototype (experimental): an arena that follows the ExecutionContext across await
+       and thread hops, reclaimed at the next GC from its marking. The arena switches are
+       process-wide runtime configuration, so the test sets them here (workstation non-concurrent
+       GC; flows also run under server GC with background GC off). GCArenaFlowMaxSize is two
+       regions so that the overflow case continues in a further arena. -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options (case selection, deliberate violations) for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaFlow.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaUnsafeNoBarrier" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaReuseAtClose" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaSafeReset" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaFlow" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaFlowMaxSize" Value="0x800000" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaAutoScope" Value="0" />
+  </ItemGroup>
+</Project>
