@@ -6670,8 +6670,9 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
     {
         // bytes still holds the last scope's count; the block is sized for a new scope.
         arena->bytes = 0;
-        size_t limit = arena_block_size (arena, cached, size_hint);
-        if ((limit == 0) || ((heap_segment_allocated (cached) + limit) <= heap_segment_committed (cached)))
+        size_t reserve = 0;
+        size_t limit = arena_block_size (arena, cached, size_hint, &reserve);
+        if ((limit == 0) || ((heap_segment_allocated (cached) + reserve) <= heap_segment_committed (cached)))
         {
             arena_start_scope (arena, acontext);
             arena->cached = nullptr;
@@ -6684,6 +6685,7 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
             if (limit != 0)
             {
                 arena_hand_out_block (arena, acontext, cached, limit);
+                arena->hint_left = reserve - limit;
             }
             arena_update_busy (arena);
             arena_count (arena_cnt_lock_free_enters, 1);
@@ -6729,12 +6731,17 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
     }
 
     size_t hand_out_limit = 0;
+    size_t hand_out_reserve = 0;
     if ((region != nullptr) && (size_hint > 0))
     {
-        size_t limit = arena_block_size (arena, region, size_hint);
-        if ((limit != 0) && hp->grow_heap_segment (region, heap_segment_allocated (region) + limit))
+        // The whole hint is committed now; the context gets at most
+        // arena_context_cap of it (see arena_block_size).
+        size_t reserve = 0;
+        size_t limit = arena_block_size (arena, region, size_hint, &reserve);
+        if ((limit != 0) && hp->grow_heap_segment (region, heap_segment_allocated (region) + reserve))
         {
             hand_out_limit = limit;
+            hand_out_reserve = reserve;
         }
         // Otherwise the first allocation takes the slow path as without a hint.
     }
@@ -6751,6 +6758,7 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
     if (hand_out_limit != 0)
     {
         arena_hand_out_block (arena, acontext, region, hand_out_limit);
+        arena->hint_left = hand_out_reserve - hand_out_limit;
     }
 
     arena_count (arena_cnt_scopes_opened, 1);
@@ -6773,6 +6781,7 @@ void gc_heap::arena_start_scope (arena_state* arena, alloc_context* acontext)
     arena->block_start = nullptr;
     arena->block_limit = nullptr;
     arena->bytes = 0;
+    arena->hint_left = 0;
     arena->diverting = false;
     arena->state = arena_active;
 }
@@ -6781,8 +6790,31 @@ void gc_heap::arena_start_scope (arena_state* arena, alloc_context* acontext)
 // quantum size (the context limit is Align (min_obj_size) short of it): the
 // hint rounded up, clamped to what is left of the region and to the scope's
 // size cap. 0 = no block (no hint, or no room for one).
-size_t gc_heap::arena_block_size (arena_state* arena, heap_segment* region, size_t size_hint)
+// The JIT's and the runtime's allocation fast paths (runtime/<arch>/AllocFast.S,
+// runtime/portable/AllocFast.cpp) bump-allocate any object, strings and arrays
+// included, that fits below the context's limit; only the slow path sends an
+// object of loh_size_threshold bytes or more to the large object heap. They
+// rely on no allocation context ever exposing that much space, which gen0
+// quanta never do. An arena context (a hinted block or a quantum) is capped
+// the same way: limit - pad, the space the context exposes, stays below
+// loh_size_threshold, whatever the hint, GCArenaQuantum or a cached region.
+size_t gc_heap::arena_context_cap()
 {
+    size_t pad = Align (min_obj_size);
+    size_t span = ((loh_size_threshold - 1) / Align (1)) * Align (1);
+    return span + pad;
+}
+
+// The first block of a scope with a size hint: limit (returned) is what the
+// context gets, capped at arena_context_cap; *reserve, when asked for, is the
+// whole hint (as capped by the region and GCArenaMaxSize), which the caller
+// commits at once and the slow path hands out later (arena_state::hint_left).
+size_t gc_heap::arena_block_size (arena_state* arena, heap_segment* region, size_t size_hint, size_t* reserve)
+{
+    if (reserve != nullptr)
+    {
+        *reserve = 0;
+    }
     if (size_hint == 0)
     {
         return 0;
@@ -6804,7 +6836,15 @@ size_t gc_heap::arena_block_size (arena_state* arena, heap_segment* region, size
         limit = (limit / Align (1)) * Align (1);
     }
 
-    return (limit >= (pad + Align (min_obj_size))) ? limit : 0;
+    if (limit < (pad + Align (min_obj_size)))
+    {
+        return 0;
+    }
+    if (reserve != nullptr)
+    {
+        *reserve = limit;
+    }
+    return min (limit, arena_context_cap());
 }
 
 // Hands [allocated, allocated + limit) of region to the thread's (empty)
@@ -6825,6 +6865,8 @@ void gc_heap::arena_hand_out_block (arena_state* arena, alloc_context* acontext,
     size_t pad = Align (min_obj_size);
     uint8_t* start = heap_segment_allocated (region);
     assert ((start + limit) <= heap_segment_committed (region));
+    // No context may hold a large object (see arena_context_cap).
+    assert (limit <= arena_context_cap());
 
     heap_segment_allocated (region) = start + limit;
     arena->bytes += limit;
@@ -7791,7 +7833,12 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
 {
     size_t pad = Align (min_obj_size, align_const);
     size_t padded_size = size + pad;
-    size_t quantum = max (allocation_quantum, arena_quantum);
+    // What the hint reserved and the first block did not cover comes in pieces
+    // as large as a context may be; never more than arena_context_cap, so the
+    // context cannot hold a large object (see arena_context_cap). An object
+    // bigger than the cap (size is below loh_size_threshold here) gets exactly
+    // its own size.
+    size_t quantum = min (max (max (allocation_quantum, arena_quantum), arena->hint_left), arena_context_cap());
 
     // The hinted block is used up (or too small for this object): retire it,
     // which charges what was used and gives the unused tail back to the
@@ -7825,8 +7872,11 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
                         break;
                     }
 
+                    // No context may hold a large object (see arena_context_cap).
+                    assert ((limit - pad) < loh_size_threshold);
                     heap_segment_allocated (region) = allocated + limit;
                     arena->bytes += limit;
+                    arena->hint_left = (arena->hint_left > limit) ? (arena->hint_left - limit) : 0;
                     arena_count (arena_cnt_bytes_allocated, (int64_t)limit);
 
                     // Clears the memory, hands [allocated, allocated + limit) to the

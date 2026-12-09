@@ -227,6 +227,7 @@ internal static class Program
         {
             ("sized-fastpath", TestSizedFastPath),
             ("overflow", TestOverflow),
+            ("large-objects", TestLargeObjects),
             ("reuse", TestReuse),
             ("zeroed", TestZeroed),
             ("gc-mid-scope", TestGcMidScope),
@@ -304,6 +305,7 @@ internal static class Program
         GcMid,
         Account,
         Escape,
+        Large,
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
@@ -334,6 +336,7 @@ internal static class Program
             case Body.GcMid: return GcMid(seed, count, pres);
             case Body.Account: return Account(count);
             case Body.Escape: return Escape(seed, count);
+            case Body.Large: return Large(seed, count, pres);
             default: return long.MinValue;
         }
     }
@@ -577,6 +580,129 @@ internal static class Program
         return sum;
     }
 
+    // Large objects inside a scope (F1 of the fuzzer campaign): with a size hint
+    // above the large-object threshold the context once spanned the whole hint,
+    // and the allocation fast paths, which never check the threshold, put large
+    // objects into the scope's region as small objects. Allocates an object[],
+    // a string and a byte[] of large-object size among small objects, records
+    // each one's generation right after its allocation (s_largeGens; 2 is the
+    // large object heap, an arena object reports 0) and keeps them in
+    // s_largeKept, which is outside every scope: a large object is not in the
+    // scope, so the stores record no escape. The object[] refers only to
+    // objects from before the scope (pres).
+    private const int LargeArrayLength = 12000;      // 96,024 bytes
+    private const int LargeStringLength = 100_000;   // about 200 KB
+    private const int LargeBytesLength = 200_000;
+    private static readonly object[] s_largeKept = new object[3];
+    private static readonly int[] s_largeGens = new int[3];
+
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static long Large(int seed, int count, Node[] pres)
+    {
+        long sum = Graph(seed, count);
+
+        object[] refs = new object[LargeArrayLength];
+        s_largeGens[0] = GC.GetGeneration(refs);
+        for (int i = 0; i < refs.Length; i++)
+        {
+            refs[i] = pres[i % pres.Length];
+        }
+        s_largeKept[0] = refs;
+        sum += Graph(seed + 1, count);
+
+        string text = new string((char)('a' + (seed % 26)), LargeStringLength);
+        s_largeGens[1] = GC.GetGeneration(text);
+        s_largeKept[1] = text;
+        sum += Graph(seed + 2, count);
+
+        byte[] bytes = new byte[LargeBytesLength];
+        s_largeGens[2] = GC.GetGeneration(bytes);
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            bytes[i] = (byte)(seed + (i * 7));
+        }
+        s_largeKept[2] = bytes;
+        return sum + Graph(seed + 3, count);
+    }
+
+    // The three objects Large kept are intact; null when they are, else what is wrong.
+    private static string LargeIntact(int seed, Node[] pres)
+    {
+        if (!(s_largeKept[0] is object[] refs) || (refs.Length != LargeArrayLength))
+        {
+            return "object[] missing or resized";
+        }
+        for (int i = 0; i < refs.Length; i++)
+        {
+            if (!ReferenceEquals(refs[i], pres[i % pres.Length]))
+            {
+                return $"object[] element {i} changed";
+            }
+        }
+        if (!(s_largeKept[1] is string text) || (text.Length != LargeStringLength))
+        {
+            return "string missing or resized";
+        }
+        char c = (char)('a' + (seed % 26));
+        for (int i = 0; i < text.Length; i++)
+        {
+            if (text[i] != c)
+            {
+                return $"string character {i} changed";
+            }
+        }
+        if (!(s_largeKept[2] is byte[] bytes) || (bytes.Length != LargeBytesLength))
+        {
+            return "byte[] missing or resized";
+        }
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            if (bytes[i] != (byte)(seed + (i * 7)))
+            {
+                return $"byte[] element {i} changed";
+            }
+        }
+        for (int k = 0; k < 3; k++)
+        {
+            if (GC.GetGeneration(s_largeKept[k]) != 2)
+            {
+                return $"large object {k} is in generation {GC.GetGeneration(s_largeKept[k])}";
+            }
+        }
+        return null;
+    }
+
+    private static void TestLargeObjects()
+    {
+        Node[] pres = MakePres(8);
+        string[] names = { "object[12000]", "string(100000)", "byte[200000]" };
+        long[] hints = { 86 * 1024, 128 * 1024, MB, s_cap };
+        for (int h = 0; h < hints.Length; h++)
+        {
+            for (int round = 0; round < 3; round++)
+            {
+                int seed = 10 + (h * 3) + round;
+                long expected = Graph(seed, 100) + Graph(seed + 1, 100) + Graph(seed + 2, 100) + Graph(seed + 3, 100);
+                Array.Clear(s_largeKept);
+                Array.Fill(s_largeGens, -1);
+                long sum = Scoped((nuint)hints[h], Body.Large, seed, 100, pres);
+                string where = $"hint {hints[h]} round {round}";
+                Check(sum == expected, $"{where}: small-object checksum {sum} != {expected}");
+                for (int k = 0; k < 3; k++)
+                {
+                    Check(s_largeGens[k] == 2, $"{where}: {names[k]} was allocated in generation {s_largeGens[k]}, not on the large object heap");
+                }
+                string bad = LargeIntact(seed, pres);
+                Check(bad == null, $"{where}: after the close: {bad}");
+                GC.Collect();
+                bad = LargeIntact(seed, pres);
+                Check(bad == null, $"{where}: after a GC: {bad}");
+            }
+        }
+        Array.Clear(s_largeKept);
+        GC.KeepAlive(pres);
+    }
+
     // ---------------------------------------------------------------------
 
     private static void Warmup()
@@ -592,6 +718,9 @@ internal static class Program
         {
             Run(b, 1, 4, pres);
         }
+        Check(Large(1, 4, pres) != long.MinValue, "warmup large");
+        Check(LargeIntact(1, pres) == null, "warmup large intact");
+        Array.Clear(s_largeKept);
 
         Scoped(0, Body.Graph, 1, 4, null);
         Scoped(64 * 1024, Body.Graph, 1, 4, null);
@@ -627,7 +756,10 @@ internal static class Program
             if (s_active)
             {
                 Check(C(SizedEnters) - c30 == 1, $"round {round}: counter 30 grew by {C(SizedEnters) - c30}");
-                CheckReset(C(SlowPathAllocs) == c34, $"round {round}: counter 34 grew by {C(SlowPathAllocs) - c34} with a hint that covers the scope");
+                // The hint covers the scope, but no context may hold a large
+                // object: the first block stops below loh_size_threshold and the
+                // slow path hands out the rest of the hint, once for this ~100 KB scope.
+                CheckReset(C(SlowPathAllocs) - c34 <= 1, $"round {round}: counter 34 grew by {C(SlowPathAllocs) - c34} with a hint that covers the scope");
                 long acquired = C(RegionsAcquired) - c5;
                 long fromCache = C(LockFreeEnters) - c31;
                 CheckReset(acquired + fromCache == 1, $"round {round}: {acquired} regions acquired and {fromCache} cached enters, expected one region in all");
@@ -722,7 +854,9 @@ internal static class Program
         if (s_active)
         {
             Check(C(ScopesOpened) - c1 == Scopes && C(ScopesClosed) - c2 == Scopes, "counters 1/2 did not grow by the scope count");
-            CheckReset(d34 == 0, $"counter 34 grew by {d34}");
+            // One hand-out of the rest of the 128 KB hint per ~100 KB scope (the
+            // first block stops below loh_size_threshold).
+            CheckReset(d34 <= Scopes, $"counter 34 grew by {d34} over {Scopes} scopes");
         }
         if (s_reuse)
         {

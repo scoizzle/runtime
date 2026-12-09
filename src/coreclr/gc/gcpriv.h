@@ -1709,6 +1709,10 @@ struct arena_state
     uint8_t* block_limit;
     // Bytes handed out from the arena during this scope.
     size_t bytes;
+    // The part of the scope's size hint not handed out yet: the first block
+    // is capped at arena_context_cap (no context may hold a large object),
+    // and the slow path hands the rest out in pieces of up to that cap.
+    size_t hint_left;
     uint8_t state;
     bool diverting;
     // Counted in arena_busy_count (see arena_update_busy).
@@ -2771,7 +2775,10 @@ private:
     PER_HEAP_ISOLATED_METHOD int64_t arena_get_counter (gc_alloc_context* acontext, int id);
     PER_HEAP_ISOLATED_METHOD bool arena_enter (alloc_context* acontext, size_t size_hint);
     PER_HEAP_ISOLATED_METHOD void arena_start_scope (arena_state* arena, alloc_context* acontext);
-    PER_HEAP_ISOLATED_METHOD size_t arena_block_size (arena_state* arena, heap_segment* region, size_t size_hint);
+    PER_HEAP_ISOLATED_METHOD size_t arena_block_size (arena_state* arena, heap_segment* region, size_t size_hint, size_t* reserve = nullptr);
+    // The most an allocation context of an arena scope may span (limit plus
+    // the end padding): its free space must never hold a large object.
+    PER_HEAP_ISOLATED_METHOD size_t arena_context_cap ();
     PER_HEAP_ISOLATED_METHOD void arena_hand_out_block (arena_state* arena, alloc_context* acontext, heap_segment* region, size_t limit);
     PER_HEAP_ISOLATED_METHOD int arena_exit (alloc_context* acontext, bool checked_reset_p = false);
     PER_HEAP_ISOLATED_METHOD size_t arena_get_close_ranges (alloc_context* acontext, uint8_t** ranges, size_t max_ranges);
