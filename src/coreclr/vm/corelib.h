@@ -917,7 +917,6 @@ DEFINE_FIELD_U(_executionContext,         ThreadBaseObject,   m_ExecutionContext
 
 
 DEFINE_CLASS_U(Threading,             ExecutionContext,            ExecutionContextObject)
-DEFINE_FIELD_U(m_arenaFlow,           ExecutionContextObject,      m_arenaFlow)
 DEFINE_FIELD_U(m_isFlowSuppressed,    ExecutionContextObject,      m_isFlowSuppressed)
 
 DEFINE_CLASS(EXECUTIONCONTEXT,        Threading,                   ExecutionContext)

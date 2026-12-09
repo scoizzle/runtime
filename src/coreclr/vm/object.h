@@ -1128,9 +1128,6 @@ private:
     // size.
     OBJECTREF m_localValues;
     OBJECTREF m_localChangeNotifications;
-    // Flow arena prototype (System.Runtime.ArenaFlowScope): the managed uint the
-    // auto layout puts after the references and before the booleans.
-    UINT32 m_arenaFlow;
     CLR_BOOL m_isFlowSuppressed;
 
 public:
