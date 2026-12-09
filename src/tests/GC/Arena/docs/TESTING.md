@@ -25,6 +25,8 @@ Raw logs for every verified run are under `artifacts/arena/evidence/<date>-<what
 
 "12 threads" in every table means 12 threads on 6 physical cores.
 
+The test sessions run inside a control group whose memory limit is 20,905,664,512 bytes (19,937 MB) on a machine with 24 GB. The runtime therefore treats memory as restricted and sets a heap hard limit of 75 percent of it, 15,679,248,384 bytes, in every run of every table unless a run says otherwise. The limit was read on 9 December 2026; runs before that date are assumed, not shown, to have had the same one.
+
 ## 2. Switches
 
 All are off by default. With none set, no arena code path is taken.
@@ -332,11 +334,11 @@ About 380 correctness runs under workstation and server GC pass or behave as the
 | Repository `GC` tree, workstation GC: scopes off, scopes on, and automatic scopes with the oracle | 122 of 122 each |
 | Repository `JIT` tree, automatic scopes with the oracle | 3,751 pass, 156 skipped; no test that passes on the base fails |
 | Repository `GC` tree, server GC: scopes off and scopes on | 121 of 122; the failure, `GC/API/GC/GetConfigurationVariables`, is an assert of the base commit (`dynamic_heap_count_data.new_n_heaps != old_n_heaps`, `gc/dynamic_heap_count.cpp:1029`) reproduced on the unmodified base runtime in 6 of 6 runs |
-| Repository `GC` tree, server GC: automatic scopes with the oracle | Stopped after 38 of 122 tests: `GC/Scenarios/BinTree/thdtreegrowingobj` ended with `System.OutOfMemoryException`, and two test-runner processes crashed (exit codes 1 and 137). The same configuration passes under workstation GC; see problem (i) below |
+| Repository `GC` tree, server GC: automatic scopes with the oracle | Stopped after 38 of 122 tests: `GC/Scenarios/BinTree/thdtreegrowingobj` ended with `System.OutOfMemoryException`, and two test-runner processes crashed (exit codes 1 and 137). The stage still fails on the candidate. The explanation is the cause in problem (i): the oracle marks itself as a GC at each close, and with the heap hard limit a large-object allocation that meets those retries fails. The same configuration passes under workstation GC |
 
 ### Measurements on the candidate, verified
 
-Machine: Ryzen 5 2600X, 6 cores / 12 threads; three repeats, medians; background GC off.
+Machine: Ryzen 5 2600X, 6 cores / 12 threads; three repeats, medians; background GC off. The sessions ran inside a control group with a memory limit of 20,905,664,512 bytes (19,937 MB) on a machine with 24 GB. The runtime therefore sets a heap hard limit of 15,679,248,384 bytes (75 percent) in every run unless a run says otherwise. The limit was read on 9 December 2026; runs before that date are assumed, not shown, to have had the same one.
 
 ASP.NET Core on Kestrel, heavy synchronous request (about 145 KB allocated), server GC, requests per second:
 
@@ -370,9 +372,20 @@ With scopes off, the candidate is within about 1% of the base runtime on the all
 
 ### Known problems of the candidate
 
-Found by the server GC review and by the integrator's run. The first can make a correct program fail; none has produced wrong contents.
+Found by the server GC review and by the integrator's run. The first needs the oracle diagnostic to be on to make a correct program fail; none has produced wrong contents.
 
-(i) **Large-object allocation inside a scope under server GC can fail with `OutOfMemoryException`.** The server GC review reproduced the failure in a case of its own (24 threads opening scopes with size hints and allocating byte arrays from 1 byte to about 130 KB, server GC, 12 heaps) and measured it (reported, not verified): the failing request is always a large object just over the large-object threshold (85,048 and 85,072 bytes); almost nothing is live at that moment (gen0 empty after the last collection, 93 to 107 MB committed, only about 870 regions folded in 6 s); with the oracle on it fails in 4 of 4 runs, without it in 1 of 4, never under workstation GC, and never with scopes off (the same workload then allocates 74,875 large objects in 20 s without failing). The failing repository test has the same shape (it grows byte arrays past 85 KB). This points at the large-object allocation path inside a scope under server GC, made more likely by the oracle's suspensions, and not at the reserved range filling up. The cause is being established on `t3/arena-fold-pacing`. Until it is fixed, do not allocate large objects (85 KB or more) inside scopes under server GC.
+(i) **With the oracle on, under server GC with a heap hard limit, a large-object allocation can fail with `OutOfMemoryException`.** The cause is reported by the fix in progress (`t3/arena-fold-pacing`, from a diagnostic build): under server GC with a heap hard limit, the stock allocator gives up on a large-object allocation after two 'retry' results and returns null (`allocate_more_space`, large-object branch, `UOH_ALLOCATION_RETRY_MAX_COUNT` = 2), which surfaces as `OutOfMemoryException`. 'Retry' is returned whenever a GC is marked as started. The oracle (`GCArenaVerifyClose`) suspends the runtime at every scope close and marks itself as a GC while it does (about 100 times a second with 24 threads), so a large allocation that meets three of those in a row fails with almost nothing allocated (at the failure: 40 MB committed, 261 regions in use of a 74,764 MB reserved range, no commit failure). Neither the large-size-hint fix nor fold charging is involved.
+
+Independent re-run on the unmodified candidate build (`e4e9cd2a3a8`, Release, server GC, 12 heaps, the review's `loh-hints` case, 10 runs of about 4 s each per configuration), verified:
+
+| Configuration | Runs failing with `OutOfMemoryException` |
+|---|---|
+| Memory-limited control group (heap hard limit set by the runtime), oracle on | 2 of 10 |
+| Memory-limited control group, oracle off | 0 of 10 |
+| No memory limit, oracle on | 0 of 10 |
+| No memory limit from the system, `DOTNET_GCHeapHardLimit=0x3a68e5800` set explicitly, oracle on | 2 of 10 |
+
+Reported by the fix in progress, not re-run: 8 of 18 failing with the oracle and the limit on its diagnostic build; 0 of 40 without the oracle; 0 of 10 with the oracle and no limit. The server GC review's single failure in 4 runs without the oracle has not been reproduced in 50 runs (40 reported, 10 verified); it stays recorded as unconfirmed, not as disproved. So the failure needs two things together: the oracle diagnostic and a heap hard limit (which the runtime sets by itself in a memory-limited container or control group). Until the fix lands, do not run the oracle (`GCArenaVerifyClose`) under server GC with a heap hard limit in a program that allocates large objects; without the oracle the failure has not been reproduced. The fix is in progress on `t3/arena-fold-pacing`.
 
 (ii) **Folds are not charged to the GC's budget.** A fold puts a whole 4 MB region on gen0's list but charges the GC's budget only for the bytes used, so folds do not start the collection that would free those regions. The review measured 18,463 folds with 12 heaps (no collection in that time), 55,959 with 2 heaps and 93,360 under workstation GC before scopes stopped getting regions; after that every scope runs as ordinary gen0 allocation until a collection happens. No failure of a program has been tied to this. Scopes under server GC should not be used where scopes fold often until the fix in progress (`t3/arena-fold-pacing`) lands.
 
@@ -383,6 +396,14 @@ Found by the server GC review and by the integrator's run. The first can make a 
 ### Server GC review: final table (reported)
 
 700 rows, 665 held, 4 skipped, 31 not held. None is a new break in safe code other than the Checked-build assert of problem (iv): 16 are that assert, 3 are the large-object out-of-memory failure of problem (i), 11 were faults in the review's own harness (since fixed), and 1 is a segfault of the first attack suite under server GC with heap verification immediately after one of the six known unsafe-code breaks (a raw block copy the unsafe-code contract excludes). Heap count changes: arena state was re-homed 77, 114 and 81 times in three 100-second runs with the count both growing and shrinking.
+
+### Collectible types in an open scope (checked, no defect)
+
+Test `ArenaCollectible` (commit `8074d8c7ed9` on branch `t3/arena-collectible`, on top of the candidate; not in this branch) asks whether an object of a collectible type (from an unloadable assembly) in an open scope keeps its type's loader alive across a GC, as on the stock runtime. Answer: yes. Six cases (instance, array, generic list, boxed struct, delegate, 2,000 instances); in each the type stays alive through three rounds of gen0 and gen1 collections with the scope open, the object works, and the type is unloaded at the end once nothing refers to it.
+
+Verified by an independent re-run from a clean checkout: 8 runs, all exit 100: a scopes-off control, then scopes on under workstation GC Release and Checked, server GC Release and Checked, with the oracle, with heap verification (Checked), and with tiered compilation off.
+
+The reason, from the code: the walk of open scopes reports the loader of each object of a collectible type before the object's fields (`gc/allocation.cpp`, `arena_walk_objects`, the `COLLECTIBLE_CLASS` block), as the normal mark code does.
 
 ### Cost when off (interim, reported)
 
