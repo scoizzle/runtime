@@ -1558,7 +1558,11 @@ FCIMPL1(INT32, GC__ArenaFlowSwitch, UINT32 token)
     FCALL_CONTRACT;
 
     ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
-    return GCHeapUtilities::GetGCHeap()->ArenaFlowSwitch(&pEEAllocContext->m_GCAllocContext, token, false);
+    INT32 result = GCHeapUtilities::GetGCHeap()->ArenaFlowSwitch(&pEEAllocContext->m_GCAllocContext, token, false);
+    // The GC may have swapped the context's block: the fast path compares
+    // against the combined limit.
+    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+    return result;
 }
 FCIMPLEND
 
@@ -1575,6 +1579,7 @@ extern "C" UINT32 QCALLTYPE GCInterface_ArenaFlowBegin(QCallExceptionStatus* qca
     {
         ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
         token = GCHeapUtilities::GetGCHeap()->ArenaFlowBegin(&pEEAllocContext->m_GCAllocContext);
+        pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
     }
 
     END_QCALL;
@@ -1595,6 +1600,7 @@ extern "C" int QCALLTYPE GCInterface_ArenaFlowSwitchSlow(UINT32 token, QCallExce
     {
         ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
         result = GCHeapUtilities::GetGCHeap()->ArenaFlowSwitch(&pEEAllocContext->m_GCAllocContext, token, true);
+        pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
     }
 
     END_QCALL;
@@ -1625,6 +1631,7 @@ extern "C" int QCALLTYPE GCInterface_ArenaFlowClose(UINT32 token, QCallException
             flags = ArenaCloseCheck::CheckFlowClose(pGCAllocContext, token);
         }
         result = GCHeapUtilities::GetGCHeap()->ArenaFlowClose(pGCAllocContext, token, flags);
+        pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
     }
 
     END_QCALL;

@@ -10563,7 +10563,11 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
                 arena_count (arena_cnt_flow_folded_parked_gcs, 1);
                 continue;
             }
-            parked += flow->bytes;
+            // Bytes in use (the travelling block was given back above).
+            for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
+            {
+                parked += heap_segment_allocated (region) - heap_segment_mem (region);
+            }
         }
         else
         {
@@ -10577,7 +10581,12 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
     {
         if ((flow->fstate == arena_flow_open) && (flow->head != nullptr) && (flow->attached == 0))
         {
-            parked -= min (parked, flow->bytes);
+            size_t used = 0;
+            for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
+            {
+                used += heap_segment_allocated (region) - heap_segment_mem (region);
+            }
+            parked -= min (parked, used);
             arena_flow_fold_open (flow);
             arena_count (arena_cnt_flow_folded_parked_cap, 1);
         }

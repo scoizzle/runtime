@@ -53,6 +53,8 @@ internal sealed class Payload
     public string Text;
     public Payload Next;
     public object Back;
+    // Links set by the cases (Back must stay the node's own array).
+    public object Extra;
 
     public static Payload Make(long id, int n)
     {
@@ -270,8 +272,7 @@ internal static class Program
             await Task.Yield();
             Payload b = Payload.Make(2, 32);
             await Task.Yield();
-            a.Next.Next.Next = b;
-            return a;
+            return new Payload { Id = 12, Next = a, Extra = b };
         }
     }
 
@@ -283,7 +284,7 @@ internal static class Program
             await Task.Delay(2).ConfigureAwait(configureAwait);
             Payload b = Payload.Make(4, 16);
             await Task.Delay(1).ConfigureAwait(configureAwait);
-            return new Payload { Id = 34, Next = a, Back = b };
+            return new Payload { Id = 34, Next = a, Extra = b };
         }
     }
 
@@ -293,7 +294,7 @@ internal static class Program
         {
             Payload a = await Task.Run(() => Payload.Make(5, 64));
             Payload b = await Task.Run(async () => { await Task.Yield(); return Payload.Make(6, 64); });
-            a.Back = b;
+            a.Extra = b;
             return a;
         }
     }
@@ -310,7 +311,7 @@ internal static class Program
         {
             Payload a = await ValueTaskInner(7);
             Payload b = await ValueTaskInner(8);
-            return new Payload { Id = 78, Next = a, Back = b };
+            return new Payload { Id = 78, Next = a, Extra = b };
         }
     }
 
@@ -343,7 +344,7 @@ internal static class Program
             Payload a = Payload.Make(9, 8);
             await Task.CompletedTask;
             int x = await Task.FromResult(3);
-            a.Back = new long[] { x };
+            a.Extra = new long[] { x };
             return a;
         }
     }
@@ -360,7 +361,7 @@ internal static class Program
             // Runs on the completer thread (synchronous continuation), which
             // attached to this flow when the continuation installed its context.
             Payload b = Payload.Make(11, 16);
-            a.Back = b;
+            a.Extra = b;
             return a;
         }
     }
@@ -372,7 +373,7 @@ internal static class Program
             Payload a = Payload.Make(12, 16);
             await new PoolHop();
             Payload b = Payload.Make(13, 16);
-            a.Back = b;
+            a.Extra = b;
             return a;
         }
     }
@@ -384,7 +385,7 @@ internal static class Program
             Payload a = Payload.Make(14, 16);
             await Task.Yield();
             Payload b = Payload.Make(15, 16);
-            a.Back = b;
+            a.Extra = b;
             return a;
         }
     }
@@ -433,7 +434,7 @@ internal static class Program
                         GC.KeepAlive(Payload.Make(-id, 4));
                         spin.SpinOnce(-1);
                     }
-                    p.Back = Payload.Make(id + 500000, 8);
+                    p.Extra = Payload.Make(id + 500000, 8);
                     return p;
                 });
             }
@@ -471,7 +472,7 @@ internal static class Program
                     Payload early = Payload.Make(id, 8);
                     await release.WaitAsync();
                     Payload late = Payload.Make(id + 100, 8);
-                    early.Back = late;
+                    early.Extra = late;
                     s_bag.Add((id, early));
                 });
             }
@@ -516,7 +517,7 @@ internal static class Program
             {
                 Payload before = Payload.Make(28, 8);
                 await Task.Delay(200);
-                before.Back = Payload.Make(29, 8);
+                before.Extra = Payload.Make(29, 8);
                 lock (s_cache)
                 {
                     s_cache[28] = before;
@@ -563,7 +564,7 @@ internal static class Program
             ThreadPool.UnsafeQueueUserWorkItem(_ => { results[1] = Payload.Make(52, 8); done.Signal(); }, null);
             await Task.Yield();
             done.Wait();
-            results[0].Back = mine;
+            results[0].Extra = mine;
         }
         return results;
     }
@@ -601,7 +602,7 @@ internal static class Program
             Require(s_notified.Value == "in", "asynclocal-notify: value lost across await");
             await Task.Delay(1);
             s_notified.Value = "in2";
-            a.Back = Payload.Make(63, 8);
+            a.Extra = Payload.Make(63, 8);
             return a;
         }
     }
@@ -704,7 +705,7 @@ internal static class Program
             {
                 refs[i * 300] = Payload.Make(9000 + i, 4);
             }
-            p.Back = new object[] { big, refs };
+            p.Extra = new object[] { big, refs };
             return p;
         }
     }
@@ -725,7 +726,7 @@ internal static class Program
         {
             Payload p = Payload.Make(id, 4);
             await gate.Task;
-            p.Back = Payload.Make(id + 1, 4);
+            p.Extra = Payload.Make(id + 1, 4);
             return p;
         }
     }
@@ -816,8 +817,8 @@ internal static class Program
         {
             Payload p = HopYield().GetAwaiter().GetResult();
             Churn();
-            Payload.Check(p, 1, 32, "hop-yield a");
-            Payload.Check(p.Next.Next.Next, 2, 32, "hop-yield b");
+            Payload.Check(p.Next, 1, 32, "hop-yield a");
+            Payload.Check((Payload)p.Extra, 2, 32, "hop-yield b");
         }, ref failures);
 
         Run("hop-delay", only, () =>
@@ -829,7 +830,7 @@ internal static class Program
             {
                 Require(r.Id == 34, "hop-delay: holder");
                 Payload.Check(r.Next, 3, 16, "hop-delay a");
-                Payload.Check((Payload)r.Back, 4, 16, "hop-delay b");
+                Payload.Check((Payload)r.Extra, 4, 16, "hop-delay b");
             }
         }, ref failures);
 
@@ -838,7 +839,7 @@ internal static class Program
             Payload p = HopTaskRun().GetAwaiter().GetResult();
             Churn();
             Payload.Check(p, 5, 64, "hop-task-run a");
-            Payload.Check((Payload)p.Back, 6, 64, "hop-task-run b");
+            Payload.Check((Payload)p.Extra, 6, 64, "hop-task-run b");
         }, ref failures);
 
         Run("hop-valuetask", only, () =>
@@ -846,7 +847,7 @@ internal static class Program
             Payload p = HopValueTask().GetAwaiter().GetResult();
             Churn();
             Payload.Check(p.Next, 7, 8, "hop-valuetask a");
-            Payload.Check((Payload)p.Back, 8, 8, "hop-valuetask b");
+            Payload.Check((Payload)p.Extra, 8, 8, "hop-valuetask b");
         }, ref failures);
 
         Run("hop-async-enumerable", only, () =>
@@ -865,7 +866,7 @@ internal static class Program
             Payload p = HopSynchronous().GetAwaiter().GetResult();
             Churn();
             Payload.Check(p, 9, 8, "hop-synchronous");
-            Require(((long[])p.Back)[0] == 3, "hop-synchronous: result");
+            Require(((long[])p.Extra)[0] == 3, "hop-synchronous: result");
         }, ref failures);
 
         Run("hop-tcs-outside", only, () =>
@@ -874,7 +875,7 @@ internal static class Program
             Payload p = HopTcsOutside().GetAwaiter().GetResult();
             Churn();
             Payload.Check(p, 10, 16, "hop-tcs-outside a");
-            Payload.Check((Payload)p.Back, 11, 16, "hop-tcs-outside b");
+            Payload.Check((Payload)p.Extra, 11, 16, "hop-tcs-outside b");
             Require(!s_enabled || C(Attaches) > attaches, "hop-tcs-outside: no attach counted");
         }, ref failures);
 
@@ -883,7 +884,7 @@ internal static class Program
             Payload p = HopCustomAwaiter().GetAwaiter().GetResult();
             Churn();
             Payload.Check(p, 12, 16, "hop-custom-awaiter a");
-            Payload.Check((Payload)p.Back, 13, 16, "hop-custom-awaiter b");
+            Payload.Check((Payload)p.Extra, 13, 16, "hop-custom-awaiter b");
         }, ref failures);
 
         Run("hop-sync-context", only, () =>
@@ -891,7 +892,7 @@ internal static class Program
             Payload p = RunOnSyncContext();
             Churn();
             Payload.Check(p, 14, 16, "hop-sync-context a");
-            Payload.Check((Payload)p.Back, 15, 16, "hop-sync-context b");
+            Payload.Check((Payload)p.Extra, 15, 16, "hop-sync-context b");
         }, ref failures);
 
         foreach (int n in new[] { 2, 8, 64 })
@@ -908,7 +909,7 @@ internal static class Program
                 for (int i = 0; i < width; i++)
                 {
                     Payload.Check(results[i], 1000 + i, 16, "fanout-" + width + " " + i);
-                    Payload.Check((Payload)results[i].Back, 1000 + i + 500000, 8, "fanout-" + width + " late " + i);
+                    Payload.Check((Payload)results[i].Extra, 1000 + i + 500000, 8, "fanout-" + width + " late " + i);
                 }
                 if (s_enabled)
                 {
@@ -942,7 +943,7 @@ internal static class Program
             foreach (var (id, p) in found)
             {
                 Payload.Check(p, id, 8, "children-outlive-parent early");
-                Payload.Check((Payload)p.Back, id + 100, 8, "children-outlive-parent late");
+                Payload.Check((Payload)p.Extra, id + 100, 8, "children-outlive-parent late");
             }
         }, ref failures);
 
@@ -973,7 +974,7 @@ internal static class Program
             lock (s_cache)
             {
                 Payload.Check(s_cache[28], 28, 8, "fire-and-forget");
-                Payload.Check((Payload)s_cache[28].Back, 29, 8, "fire-and-forget late");
+                Payload.Check((Payload)s_cache[28].Extra, 29, 8, "fire-and-forget late");
             }
             // Promoted holders (the static array is old) of flow objects.
             GC.Collect();
@@ -1013,7 +1014,7 @@ internal static class Program
             Payload[] r = SuppressAndUnsafe().GetAwaiter().GetResult();
             Churn();
             Payload.Check(r[0], 51, 8, "suppress-flow");
-            Payload.Check((Payload)r[0].Back, 50, 8, "suppress-flow owner");
+            Payload.Check((Payload)r[0].Extra, 50, 8, "suppress-flow owner");
             Payload.Check(r[1], 52, 8, "unsafe-queue");
         }, ref failures);
 
@@ -1031,7 +1032,7 @@ internal static class Program
             Payload p = AsyncLocalNotifications().GetAwaiter().GetResult();
             Churn();
             Payload.Check(p, 62, 8, "asynclocal-notifications a");
-            Payload.Check((Payload)p.Back, 63, 8, "asynclocal-notifications b");
+            Payload.Check((Payload)p.Extra, 63, 8, "asynclocal-notifications b");
             Require(s_notifications > before, "asynclocal-notifications: no notification");
         }, ref failures);
 
@@ -1116,7 +1117,7 @@ internal static class Program
             Payload p = LargeObjects().GetAwaiter().GetResult();
             Churn();
             Payload.Check(p, 90, 16, "large-objects");
-            object[] pair = (object[])p.Back;
+            object[] pair = (object[])p.Extra;
             long[] big = (long[])pair[0];
             for (int i = 0; i < big.Length; i++)
             {
@@ -1152,11 +1153,12 @@ internal static class Program
             Payload p = Payload.Make(96, 8);
             scope.Dispose();
             scope.Dispose();
+            long closedDelta = C(FlowsClosed) - closed;
             Churn(1);
             Payload.Check(p, 96, 8, "disposed-twice");
             if (s_enabled)
             {
-                Require(C(FlowsClosed) == closed + 1, "disposed-twice: closed " + (C(FlowsClosed) - closed) + " times");
+                Require(closedDelta == 1, "disposed-twice: closed " + closedDelta + " times");
             }
         }, ref failures);
 
@@ -1180,7 +1182,7 @@ internal static class Program
             for (int i = 0; i < results.Length; i++)
             {
                 Payload.Check(results[i], 100000 + i * 2, 4, "parked-10000 " + i);
-                Payload.Check((Payload)results[i].Back, 100000 + i * 2 + 1, 4, "parked-10000 late " + i);
+                Payload.Check((Payload)results[i].Extra, 100000 + i * 2 + 1, 4, "parked-10000 late " + i);
             }
             Console.WriteLine("  parked-10000: parked folds " + (C(FoldedParkedGcs) + C(FoldedParkedCap) - parkedFolds));
         }, ref failures);
@@ -1198,7 +1200,7 @@ internal static class Program
             Payload p = t.GetAwaiter().GetResult();
             Churn();
             Payload.Check(p, 200000, 4, "parked-many-gcs");
-            Payload.Check((Payload)p.Back, 200001, 4, "parked-many-gcs late");
+            Payload.Check((Payload)p.Extra, 200001, 4, "parked-many-gcs late");
             if (s_enabled)
             {
                 Require(C(FoldedParkedGcs) > folds, "parked-many-gcs: the parked flow was not folded");
