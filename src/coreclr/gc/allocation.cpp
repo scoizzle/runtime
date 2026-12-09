@@ -8318,6 +8318,7 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
 
     size_t carded = 0;
     size_t uncarded = 0;
+    size_t carded_bytes = 0;
     for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
     {
         if (arena->state != arena_active)
@@ -8365,7 +8366,7 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
                     uncarded++;
                 }
             }
-            walked += arena_walk_region (region, fn, relocating, n_gen, cg_pointers_found);
+            walked += arena_walk_region (region, fn, relocating, n_gen, cg_pointers_found, (relocating ? nullptr : &carded_bytes));
         }
     }
 
@@ -8396,7 +8397,7 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
                     uncarded++;
                 }
             }
-            walked += arena_walk_region (region, fn, relocating, n_gen, cg_pointers_found);
+            walked += arena_walk_region (region, fn, relocating, n_gen, cg_pointers_found, (relocating ? nullptr : &carded_bytes));
         }
     }
 
@@ -8410,6 +8411,7 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
         arena_count (arena_cnt_card_bytes_in_place, (int64_t)walked);
         arena_count (arena_cnt_card_regions_skipped, (int64_t)uncarded);
         arena_count (arena_cnt_card_regions_walked, (int64_t)carded);
+        arena_count (arena_cnt_carded_object_bytes, (int64_t)carded_bytes);
         arena_count (arena_cnt_walk_gcs, 1);
     }
     arena_count (arena_cnt_walk_micros, (int64_t)(GetHighPrecisionTimeStamp() - start_us));
@@ -8417,7 +8419,7 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
 
 // Visits every reference held by the objects of one arena region (see
 // arena_walk_objects). Returns the bytes walked.
-size_t gc_heap::arena_walk_region (heap_segment* region, card_fn fn, bool relocating, size_t& n_gen, size_t& cg_pointers_found)
+size_t gc_heap::arena_walk_region (heap_segment* region, card_fn fn, bool relocating, size_t& n_gen, size_t& cg_pointers_found, size_t* carded_bytes)
 {
     int condemned_gen = settings.condemned_generation;
     size_t walked = 0;
@@ -8450,6 +8452,18 @@ size_t gc_heap::arena_walk_region (heap_segment* region, card_fn fn, bool reloca
                 }
 
                 size_t aligned_size = Align (s);
+                if (carded_bytes != nullptr)
+                {
+                    size_t last_card = card_of (o + aligned_size - 1);
+                    for (size_t card = card_of (o); card <= last_card; card++)
+                    {
+                        if (card_set_p (card))
+                        {
+                            *carded_bytes += aligned_size;
+                            break;
+                        }
+                    }
+                }
                 o += aligned_size;
                 walked += aligned_size;
             }
@@ -10096,7 +10110,10 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
 
     arena_state* arena = arena_of (acontext);
     bool attached_here_p = ((arena != nullptr) && (arena->flow == flow));
-    bool fast_p = attached_here_p && ((flags & GC_ARENA_CLOSE_CHECKED) != 0) && ((flags & GC_ARENA_CLOSE_FOLD) == 0);
+    // Under the oracle every flow region is released at a GC, where the oracle
+    // checks it (arena_flow_verify_release); the fast path has no oracle hook.
+    bool fast_p = attached_here_p && !arena_verify_close_p &&
+                  ((flags & GC_ARENA_CLOSE_CHECKED) != 0) && ((flags & GC_ARENA_CLOSE_FOLD) == 0);
 
     if (fast_p)
     {
@@ -10815,7 +10832,10 @@ void gc_heap::arena_flow_decide_pending()
 
 bool gc_heap::arena_flow_condemned_p (uint8_t* o)
 {
-    return (is_in_heap_range (o) && ((region_of (o)->flags & heap_segment_flags_arena_release) != 0));
+    // A plain range check (as arena_owns_p): interior stack roots may point
+    // anywhere, and is_in_heap_range asserts on those.
+    return ((o >= g_gc_lowest_address) && (o < g_gc_highest_address) &&
+            ((region_of (o)->flags & heap_segment_flags_arena_release) != 0));
 }
 
 bool gc_heap::arena_flow_verify_objects (heap_segment* region, bool marked_only, int align_const)

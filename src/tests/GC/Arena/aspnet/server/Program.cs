@@ -1037,6 +1037,9 @@ static class Instr
                 ["walkMicrosPerGc"] = delta[94] > 0 ? (double)delta[93] / delta[94] : null,
                 ["pendingBytesPerGc"] = delta[87] > 0 ? (double)delta[86] / delta[87] : null,
                 ["regionsWithCardShare"] = (delta[84] + delta[85]) > 0 ? (double)delta[85] / (delta[84] + delta[85]) : null,
+                ["cardedObjectBytes_99"] = delta[99],
+                ["cardedObjectBytesPerCardedRegion"] = delta[85] > 0 ? (double)delta[99] / delta[85] : null,
+                ["walkedBytesPerRegion"] = (delta[84] + delta[85]) > 0 ? (double)delta[82] / (delta[84] + delta[85]) : null,
             },
             ["counters"] = delta,
         };

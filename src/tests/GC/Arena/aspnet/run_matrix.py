@@ -106,6 +106,9 @@ FLOW_CONFIGS = {
     "FW5": ("arena", dict(SVR, **UXS, **FLOW), FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False}),
     "FW6": ("arena", SVR, FLOW_PLAIN, [64, 256], {"isServerGC": True, "concurrent": False}),
     "FW7": ("stock", SVR, FLOW_PLAIN, [64, 256], {"isServerGC": True, "concurrent": False}),
+    # Decomposition: flows with 1 MB basic regions (GCRegionSize) instead of 4 MB.
+    "FW4r": ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCRegionSize="0x100000"), FLOW_EPS, [64, 256], {"isServerGC": False, "concurrent": False}),
+    "FW5r": ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCRegionSize="0x100000"), FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False}),
 }
 FLOW_DEFAULT = "FW1,FW2,FW3,FW4"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]
@@ -253,7 +256,10 @@ METRICS = [
     "server.arena.flow.attaches_79", "server.arena.flow.fanoutAttaches_80", "server.arena.flow.fastCloses_88",
     "server.arena.flow.walkedBytesPerGc", "server.arena.flow.walkMicrosPerGc", "server.arena.flow.pendingBytesPerGc",
     "server.arena.flow.regionsWithCardShare", "server.arena.flow.gcsByPendingBudget_89", "server.arena.flow.oracleChecks_97",
-    "server.cpuPerRequestUs",
+    "server.cpuPerRequestUs", "server.arena.flow.walkMicros_93", "server.arena.flow.gcsWalked_94",
+    "server.arena.flow.cardedObjectBytesPerCardedRegion", "server.arena.flow.walkedBytesPerRegion",
+    "server.arena.flow.regionsWithCard_85", "server.arena.flow.regionsNoCard_84", "server.arena.flow.walkedBytes_82",
+    "server.arena.flow.attaches_79", "server.pausePerGcP50Ms",
 ]
 
 
@@ -415,7 +421,10 @@ def write_flow_md(out, cells, failures, a):
             ("peak RSS MB", "server.peakRssBytes", MB), ("CPU µs/req", "server.cpuPerRequestUs", U),
             ("KB/req", "server.bytesPerRequest", KB), ("% flows reclaimed whole", "server.arena.flow.reclaimedWholeShare", P1),
             ("walked KB/GC", "server.arena.flow.walkedBytesPerGc", KB), ("walk µs/GC", "server.arena.flow.walkMicrosPerGc", U),
-            ("pending KB/GC", "server.arena.flow.pendingBytesPerGc", KB), ("% walked regions with a card", "server.arena.flow.regionsWithCardShare", P1)]
+            ("pending KB/GC", "server.arena.flow.pendingBytesPerGc", KB), ("% walked regions with a card", "server.arena.flow.regionsWithCardShare", P1),
+            ("walk thread-ms total", "server.arena.flow.walkMicros_93", lambda x: fmt(x, 1 / 1000, 0)), ("pause ms total", "server.pauseTotalMs", I),
+            ("walked KB/region", "server.arena.flow.walkedBytesPerRegion", KB), ("carded-object KB/carded region", "server.arena.flow.cardedObjectBytesPerCardedRegion", KB),
+            ("attaches", "server.arena.flow.attaches_79", I), ("requests", "server.requests", I)]
     for title, eps in [("heavy-work", ["/heavy-work", "/heavy-work-flow"]), ("work", ["/work", "/work-flow"])]:
         rows = [c for c in cells if c["endpoint"] in eps]
         if not rows:

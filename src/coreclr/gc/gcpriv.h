@@ -1887,6 +1887,9 @@ enum arena_counter_id
     arena_cnt_flow_verify_checks = 97,
     // Open flow bytes left in place at GC start (summed over GCs).
     arena_cnt_flow_parked_bytes = 98,
+    // Mark phase of the full walk: bytes of the objects that overlap a set
+    // card (what a card scan starting at carded objects would visit).
+    arena_cnt_carded_object_bytes = 99,
     arena_cnt_total = 100
 };
 
@@ -2940,7 +2943,7 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_end_divert (alloc_context* acontext, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_on_gc_start ();
     PER_HEAP_METHOD void arena_walk_objects (card_fn fn, bool relocating);
-    PER_HEAP_METHOD size_t arena_walk_region (heap_segment* region, card_fn fn, bool relocating, size_t& n_gen, size_t& cg_pointers_found);
+    PER_HEAP_METHOD size_t arena_walk_region (heap_segment* region, card_fn fn, bool relocating, size_t& n_gen, size_t& cg_pointers_found, size_t* carded_bytes = nullptr);
     // Card scan of the arenas left in place (replaces the full walk; see
     // arena_card_scan in allocation.cpp) and its cross-check.
     PER_HEAP_METHOD void arena_card_scan (card_fn fn, bool relocating);
