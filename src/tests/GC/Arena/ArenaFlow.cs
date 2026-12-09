@@ -1214,6 +1214,7 @@ internal static class Program
             Payload.Check(s_threadResult, 97, 8, "thread-retiring");
         }, ref failures);
 
+        Console.WriteLine("GCs: gen0 " + GC.CollectionCount(0) + ", gen1 " + GC.CollectionCount(1) + ", gen2 " + GC.CollectionCount(2));
         Console.Write("counters:");
         foreach (int id in s_reportIds)
         {
