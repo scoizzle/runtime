@@ -289,6 +289,12 @@ Measurements on the integration branch (Release, 12 threads, `--warmup 200 --sco
 
 The framework body now resets 98.9% of its scopes (0% before Regex created its runner in the scope). The budget's cost is within the spread of the budget-off runs for alloc (587,124–668,479) and about 1% for json; p99.9 for alloc rises from 192 to 572 µs (one budget GC pause). With no switch set, this build against `6d574553e55`: alloc 59,685 vs 58,588, json 20,381 vs 19,758 iterations/s (within run-to-run spread). `libcoreclr.so` Release: 5,108,952 bytes against 5,045,416 (+63,536, +1.3%).
 
+## 8c. World-simulation workload (separate project, stock runtime first)
+
+A game-server-like workload was built as its own project, off this repository, so that it is proven on a stock runtime before it is used against the prototype: a long-lived mutated world (zones, entities, inventories, logs), 13 command types over Kestrel with different allocation sizes and different things outliving the handler, a 120 Hz tick, up to 2,000 seeded pseudo-random clients, three handler modes (no scope calls, a scope around the whole handler, a scope around the compute part only), whole-world invariants, a deterministic replay, fault injection, and a terminal viewer. It binds the scope entry points by reflection and uses inert stubs when they are absent.
+
+Reported on a stock .NET 11 runtime (Apple M3 Pro, macOS arm64), not yet run on the prototype: build clean; smoke in three modes with every response verified; replay digests identical across three seeds, three repeats and three modes; all seven injected faults detected and named; a 20-minute soak with 1,000 clients (89,242,102 responses, 41 invariant checks, no error) and a 5-minute large-world soak; baseline GC pause share at 1,000 clients 39% (workstation) and 7% (server). A sample was re-run independently by a second agent on the same machine and matched: build, smoke in the three modes (about 79,000 responses each, all verified, 5 of 5 invariant checks), the seed-1 replay digests identical across modes and equal to the reported ones, two injected faults detected and named, the same run clean without injection, and the viewer. (Its "clean" build finished in under a second, so it was probably incremental.) Next: run it on the prototype once the large-size-hint fix is in, because its path-finding command allocates large objects inside scopes (scopes off, safe reset, oracle, poison mode; workstation and server GC).
+
 ## 8-MVP. What is proposed, and what it still lacks
 
 Direction from the owner: propose only the minimum viable version, whatever the runtime team says that must consist of, and treat everything else as a bonus. Our guess at the minimum is the table at the top of `docs/design/features/arena-scopes.md`. Work still needed for that guess, in the order planned:
@@ -297,7 +303,10 @@ Direction from the owner: propose only the minimum viable version, whatever the 
 2. Server GC and the enter back-off merged into the integrated branch and verified once (`t3/arena-integration-2`, merging). The back-off stays outside the minimum.
 3. Coexistence with background GC: scopes stand aside while one is in progress (designed, about 60 lines, not started).
 4. A minimum branch cut from the verified branch: one opt-in setting, the unchecked modes and experiment settings removed, builds everywhere and does nothing where unsupported, the public experimental API. Not started; it waits for 1 to 3 because all of them change the same files.
-5. The fuzzer campaign (running) and the repository's 48-hour GC stress run (not started; better suited to a rented machine).
+5. The fix for the large-size-hint bug the fuzzer found (assigned to `t3/arena-integration-2`), and the one close-check shortcut still argued rather than proven (`t3/arena-shortcut2`, running: native-code attacks, a case-by-case argument, and how often the shortcut is used).
+6. An independent attack on scopes under server GC (`t3/arena-servergc-redteam`, running: heap count changes, threads changing heap, cross-heap references, parallel mark and relocate, lock ordering, the oracle and poison mode on every heap). Server GC support has so far been tested only by the worker who wrote it; it is published only after this and the integrator's own run.
+7. The world-simulation workload on the prototype (`desktop-prototype` in its own repository, running: correctness stress under safe reset, the oracle and poison mode, then performance).
+8. The repository's 48-hour GC stress run (not started; better suited to a rented machine).
 
 ## 8a. Ready to open the issue when
 
