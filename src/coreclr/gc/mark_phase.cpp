@@ -375,6 +375,23 @@ size_t gc_heap::sort_mark_list()
         high = max (high, heap_segment_allocated (hp->ephemeral_heap_segment));
 #endif //USE_REGIONS
     }
+#if defined(USE_REGIONS) && defined(ARENA_SCOPES)
+    // Retired flow arena regions are condemned (marked objects in them are on
+    // the mark list) but on no generation list until the decision after
+    // marking: the sort's range must cover them.
+    if (arena_pending_condemned_p)
+    {
+        for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
+        {
+            for (heap_segment* seg = r->head; seg != nullptr; seg = heap_segment_next (seg))
+            {
+                total_ephemeral_size += heap_segment_allocated (seg) - heap_segment_mem (seg);
+                low = min (low, heap_segment_mem (seg));
+                high = max (high, heap_segment_allocated (seg));
+            }
+        }
+    }
+#endif //USE_REGIONS && ARENA_SCOPES
 
     // give up if the mark list size is unreasonably large
     if (total_mark_list_size > (total_ephemeral_size / 256))
