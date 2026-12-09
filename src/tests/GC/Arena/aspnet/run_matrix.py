@@ -109,6 +109,9 @@ FLOW_CONFIGS = {
     # Decomposition: flows with 1 MB basic regions (GCRegionSize) instead of 4 MB.
     "FW4r": ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCRegionSize="0x100000"), FLOW_EPS, [64, 256], {"isServerGC": False, "concurrent": False}),
     "FW5r": ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCRegionSize="0x100000"), FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False}),
+    # Decomposition: free regions stay committed (GCRetainVM), and a smaller arena quantum (8 KB).
+    "FW4v": ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCRetainVM="1"), FLOW_EPS, [64, 256], {"isServerGC": False, "concurrent": False}),
+    "FW4q": ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCArenaQuantum="0x2000"), FLOW_EPS, [64, 256], {"isServerGC": False, "concurrent": False}),
 }
 FLOW_DEFAULT = "FW1,FW2,FW3,FW4"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]

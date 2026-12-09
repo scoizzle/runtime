@@ -196,3 +196,56 @@ heavy shape. (3) Attach and detach (about 27 ns each, 4 to 8 per request) and th
 What would change it: flows sharing regions (blocks carved from per-heap flow regions, a region
 released when all its blocks' flows are retired and nothing in it is marked), and a card scan
 that does not walk whole regions.
+
+## Stage B (server GC, background GC off)
+
+### The mark-list range defect (found by the Checked server GC runs, fixed in `1455a97d43f`)
+
+- **What ended up on the mark list.** Objects of retired flow regions (closed flows, and arenas
+  retired at the size cap) that the deciding GC marked. Those regions are condemned off-list: from
+  `arena_flow_on_gc_start` to `arena_flow_decide_pending` they are encoded gen0 but on no
+  generation list. `m_boundary` puts every marked object of a condemned region on the mark list,
+  so their survivors are there. Parked (open) flows are encoded gen2, never condemned, never marked,
+  never on the mark list.
+- **Why it tripped.** Server GC's `sort_mark_list` (`mark_phase.cpp`) computes the sort range
+  `[low, high)` and the ephemeral size from the condemned generations' region lists only; the
+  retired regions were outside it (`assert ((low <= item) && (item < high))`, `mark_phase.cpp:403`).
+  Workstation GC sorts with `slow`/`shigh`, which `m_boundary` updates at every push
+  (`gcinternal.h:2185`), so it was not affected.
+- **What Release did with such an item.** With more than 8,192 items per heap on AVX2 hardware,
+  `do_vxsort` (`gc.cpp:2930`) packs each 64-bit item into 32 bits relative to `range_low` when the
+  range fits (`vxsort.h:216`, `packer.h:60`): an item outside the range comes back as a different
+  address. The pieces assigned per region would then hold wrong addresses and the plan phase of a
+  folded region would read plugs that are not objects. **Latent corruption**, not harmless: the
+  tests did not hit it because their mark lists stayed under the AVX2 threshold (below it
+  `introsort` is used, which ignores the range). Under ASP.NET load it is reachable.
+- **The fix.** `sort_mark_list` widens `low`, `high` and the ephemeral size over the regions on
+  `arena_deciding_list` (`mark_phase.cpp`, `USE_REGIONS && ARENA_SCOPES` block). After it, every
+  Checked server GC configuration passes (table below).
+
+A second Checked-only assert, in the flow oracle under server GC (`is_in_heap_range` on an
+interior stack root that points outside the heap), was a diagnostic bug: the oracle now uses a plain
+range check, as the scope oracle does (`arena_flow_condemned_p`).
+
+### Large objects and the oracle
+
+The flow oracle (`arena_flow_verify_release`) runs inside the deciding GC (the mark phase's joined
+section): it neither suspends the EE nor marks a GC as started (it does not use
+`arena_verify_suspend`), so it does not add GCs that a hard-limit large-object allocation would
+count as retries. The synchronous fast path at close released regions without any oracle hook; it
+is now disabled while `GCArenaVerifyClose` is set, so every flow region released under the oracle
+is checked by it. `large-objects` stays skipped until the base-line fix is named.
+
+### Collectible types in flows
+
+A retired flow region is condemned at the deciding GC: marking an object in it goes through
+`mark_through_object` (`mark_phase.cpp:2418`), which marks the object's class (loader) object when
+the type is collectible. So a reachable instance in a retired region keeps its loader alive until
+the region is released (released only if nothing in it was marked, in which case no instance is
+reachable); a region with a reachable instance is folded and its objects are ordinary gen0
+objects. While the flow is open (parked or attached) the full walk reports the loader for every
+object (`arena_walk_region`, `COLLECTIBLE_CLASS` block). The card scan (`GCArenaCardScan=1`)
+reports it only when the object's first card is set (`arena_card_scan_region`), the same rule the
+stock card marking applies to gen2 (`mark_phase.cpp:3865`); no allocation path sets a card for an
+object's method table (`ErectWriteBarrierForMT` has no caller), so card-scan mode depends on the
+loader object being kept alive otherwise, exactly as stock gen2 objects do. Not tested here.
