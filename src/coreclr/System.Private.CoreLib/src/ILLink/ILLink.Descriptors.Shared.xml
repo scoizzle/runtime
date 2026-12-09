@@ -12,6 +12,13 @@
       <method name="_ExitArenaScope" />
       <method name="_GetArenaCounter" />
     </type>
+    <!-- Flow arena prototype: invoked by reflection from the experimental GC tests. -->
+    <type fullname="System.Runtime.ArenaFlowScope">
+      <method name="Begin" />
+      <method name="Dispose" />
+      <method name="get_IsActive" />
+      <method name="get_Token" />
+    </type>
     <!-- Accessed via native code. -->
     <type fullname="System.Runtime.InteropServices.CustomMarshalers.*" />
 

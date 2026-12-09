@@ -808,6 +808,8 @@ void gc_heap::garbage_collect_pm_full_gc()
     assert (!settings.concurrent);
 #ifdef ARENA_SCOPES
     arena_reset_bytes_since_gc = 0;
+    arena_cards_p = false;
+    arena_pending_condemned_p = false;
     if (arena_any_busy_p())
     {
         arena_on_gc_start();
@@ -962,6 +964,8 @@ void gc_heap::garbage_collect (int n)
         // The reset budget (GCArenaResetGCBudget) counts from the start of
         // the last GC, whatever started it.
         arena_reset_bytes_since_gc = 0;
+        arena_cards_p = false;
+        arena_pending_condemned_p = false;
         // Decide what happens to open arenas before anything looks at the
         // region lists (heap verification, DiagGCStart walks, the GC proper).
         if (arena_any_busy_p())
@@ -1397,6 +1401,23 @@ void gc_heap::compute_gc_and_ephemeral_range (int condemned_gen_number, bool end
                 }
             }
         }
+#ifdef ARENA_SCOPES
+        // Retired flow regions are condemned (encoded gen0) while on no list;
+        // arena regions left in place must pass the ephemeral range test of
+        // mark_through_cards_helper so their referrers keep their cards.
+        if (arena_any_busy_p())
+        {
+            uint8_t* low = (uint8_t*)ephemeral_low;
+            uint8_t* high = (uint8_t*)ephemeral_high;
+            arena_extend_gc_range (low, high, false);
+            ephemeral_low = low;
+            ephemeral_high = high;
+            if (condemned_gen_number < soh_gen2)
+            {
+                arena_extend_gc_range (gc_low, gc_high, true);
+            }
+        }
+#endif //ARENA_SCOPES
     }
     dprintf (2, ("ephemeral_low = %p, ephemeral_high = %p, gc_low = %p, gc_high = %p", (uint8_t*)ephemeral_low, (uint8_t*)ephemeral_high, gc_low, gc_high));
 }

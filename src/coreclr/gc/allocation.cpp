@@ -1172,6 +1172,7 @@ void gc_heap::repair_allocation_contexts (BOOL repair_p)
     if (arena_any_busy_p())
     {
         arena_repair_saved_contexts (repair_p);
+        arena_flow_fix_blocks (repair_p ? 2 : 3);
     }
 #endif //ARENA_SCOPES
 }
@@ -1209,6 +1210,7 @@ void gc_heap::fix_allocation_contexts (BOOL for_gc_p)
     if (arena_any_busy_p())
     {
         arena_fix_saved_contexts (for_gc_p);
+        arena_flow_fix_blocks (for_gc_p ? 1 : 0);
     }
 #endif //ARENA_SCOPES
     fix_youngest_allocation_area();
@@ -3977,7 +3979,30 @@ allocation_state gc_heap::try_allocate_more_space (alloc_context* acontext, size
     int align_const = get_alignment_constant (gen_number <= max_generation);
 
 #ifdef ARENA_SCOPES
-    if ((gen_number == 0) && (arena_of (acontext) != nullptr))
+    if ((gen_number == 0) && (arena_of (acontext) != nullptr) && (arena_of (acontext)->flow != nullptr) &&
+        !arena_of (acontext)->diverting)
+    {
+        // A thread attached to a flow allocates from the flow's arena.
+        arena_state* arena = arena_of (acontext);
+#ifdef MULTIPLE_HEAPS
+        if (arena->flow->heap != this)
+        {
+            // allocate_more_space sends it to the flow's heap; the flow was
+            // re-homed while this thread waited for the lock.
+            leave_spin_lock (msl);
+            return a_state_retry_allocate;
+        }
+#endif //MULTIPLE_HEAPS
+        arena_count (arena_cnt_slow_path_allocs, 1);
+        if (arena_flow_try_allocate (arena, acontext, size, flags, align_const))
+        {
+            // arena_flow_try_allocate released more_space_lock_soh.
+            return a_state_can_allocate;
+        }
+        // The thread left the flow; the context holds its gen0 quantum and
+        // the lock is still held: on to the gen0 path.
+    }
+    else if ((gen_number == 0) && (arena_of (acontext) != nullptr))
     {
         arena_state* arena = arena_of (acontext);
 #ifdef MULTIPLE_HEAPS
@@ -4526,6 +4551,15 @@ BOOL gc_heap::allocate_more_space(alloc_context* acontext, size_t size,
             if ((arena != nullptr) && (arena->state == arena_active) && !arena->diverting)
             {
                 status = arena->heap->try_allocate_more_space (acontext, size, flags, alloc_generation_number);
+                continue;
+            }
+            // A thread attached to a flow allocates on the flow's heap (the
+            // regions of its arena belong to it).
+            if ((arena != nullptr) && (arena->flow != nullptr) && !arena->diverting)
+            {
+                // If the thread leaves the flow there, it is served from that
+                // heap's gen0 this once.
+                status = arena->flow->heap->try_allocate_more_space (acontext, size, flags, alloc_generation_number);
                 continue;
             }
 #endif //ARENA_SCOPES
@@ -5872,6 +5906,9 @@ CObjectHeader* gc_heap::allocate_uoh_object (size_t jsize, uint32_t flags, int g
 // Arena scope prototype. See arena_state in gcpriv.h for the model and the
 // locking rules. Everything here is workstation GC with regions only.
 
+// Flow arenas: flows open at once (see arena_flow_table).
+static const uint32_t arena_flow_max_slots = (1u << 18);
+
 void gc_heap::arena_initialize()
 {
     arena_enabled_p = GCConfig::GetGCArenaUnsafeNoBarrier() && !GCConfig::GetGCArenaForceGen0();
@@ -5912,6 +5949,44 @@ void gc_heap::arena_initialize()
     arena_open_list = nullptr;
     memset (arena_counters, 0, sizeof (arena_counters));
     arena_poison_initialize();
+
+    // Flow arenas need safe reset's escape barrier for its cards (checked
+    // when a flow begins: arena_safe_reset_covered_p is known only once the
+    // barrier is installed).
+    arena_flow_enabled_p = arena_safe_reset_p && GCConfig::GetGCArenaFlow();
+    int64_t park_gcs = GCConfig::GetGCArenaFlowParkGCs();
+    arena_flow_park_gcs = (park_gcs > 0) ? (uint32_t)min (park_gcs, (int64_t)1000000) : 0;
+    int64_t parked_cap = GCConfig::GetGCArenaFlowParkedCap();
+    arena_flow_parked_cap = (parked_cap > 0) ? (size_t)parked_cap : SIZE_MAX;
+    int64_t flow_max = GCConfig::GetGCArenaFlowMaxSize();
+    arena_flow_max_size = (flow_max > 0) ? (size_t)flow_max : SIZE_MAX;
+    int64_t pending_budget = GCConfig::GetGCArenaFlowPendingBudget();
+    arena_flow_pending_budget_config = (pending_budget > 0) ? (size_t)pending_budget : 0;
+    arena_card_scan_p = arena_enabled_p && GCConfig::GetGCArenaCardScan();
+    arena_flow_slots_used = 0;
+    arena_flow_free_list = nullptr;
+    arena_flow_list = nullptr;
+    arena_pending_list = nullptr;
+    arena_retired_pool = nullptr;
+    arena_pending_bytes = 0;
+    arena_flow_global_lock_word = 0;
+    arena_flow_busy = 0;
+    arena_pending_condemned_p = false;
+    arena_deciding_list = nullptr;
+    arena_cards_p = false;
+    arena_flow_table = nullptr;
+    if (arena_flow_enabled_p)
+    {
+        arena_flow_table = new (nothrow) arena_flow*[arena_flow_max_slots];
+        if (arena_flow_table == nullptr)
+        {
+            arena_flow_enabled_p = false;
+        }
+        else
+        {
+            memset (arena_flow_table, 0, sizeof (arena_flow*) * arena_flow_max_slots);
+        }
+    }
 }
 
 // GCArenaPoisonReset: a detector for use of memory after its scope was reset,
@@ -6143,8 +6218,9 @@ void gc_heap::arena_quarantine_region (arena_state* arena, heap_segment* region,
     entry->end = heap_segment_reserved (region);
     entry->objects_end = objects_end;
     entry->close_seq = arena_poison_seq;
-    entry->thread_close = arena->resets;
-    entry->os_thread = arena->os_thread;
+    // A flow region released at a GC or at a fast close has no owning thread.
+    entry->thread_close = (arena != nullptr) ? arena->resets : 0;
+    entry->os_thread = (arena != nullptr) ? arena->os_thread : 0;
     entry->bytes = (size_t)(heap_segment_committed (region) - start);
     entry->raw_decommitted = raw_decommitted;
     VolatileStore (&entry->region, region);
@@ -6400,6 +6476,35 @@ void gc_heap::arena_rehome (int new_n_heaps)
         arena_count (arena_cnt_rehomed, 1);
     }
 
+    // Flows: an open flow's arena and its travelling block (already retired
+    // with the contexts), and retired arenas waiting for the next GC.
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        assert (flow->block_ptr == nullptr);
+        if (flow->heap->heap_number < new_n_heaps)
+        {
+            continue;
+        }
+        gc_heap* hpd = g_heaps[flow->heap->heap_number % new_n_heaps];
+        for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
+        {
+            arena_move_region_heap (region, hpd);
+        }
+        flow->heap = hpd;
+        arena_count (arena_cnt_rehomed, 1);
+    }
+    for (arena_retired* r = arena_pending_list; r != nullptr; r = r->next)
+    {
+        for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
+        {
+            gc_heap* hp = heap_segment_heap (region);
+            if (hp->heap_number >= new_n_heaps)
+            {
+                arena_move_region_heap (region, g_heaps[hp->heap_number % new_n_heaps]);
+            }
+        }
+    }
+
     // GCArenaPoisonReset: quarantined regions are on no list either. They
     // move with their heap's generations, so the per-heap committed books
     // stay true; eviction later moves each to the evicting heap anyway.
@@ -6577,6 +6682,11 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
         return (int64_t)(arena->saved_alloc_limit - arena->saved_alloc_ptr);
     }
 
+    if (id == GC_ARENA_FLOW_ENABLED)
+    {
+        return (arena_flow_enabled_p && arena_safe_reset_covered_p) ? 1 : 0;
+    }
+
     if (id == GC_ARENA_LAST_CLOSE_RESET)
     {
         arena_state* arena = arena_of (acontext);
@@ -6589,7 +6699,7 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
         return ((arena != nullptr) && (arena->cached != nullptr)) ? 1 : 0;
     }
 
-    if ((id < 0) || (id >= arena_cnt_count))
+    if ((id < 0) || (id >= arena_cnt_total) || ((id >= arena_cnt_count) && (id < arena_cnt_flows_begun)))
     {
         return 0;
     }
@@ -6614,41 +6724,17 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
     arena_state* arena = arena_of (acontext);
     if (arena == nullptr)
     {
-        arena = new (nothrow) arena_state();
+        arena = arena_state_for (acontext);
         if (arena == nullptr)
         {
             arena_count (arena_cnt_inert_enters, 1);
             return false;
         }
-        arena->owner = acontext;
-        arena->os_thread = GCToOSInterface::GetCurrentThreadIdForLogging();
-#ifdef MULTIPLE_HEAPS
-        // Before the state is on the list, where a GC can see it.
-        arena->heap = arena_heap_for_enter (acontext);
-#endif //MULTIPLE_HEAPS
-
-        // Registered once, for the life of the thread's allocation context.
-        arena_enter_list_lock();
-        arena->prev_open = nullptr;
-        arena->next_open = arena_open_list;
-        if (arena_open_list != nullptr)
-        {
-            arena_open_list->prev_open = arena;
-        }
-        arena_open_list = arena;
-        arena_leave_list_lock();
-
-#ifdef MULTIPLE_HEAPS
-        // The alloc heap moves into the state (see arena_state::alloc_heap).
-        arena->alloc_heap = acontext->gc_reserved_1;
-        acontext->gc_reserved_1 = (void*)((uintptr_t)arena | 1);
-#else
-        acontext->gc_reserved_1 = arena;
-#endif //MULTIPLE_HEAPS
     }
-    else if (arena->state != arena_closed)
+    else if ((arena->state != arena_closed) || (arena->flow != nullptr))
     {
-        // Nested enter.
+        // Nested enter, or a synchronous scope inside a flow (the thread
+        // keeps allocating in the flow's arena).
         arena_count (arena_cnt_inert_enters, 1);
         return false;
     }
@@ -7446,6 +7532,13 @@ void gc_heap::arena_thread_detach (alloc_context* acontext)
         return;
     }
 
+    // A thread that dies attached to a flow leaves it (its block becomes the
+    // flow's travelling block); the context then holds its gen0 quantum.
+    if (arena->flow != nullptr)
+    {
+        arena_flow_detach (arena, acontext);
+    }
+
     // The EE has already counted the unused part of the thread's context as
     // not allocated (Thread::dead_threads_non_alloc_bytes) but still lists the
     // thread. Waiting for more_space_lock_soh below lets this thread go
@@ -7674,7 +7767,8 @@ bool gc_heap::arena_fix_thread_context (alloc_context* acontext, BOOL for_gc_p)
     // Server GC: called (from GCHeap::FixAllocContext) only on the GC thread of
     // the heap the context points into, which is the arena's heap.
     gc_heap* hp = heap_of (acontext->alloc_ptr);
-    assert (hp == arena->heap);
+    // A flow's block is in a region of the flow's heap.
+    assert ((hp == arena->heap) || (arena->flow != nullptr));
     hp->arena_fix_context (arena, acontext, for_gc_p, TRUE);
 #else
     arena_fix_context (arena, acontext, for_gc_p, TRUE);
@@ -8058,7 +8152,7 @@ size_t gc_heap::arena_fold (arena_state* arena, bool during_gc_p)
 arena_state* gc_heap::arena_begin_divert (alloc_context* acontext)
 {
     arena_state* arena = arena_of (acontext);
-    if ((arena == nullptr) || (arena->state != arena_active) || arena->diverting)
+    if ((arena == nullptr) || ((arena->state != arena_active) && (arena->flow == nullptr)) || arena->diverting)
     {
         return nullptr;
     }
@@ -8080,7 +8174,9 @@ void gc_heap::arena_end_divert (alloc_context* acontext, arena_state* arena)
     assert (arena->diverting);
     arena->diverting = false;
 
-    if (arena->state == arena_active)
+    // A flow-attached thread stays attached across the allocation (only the
+    // thread itself detaches); its block was retired if a GC ran meanwhile.
+    if ((arena->state == arena_active) || (arena->flow != nullptr))
     {
         uint8_t* gen0_ptr = acontext->alloc_ptr;
         uint8_t* gen0_limit = acontext->alloc_limit;
@@ -8172,6 +8268,11 @@ void gc_heap::arena_on_gc_start()
         }
     }
 
+    // Only flows are referred to from older objects while in place (an open
+    // synchronous scope with a recorded escape was folded above), so only
+    // they need the cards of such referrers kept (arena_cards_p).
+    arena_cards_p = arena_flow_on_gc_start (full_gc_p);
+
     if (arena_left_in_place_p)
     {
         arena_count (arena_cnt_ephemeral_gcs_in_place, 1);
@@ -8195,13 +8296,22 @@ bool gc_heap::arena_rejuvenate_handles_p()
 void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
 {
     assert (arena_rejuvenate_handles_p());
-    int condemned_gen = settings.condemned_generation;
-    assert (condemned_gen < max_generation);
+    assert (settings.condemned_generation < max_generation);
+
+    uint64_t start_us = GetHighPrecisionTimeStamp();
+    if (arena_card_scan_p)
+    {
+        arena_card_scan (fn, relocating);
+        arena_count (arena_cnt_walk_micros, (int64_t)(GetHighPrecisionTimeStamp() - start_us));
+        return;
+    }
 
     size_t n_gen = 0;
     size_t cg_pointers_found = 0;
     size_t walked = 0;
 
+    size_t carded = 0;
+    size_t uncarded = 0;
     for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
     {
         if (arena->state != arena_active)
@@ -8238,6 +8348,75 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
 #ifdef MULTIPLE_HEAPS
             assert (heap_segment_heap (region) == this);
 #endif //MULTIPLE_HEAPS
+            if (!relocating)
+            {
+                if (arena_region_has_card_p (region))
+                {
+                    carded++;
+                }
+                else
+                {
+                    uncarded++;
+                }
+            }
+            walked += arena_walk_region (region, fn, relocating, n_gen, cg_pointers_found);
+        }
+    }
+
+    // Open flows: every region of this heap (a flow's regions are all of its heap).
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        if (flow->fstate != arena_flow_open)
+        {
+            continue;
+        }
+        for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
+        {
+            assert ((region->flags & (heap_segment_flags_arena | heap_segment_flags_arena_pending)) == heap_segment_flags_arena);
+#ifdef MULTIPLE_HEAPS
+            if (heap_segment_heap (region) != this)
+            {
+                continue;
+            }
+#endif //MULTIPLE_HEAPS
+            if (!relocating)
+            {
+                if (arena_region_has_card_p (region))
+                {
+                    carded++;
+                }
+                else
+                {
+                    uncarded++;
+                }
+            }
+            walked += arena_walk_region (region, fn, relocating, n_gen, cg_pointers_found);
+        }
+    }
+
+    dprintf (3, ("arena walk (%s): %zd bytes, %zd refs into condemned gens",
+        (relocating ? "relocate" : "mark"), walked, n_gen));
+
+    if (!relocating)
+    {
+        arena_count (arena_cnt_bytes_walked, (int64_t)walked);
+        arena_count (arena_cnt_card_bytes_walked, (int64_t)walked);
+        arena_count (arena_cnt_card_bytes_in_place, (int64_t)walked);
+        arena_count (arena_cnt_card_regions_skipped, (int64_t)uncarded);
+        arena_count (arena_cnt_card_regions_walked, (int64_t)carded);
+        arena_count (arena_cnt_walk_gcs, 1);
+    }
+    arena_count (arena_cnt_walk_micros, (int64_t)(GetHighPrecisionTimeStamp() - start_us));
+}
+
+// Visits every reference held by the objects of one arena region (see
+// arena_walk_objects). Returns the bytes walked.
+size_t gc_heap::arena_walk_region (heap_segment* region, card_fn fn, bool relocating, size_t& n_gen, size_t& cg_pointers_found)
+{
+    int condemned_gen = settings.condemned_generation;
+    size_t walked = 0;
+    {
+        {
             uint8_t* o = heap_segment_mem (region);
             uint8_t* end = heap_segment_allocated (region);
 
@@ -8271,13 +8450,7 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
         }
     }
 
-    dprintf (3, ("arena walk (%s): %zd bytes, %zd refs into condemned gens",
-        (relocating ? "relocate" : "mark"), walked, n_gen));
-
-    if (!relocating)
-    {
-        arena_count (arena_cnt_bytes_walked, (int64_t)walked);
-    }
+    return walked;
 }
 
 // Contract oracle (GCArenaVerifyClose).
@@ -8968,7 +9141,8 @@ size_t gc_heap::arena_open_used_bytes()
         return 0;
     }
 
-    size_t used = 0;
+    // Open flows, up to each region's allocated (approximate, like the rest).
+    size_t used = arena_in_place_bytes();
     for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
     {
         if (arena->state != arena_active)
@@ -9037,6 +9211,1763 @@ void gc_heap::arena_accumulate_committed_bytes (size_t& committed_bytes, size_t&
             accumulate_committed_bytes (arena->cached, committed_bytes, mark_array_committed_bytes);
         }
     }
+
+    // Flow arenas: the open ones' regions and the retired ones' (pending, or
+    // being decided by this GC), each counted by the heap that owns it.
+    for (int pass = 0; pass < 3; pass++)
+    {
+        arena_flow* flow = (pass == 0) ? arena_flow_list : nullptr;
+        arena_retired* r = (pass == 1) ? arena_pending_list : ((pass == 2) ? arena_deciding_list : nullptr);
+        while ((flow != nullptr) || (r != nullptr))
+        {
+            heap_segment* head = (flow != nullptr) ? flow->head : r->head;
+            for (heap_segment* region = head; region != nullptr; region = heap_segment_next (region))
+            {
+#ifdef MULTIPLE_HEAPS
+                if (heap_segment_heap (region) != this)
+                {
+                    continue;
+                }
+#endif //MULTIPLE_HEAPS
+                mark_array_committed_bytes += get_mark_array_size (region);
+                committed_bytes += (heap_segment_committed (region) - get_region_start (region));
+            }
+            if (flow != nullptr)
+            {
+                flow = flow->next;
+            }
+            else
+            {
+                r = r->next;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Card scan of the arenas left in place by an ephemeral GC (GCArenaCardScan,
+// off by default: arena_walk_objects, the full walk, is the mechanism until
+// the invariant below is established by the store catalogue).
+//
+// An open arena's regions are encoded gen2 in the region table, so a store of
+// a gen0 or gen1 reference into an arena object sets that slot's card like any
+// older-to-younger store (the arena barrier is the region barrier plus escape
+// recording; C++ stores and bulk copies set cards the same way or
+// unconditionally). The GC therefore finds an arena's references into the
+// condemned generations from its cards, as it does for gen2, instead of
+// walking every object.
+//
+// A region with no card set in [mem, allocated) is skipped. A region with a
+// card set is walked from heap_segment_mem (arena regions keep no bricks), and
+// only the slots on set cards are visited, through mark_through_cards_helper
+// with the arena counted as gen2. The scan never clears a card: a card on an
+// open arena's slot stays set until the region is released (clear_region_info
+// clears every card of a region returned to the free list) or folded (it is
+// then a gen0 region, whose cards no GC scans and the next GC re-derives).
+// Every slot that matters keeps its card for the relocate pass, which visits
+// the same slots with relocate_address.
+//
+// Bytes walked and regions skipped or walked are counted (82 to 85).
+bool gc_heap::arena_region_has_card_p (heap_segment* region)
+{
+    uint8_t* start = heap_segment_mem (region);
+    uint8_t* end = heap_segment_allocated (region);
+    if (end <= start)
+    {
+        return false;
+    }
+
+    size_t start_card = card_of (start);
+    size_t end_card = card_of (end - 1);
+    size_t start_word = card_word (start_card);
+    size_t end_word = card_word (end_card);
+    for (size_t w = start_word; w <= end_word; w++)
+    {
+        uint32_t bits = card_table[w];
+        if (w == start_word)
+        {
+            bits &= ~((1u << card_bit (start_card)) - 1u);
+        }
+        if (w == end_word)
+        {
+            unsigned b = card_bit (end_card);
+            if (b < 31)
+            {
+                bits &= ((1u << (b + 1)) - 1u);
+            }
+        }
+        if (bits != 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+size_t gc_heap::arena_card_scan_region (heap_segment* region, card_fn fn, bool relocating)
+{
+    int condemned_gen = settings.condemned_generation;
+    size_t n_gen = 0;
+    size_t cg_pointers_found = 0;
+    size_t walked = 0;
+    uint8_t* o = heap_segment_mem (region);
+    uint8_t* end = heap_segment_allocated (region);
+
+    while (o < end)
+    {
+        size_t s = size (o);
+        assert (s >= Align (min_obj_size));
+        uint8_t* next_o = o + Align (s);
+
+#ifdef COLLECTIBLE_CLASS
+        if (!relocating && header(o)->Collectible() && card_set_p (card_of (o)))
+        {
+            uint8_t* class_obj = get_class_object (o);
+            mark_through_cards_helper (&class_obj, n_gen, cg_pointers_found, fn,
+                                       0, 0, condemned_gen, max_generation CARD_MARKING_STEALING_ARG(__this));
+        }
+#endif //COLLECTIBLE_CLASS
+
+        if (contain_pointers (o))
+        {
+            go_through_object_nostart (method_table (o), o, s, poo,
+            {
+                if (card_set_p (card_of ((uint8_t*)poo)))
+                {
+                    mark_through_cards_helper (poo, n_gen, cg_pointers_found, fn,
+                                               0, 0, condemned_gen, max_generation CARD_MARKING_STEALING_ARG(__this));
+                }
+            });
+        }
+
+        walked += Align (s);
+        o = next_o;
+    }
+
+    return walked;
+}
+
+void gc_heap::arena_card_scan (card_fn fn, bool relocating)
+{
+    assert (arena_rejuvenate_handles_p());
+    assert (settings.condemned_generation < max_generation);
+
+    size_t walked = 0;
+    size_t in_place = 0;
+    size_t skipped = 0;
+    size_t scanned = 0;
+
+    // Synchronous scopes left in place, then open flows.
+    for (int pass = 0; pass < 2; pass++)
+    {
+        arena_state* arena = (pass == 0) ? arena_open_list : nullptr;
+        arena_flow* flow = (pass == 1) ? arena_flow_list : nullptr;
+        while ((arena != nullptr) || (flow != nullptr))
+        {
+            heap_segment* head = nullptr;
+            if (arena != nullptr)
+            {
+                head = (arena->state == arena_active) ? arena->head : nullptr;
+            }
+            else
+            {
+                head = (flow->fstate == arena_flow_open) ? flow->head : nullptr;
+            }
+
+            for (heap_segment* region = head; region != nullptr; region = heap_segment_next (region))
+            {
+                assert ((region->flags & heap_segment_flags_arena) != 0);
+                assert ((region->flags & heap_segment_flags_arena_pending) == 0);
+#ifdef MULTIPLE_HEAPS
+                // Each heap's GC thread scans the regions of its own heap, so
+                // every slot is visited once per phase.
+                if (heap_segment_heap (region) != this)
+                {
+                    continue;
+                }
+#endif //MULTIPLE_HEAPS
+                in_place += heap_segment_allocated (region) - heap_segment_mem (region);
+                if (!arena_region_has_card_p (region))
+                {
+                    skipped++;
+                    continue;
+                }
+                scanned++;
+                walked += arena_card_scan_region (region, fn, relocating);
+            }
+
+            if (arena != nullptr)
+            {
+                arena = arena->next_open;
+            }
+            else
+            {
+                flow = flow->next;
+            }
+        }
+    }
+
+    if (!relocating)
+    {
+        arena_count (arena_cnt_card_bytes_walked, (int64_t)walked);
+        arena_count (arena_cnt_card_bytes_in_place, (int64_t)in_place);
+        arena_count (arena_cnt_card_regions_skipped, (int64_t)skipped);
+        arena_count (arena_cnt_card_regions_walked, (int64_t)scanned);
+    }
+}
+
+// A reference into an arena region this GC leaves in place: the region reads
+// as gen2 but its objects become gen0 when it is folded or condemned, so the
+// referring slot keeps its card (mark_through_cards_helper, check_demotion_helper,
+// check_demotion_helper_sip). Only called for a child encoded gen2.
+bool gc_heap::arena_card_child_p (uint8_t* child)
+{
+    return arena_cards_p && is_in_heap_range (child) && arena_region_p (child);
+}
+
+// Widens [low, high) to cover the regions of retired flow arenas condemned by
+// this GC, and with pending_only false also every arena region left in place.
+void gc_heap::arena_extend_gc_range (uint8_t*& low, uint8_t*& high, bool pending_only)
+{
+    for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
+    {
+        for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
+        {
+            low = min (low, get_region_start (region));
+            high = max (high, heap_segment_reserved (region));
+        }
+    }
+
+    if (pending_only)
+    {
+        return;
+    }
+
+    for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
+    {
+        if (arena->state != arena_active)
+        {
+            continue;
+        }
+        for (heap_segment* region = arena->head; region != nullptr; region = heap_segment_next (region))
+        {
+            low = min (low, get_region_start (region));
+            high = max (high, heap_segment_reserved (region));
+        }
+    }
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
+        {
+            low = min (low, get_region_start (region));
+            high = max (high, heap_segment_reserved (region));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Flow arenas (GCArenaFlow). See arena_flow in gcpriv.h.
+
+static const uint32_t arena_flow_slot_bits = 20;
+static const uint32_t arena_flow_slot_mask = (1u << arena_flow_slot_bits) - 1u;
+static const uint32_t arena_flow_gen_mask = 0xFFFu;
+
+// Spin locks held only in cooperative mode for a bounded time, never across
+// anything that waits or can start a GC (see arena_enter_quarantine_lock): a
+// suspension waits for every holder and spinner, so a GC never finds one held.
+static void arena_spin_acquire (volatile int32_t* word)
+{
+    uint32_t spins = 0;
+    while (Interlocked::CompareExchange (word, (int32_t)1, (int32_t)0) != 0)
+    {
+        if ((++spins % 64) == 0)
+        {
+            GCToOSInterface::YieldThread (0);
+        }
+        else
+        {
+            YieldProcessor();
+        }
+    }
+}
+
+static void arena_spin_release (volatile int32_t* word)
+{
+    assert (*word == 1);
+    VolatileStore (word, (int32_t)0);
+}
+
+void gc_heap::arena_flow_lock (arena_flow* flow)
+{
+    arena_spin_acquire (&flow->lock);
+}
+
+void gc_heap::arena_flow_unlock (arena_flow* flow)
+{
+    arena_spin_release (&flow->lock);
+}
+
+void gc_heap::arena_flow_global_lock()
+{
+    arena_spin_acquire ((volatile int32_t*)&arena_flow_global_lock_word);
+}
+
+void gc_heap::arena_flow_global_unlock()
+{
+    arena_spin_release ((volatile int32_t*)&arena_flow_global_lock_word);
+}
+
+// The thread's arena state, created (and registered on arena_open_list) at
+// its first use. On the owning thread in cooperative mode.
+arena_state* gc_heap::arena_state_for (alloc_context* acontext)
+{
+    arena_state* arena = arena_of (acontext);
+    if (arena != nullptr)
+    {
+        return arena;
+    }
+
+    arena = new (nothrow) arena_state();
+    if (arena == nullptr)
+    {
+        return nullptr;
+    }
+    arena->owner = acontext;
+    arena->os_thread = GCToOSInterface::GetCurrentThreadIdForLogging();
+#ifdef MULTIPLE_HEAPS
+    // Before the state is on the list, where a GC can see it.
+    arena->heap = arena_heap_for_enter (acontext);
+#endif //MULTIPLE_HEAPS
+
+    // Registered once, for the life of the thread's allocation context.
+    arena_enter_list_lock();
+    arena->prev_open = nullptr;
+    arena->next_open = arena_open_list;
+    if (arena_open_list != nullptr)
+    {
+        arena_open_list->prev_open = arena;
+    }
+    arena_open_list = arena;
+    arena_leave_list_lock();
+
+#ifdef MULTIPLE_HEAPS
+    // The alloc heap moves into the state (see arena_state::alloc_heap).
+    arena->alloc_heap = acontext->gc_reserved_1;
+    acontext->gc_reserved_1 = (void*)((uintptr_t)arena | 1);
+#else
+    acontext->gc_reserved_1 = arena;
+#endif //MULTIPLE_HEAPS
+    return arena;
+}
+
+// The flow a token names, or null. The caller re-checks the token under the
+// flow's lock: flow structures are never freed, but a freed one can be reused
+// with a new token at any time.
+arena_flow* gc_heap::arena_flow_lookup (uint32_t token)
+{
+    uint32_t slot = token & arena_flow_slot_mask;
+    if ((slot == 0) || (arena_flow_table == nullptr) || (slot > VolatileLoad (&arena_flow_slots_used)))
+    {
+        return nullptr;
+    }
+    arena_flow* flow = VolatileLoad (&arena_flow_table[slot - 1]);
+    if ((flow == nullptr) || (VolatileLoad (&flow->token) != token))
+    {
+        return nullptr;
+    }
+    return flow;
+}
+
+arena_retired* gc_heap::arena_retired_new()
+{
+    arena_flow_global_lock();
+    arena_retired* r = arena_retired_pool;
+    if (r != nullptr)
+    {
+        arena_retired_pool = r->next;
+    }
+    arena_flow_global_unlock();
+    if (r == nullptr)
+    {
+        r = new (nothrow) arena_retired();
+    }
+    if (r != nullptr)
+    {
+        r->head = nullptr;
+        r->next = nullptr;
+        r->bytes = 0;
+        r->reason = arena_retire_close;
+    }
+    return r;
+}
+
+// On the calling thread in cooperative mode. Returns the new flow's token, or
+// 0 when flow arenas are off (or need the escape barrier, which is missing),
+// or no flow can be created. Does not attach: the EE installs the
+// ExecutionContext that carries the token and attaches through
+// arena_flow_switch.
+uint32_t gc_heap::arena_flow_begin (alloc_context* acontext)
+{
+    if (!arena_flow_enabled_p || !arena_safe_reset_covered_p || (acontext == nullptr) ||
+        (arena_flow_table == nullptr) || (settings.pause_mode == pause_no_gc)
+#ifdef BACKGROUND_GC
+        || gc_can_use_concurrent
+#endif //BACKGROUND_GC
+        )
+    {
+        return 0;
+    }
+
+    // The opening thread's arena state, so that attaching needs no lock that
+    // can wait (arena_flow_switch is an FCall).
+    if (arena_state_for (acontext) == nullptr)
+    {
+        return 0;
+    }
+
+    arena_flow_global_lock();
+    arena_flow* flow = arena_flow_free_list;
+    if (flow != nullptr)
+    {
+        arena_flow_free_list = flow->next_free;
+    }
+    bool need_record_p = (arena_retired_pool == nullptr);
+    arena_flow_global_unlock();
+
+    // Keep a spare record so a close rarely calls the allocator.
+    if (need_record_p)
+    {
+        arena_retired* r = new (nothrow) arena_retired();
+        if (r != nullptr)
+        {
+            arena_flow_global_lock();
+            r->next = arena_retired_pool;
+            arena_retired_pool = r;
+            arena_flow_global_unlock();
+        }
+    }
+
+    if (flow == nullptr)
+    {
+        arena_flow* fresh = new (nothrow) arena_flow();
+        if (fresh == nullptr)
+        {
+            return 0;
+        }
+        memset ((void*)fresh, 0, sizeof (arena_flow));
+        arena_flow_global_lock();
+        if (arena_flow_slots_used >= arena_flow_max_slots)
+        {
+            arena_flow_global_unlock();
+            delete fresh;
+            return 0;
+        }
+        uint32_t slot = arena_flow_slots_used;
+        fresh->token = slot + 1;
+        fresh->fstate = arena_flow_free;
+        VolatileStore (&arena_flow_table[slot], fresh);
+        VolatileStore (&arena_flow_slots_used, slot + 1);
+        arena_flow_global_unlock();
+        flow = fresh;
+    }
+
+    // Free, so nothing attaches before it is open.
+    assert (flow->fstate == arena_flow_free);
+    flow->attached = 0;
+    flow->parked_gcs = 0;
+    flow->head = nullptr;
+    flow->tail = nullptr;
+    flow->bytes = 0;
+    flow->block_ptr = nullptr;
+    flow->block_limit = nullptr;
+    flow->opener = acontext;
+    flow->single_thread = true;
+    flow->next_free = nullptr;
+#ifdef MULTIPLE_HEAPS
+    flow->heap = arena_heap_for_enter (acontext);
+#endif //MULTIPLE_HEAPS
+
+    arena_flow_global_lock();
+    flow->prev = nullptr;
+    flow->next = arena_flow_list;
+    if (arena_flow_list != nullptr)
+    {
+        arena_flow_list->prev = flow;
+    }
+    arena_flow_list = flow;
+    Interlocked::Increment (&arena_flow_busy);
+    VolatileStore (&flow->fstate, (uint8_t)arena_flow_open);
+    arena_flow_global_unlock();
+
+    arena_count (arena_cnt_flows_begun, 1);
+    return flow->token;
+}
+
+// A closed flow with no thread attached: its slot gets a new generation (so
+// every stale token stops matching) and the structure goes on the free list.
+void gc_heap::arena_flow_free (arena_flow* flow)
+{
+    assert (flow->fstate == arena_flow_closed);
+    assert (flow->attached == 0);
+    assert (flow->head == nullptr);
+    assert (flow->block_ptr == nullptr);
+
+    arena_flow_global_lock();
+    if (flow->prev != nullptr)
+    {
+        flow->prev->next = flow->next;
+    }
+    else
+    {
+        assert (arena_flow_list == flow);
+        arena_flow_list = flow->next;
+    }
+    if (flow->next != nullptr)
+    {
+        flow->next->prev = flow->prev;
+    }
+    flow->next = nullptr;
+    flow->prev = nullptr;
+    uint32_t gen = ((flow->token >> arena_flow_slot_bits) + 1) & arena_flow_gen_mask;
+    VolatileStore (&flow->token, (gen << arena_flow_slot_bits) | (flow->token & arena_flow_slot_mask));
+    flow->fstate = arena_flow_free;
+    flow->next_free = arena_flow_free_list;
+    arena_flow_free_list = flow;
+    arena_flow_global_unlock();
+    Interlocked::Decrement (&arena_flow_busy);
+}
+
+// Retires a context's or the flow's block: its unused part becomes a free
+// object, or is given back to the region if it is the last block handed out
+// there (arena_trim_quantum). The caller holds the flow's lock, or the EE is
+// suspended.
+void gc_heap::arena_flow_trim_block (uint8_t* point, uint8_t* limit)
+{
+#ifdef MULTIPLE_HEAPS
+    heap_segment_heap (region_of (point))->arena_trim_quantum (point, limit);
+#else
+    arena_trim_quantum (point, limit);
+#endif //MULTIPLE_HEAPS
+}
+
+// Retires the flow's current arena: its regions join arena_pending_list (the
+// next GC decides them from its marking) and the flow has no arena until its
+// next allocation. The flow's lock is held. Threads still attached may keep
+// allocating in their blocks of the retired regions; the next GC retires their
+// contexts before it condemns the regions.
+void gc_heap::arena_flow_retire_arena (arena_flow* flow, uint8_t reason)
+{
+    heap_segment* head = flow->head;
+    flow->head = nullptr;
+    flow->tail = nullptr;
+    flow->bytes = 0;
+    if (head == nullptr)
+    {
+        return;
+    }
+
+    size_t bytes = 0;
+    heap_segment* last = head;
+    for (heap_segment* region = head; region != nullptr; region = heap_segment_next (region))
+    {
+        assert ((region->flags & heap_segment_flags_arena) != 0);
+        region->flags |= heap_segment_flags_arena_pending;
+        bytes += heap_segment_allocated (region) - heap_segment_mem (region);
+        last = region;
+    }
+
+    arena_retired* r = arena_retired_new();
+    arena_flow_global_lock();
+    if (r == nullptr)
+    {
+        // Out of memory for a record: the regions join an existing one (only
+        // the per-arena counts lose precision). There always is one, because
+        // the GC returns records to the pool and begin keeps a spare.
+        r = arena_pending_list;
+        if (r == nullptr)
+        {
+            r = arena_retired_pool;
+            if (r == nullptr)
+            {
+                arena_flow_global_unlock();
+                // No record anywhere: the arena stays the flow's (it is
+                // walked as an open arena and decided when the flow closes).
+                for (heap_segment* region = head; region != nullptr; region = heap_segment_next (region))
+                {
+                    region->flags &= ~heap_segment_flags_arena_pending;
+                }
+                flow->head = head;
+                flow->tail = last;
+                flow->bytes = bytes;
+                return;
+            }
+            arena_retired_pool = r->next;
+            r->head = nullptr;
+            r->bytes = 0;
+            r->reason = reason;
+            r->next = arena_pending_list;
+            arena_pending_list = r;
+            Interlocked::Increment (&arena_flow_busy);
+        }
+        heap_segment_next (last) = r->head;
+        r->head = head;
+        r->bytes += bytes;
+    }
+    else
+    {
+        r->head = head;
+        r->bytes = bytes;
+        r->reason = reason;
+        r->next = arena_pending_list;
+        arena_pending_list = r;
+        Interlocked::Increment (&arena_flow_busy);
+    }
+    arena_pending_bytes += (int64_t)bytes;
+    arena_flow_global_unlock();
+}
+
+// Attaches the thread (its sync scope closed) to the flow of token. The
+// thread's gen0 quantum is parked in the arena state; the context gets the
+// flow's travelling block when no other thread is attached, and nothing
+// otherwise (its first allocation takes a fresh block on the slow path).
+bool gc_heap::arena_flow_attach (arena_state* arena, alloc_context* acontext, arena_flow* flow, uint32_t token)
+{
+    assert (arena->flow == nullptr);
+    assert (arena->state == arena_closed);
+    assert (!arena->diverting);
+
+    arena_flow_lock (flow);
+    if ((flow->token != token) || (flow->fstate != arena_flow_open))
+    {
+        arena_flow_unlock (flow);
+        return false;
+    }
+
+    arena->saved_alloc_ptr = acontext->alloc_ptr;
+    arena->saved_alloc_limit = acontext->alloc_limit;
+    acontext->alloc_ptr = 0;
+    acontext->alloc_limit = 0;
+
+    bool fanout_p = (flow->attached != 0);
+    if (!fanout_p && (flow->block_ptr != nullptr))
+    {
+        acontext->alloc_ptr = flow->block_ptr;
+        acontext->alloc_limit = flow->block_limit;
+        acontext->alloc_bytes += (flow->block_limit - flow->block_ptr);
+        flow->block_ptr = nullptr;
+        flow->block_limit = nullptr;
+    }
+    if (flow->opener != acontext)
+    {
+        flow->single_thread = false;
+    }
+    flow->attached++;
+    flow->parked_gcs = 0;
+    arena->flow = flow;
+    arena_flow_unlock (flow);
+
+    arena_count (arena_cnt_flow_attaches, 1);
+    if (fanout_p)
+    {
+        arena_count (arena_cnt_flow_fanout_attaches, 1);
+    }
+    return true;
+}
+
+// Detaches the thread from its flow: the context's block becomes the flow's
+// travelling block (if the flow is open, has none, and the block is in its
+// current arena), or is retired; the thread's gen0 quantum comes back.
+void gc_heap::arena_flow_detach (arena_state* arena, alloc_context* acontext)
+{
+    arena_flow* flow = arena->flow;
+    assert (flow != nullptr);
+    assert (!arena->diverting);
+
+    arena_flow_lock (flow);
+    uint8_t* point = acontext->alloc_ptr;
+    if (point != 0)
+    {
+        uint8_t* limit = acontext->alloc_limit;
+        size_t unused = (size_t)(limit - point);
+        acontext->alloc_bytes -= unused;
+        if ((flow->fstate == arena_flow_open) && (flow->block_ptr == nullptr) &&
+            ((region_of (point)->flags & heap_segment_flags_arena_pending) == 0))
+        {
+            flow->block_ptr = point;
+            flow->block_limit = limit;
+        }
+        else
+        {
+            arena_flow_trim_block (point, limit);
+            Interlocked::ExchangeAdd64 (&arena_unlocked_alloc_bytes, -(int64_t)unused);
+        }
+    }
+
+    acontext->alloc_ptr = arena->saved_alloc_ptr;
+    acontext->alloc_limit = arena->saved_alloc_limit;
+    arena->saved_alloc_ptr = 0;
+    arena->saved_alloc_limit = 0;
+    arena->flow = nullptr;
+
+    assert (flow->attached > 0);
+    flow->attached--;
+    bool free_p = ((flow->fstate == arena_flow_closed) && (flow->attached == 0));
+    arena_flow_unlock (flow);
+
+    if (free_p)
+    {
+        arena_flow_free (flow);
+    }
+    arena_count (arena_cnt_flow_detaches, 1);
+}
+
+// On the calling thread in cooperative mode (an FCall; never starts a GC and
+// takes only spin locks held in cooperative mode). A thread with no arena
+// state yet needs the list lock (which may wait) to get one: without
+// may_create that returns -1.
+int gc_heap::arena_flow_switch (alloc_context* acontext, uint32_t token, bool may_create)
+{
+    if (acontext == nullptr)
+    {
+        return 0;
+    }
+
+    arena_state* arena = arena_of (acontext);
+    if ((arena != nullptr) && (arena->flow != nullptr))
+    {
+        // The flow cannot be freed while this thread is attached.
+        if ((token != 0) && (arena->flow->token == token) && (arena->flow->fstate == arena_flow_open))
+        {
+            return 1;
+        }
+        arena_flow_detach (arena, acontext);
+    }
+
+    if ((token == 0) || !arena_flow_enabled_p)
+    {
+        return 0;
+    }
+
+    arena_flow* flow = arena_flow_lookup (token);
+    if (flow == nullptr)
+    {
+        return 0;
+    }
+
+    if (arena == nullptr)
+    {
+        if (!may_create)
+        {
+            return -1;
+        }
+        arena = arena_state_for (acontext);
+        if (arena == nullptr)
+        {
+            return 0;
+        }
+    }
+
+    // A synchronous scope open on this thread (or a diverted allocation)
+    // keeps the thread where it is; it allocates in that scope. 2 asks the
+    // EE to try again at the thread's next install.
+    if ((arena->state != arena_closed) || arena->diverting)
+    {
+        return 2;
+    }
+
+    return arena_flow_attach (arena, acontext, flow, token) ? 1 : 0;
+}
+
+// The synchronous fast path at close: the EE's close check needs the ranges
+// of every object of the flow's arena. Only when the flow was only ever
+// attached by this thread, this thread is its only attached thread, no escape
+// was recorded from its regions and nothing was retired from it (one arena).
+size_t gc_heap::arena_flow_close_ranges (alloc_context* acontext, uint32_t token, uint8_t** ranges, size_t max_ranges)
+{
+    arena_state* arena = arena_of (acontext);
+    if ((arena == nullptr) || (arena->flow == nullptr) || (arena->flow->token != token))
+    {
+        return 0;
+    }
+    arena_flow* flow = arena->flow;
+    if (!flow->single_thread || (flow->attached != 1) || (flow->fstate != arena_flow_open) ||
+        (flow->opener != acontext) || (flow->head == nullptr) || (flow->block_ptr != nullptr))
+    {
+        return 0;
+    }
+
+    for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
+    {
+        if (arena_escape_byte (region) > GC_ARENA_ESC_CLEAN)
+        {
+            return 0;
+        }
+    }
+
+    uint8_t* point = acontext->alloc_ptr;
+    size_t count = 0;
+    for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
+    {
+        uint8_t* start = heap_segment_mem (region);
+        uint8_t* end = heap_segment_allocated (region);
+        if ((point != nullptr) && (point >= start) && (point <= end))
+        {
+            end = point;
+        }
+        if (end <= start)
+        {
+            continue;
+        }
+        if (count < max_ranges)
+        {
+            ranges[2 * count] = start;
+            ranges[2 * count + 1] = end;
+        }
+        count++;
+    }
+    return count;
+}
+
+// The synchronous fast path: the EE's check of this (only) thread's roots
+// found nothing and no escape was recorded, so nothing refers into the
+// arena (the argument of a synchronous scope's safe reset). Its regions are
+// released at once. more_space_lock_soh of the flow's heap is held, then the
+// flow's lock; this thread was attached alone and has detached.
+void gc_heap::arena_flow_reset_fast (arena_flow* flow)
+{
+    heap_segment* region = flow->head;
+    flow->head = nullptr;
+    flow->tail = nullptr;
+    flow->bytes = 0;
+
+    size_t reclaimed = 0;
+    while (region != nullptr)
+    {
+        heap_segment* next_region = heap_segment_next (region);
+        assert (arena_escape_byte (region) == GC_ARENA_ESC_CLEAN);
+        reclaimed += heap_segment_allocated (region) - heap_segment_mem (region);
+#ifdef MULTIPLE_HEAPS
+        gc_heap* hp = heap_segment_heap (region);
+        assert (hp == flow->heap);
+#else
+        gc_heap* hp = pGenGCHeap;
+#endif //MULTIPLE_HEAPS
+        if (arena_poison_mode != 0)
+        {
+            hp->arena_quarantine_region (nullptr, region, heap_segment_allocated (region));
+        }
+        else
+        {
+            hp->arena_release_region (region);
+        }
+        region = next_region;
+    }
+
+    if ((arena_reset_gc_budget != 0) && (reclaimed != 0))
+    {
+        Interlocked::ExchangeAdd64 (&arena_reset_bytes_since_gc, (int64_t)reclaimed);
+    }
+    arena_count (arena_cnt_flow_fast_closes, 1);
+    arena_count (arena_cnt_bytes_reclaimed_close, (int64_t)reclaimed);
+}
+
+// On the calling thread in cooperative mode. Closes the flow of token: the
+// calling thread detaches if it is attached to it, the flow's arena is
+// retired for the next GC (or reset at once on the synchronous fast path),
+// and the flow structure is freed once no thread is attached. Returns 1 if
+// the flow was open.
+int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t flags)
+{
+    arena_flow* flow = arena_flow_lookup (token);
+    if (flow == nullptr)
+    {
+        return 0;
+    }
+
+    arena_state* arena = arena_of (acontext);
+    bool attached_here_p = ((arena != nullptr) && (arena->flow == flow));
+    bool fast_p = attached_here_p && ((flags & GC_ARENA_CLOSE_CHECKED) != 0) && ((flags & GC_ARENA_CLOSE_FOLD) == 0);
+
+    if (fast_p)
+    {
+        // more_space_lock_soh first: a flow's lock is never held while
+        // waiting for it. A GC while this thread waits leaves the check's
+        // outcome standing (this thread's roots and the arena's objects stay
+        // where they are; a blocking gen2 GC folds the arena, and there is
+        // then nothing to reset).
+#ifdef MULTIPLE_HEAPS
+        gc_heap* hp = nullptr;
+        while (true)
+        {
+            hp = flow->heap;
+            if (hp->enter_spin_lock_msl (&hp->more_space_lock_soh) != msl_entered)
+            {
+                continue;
+            }
+            if (flow->heap == hp)
+            {
+                break;
+            }
+            leave_spin_lock (&hp->more_space_lock_soh);
+        }
+#else
+        enter_spin_lock_msl (&more_space_lock_soh);
+#endif //MULTIPLE_HEAPS
+        arena_flow_lock (flow);
+        // Re-check what the ranges were computed under: this thread alone,
+        // nothing escaped since (it was the only thread running), still open.
+        fast_p = (arena->flow == flow) && (flow->token == token) && (flow->fstate == arena_flow_open) &&
+                 flow->single_thread && (flow->attached == 1) && (flow->block_ptr == nullptr);
+        if (fast_p)
+        {
+            for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
+            {
+                if (arena_escape_byte (region) > GC_ARENA_ESC_CLEAN)
+                {
+                    fast_p = false;
+                    break;
+                }
+            }
+        }
+        if (fast_p)
+        {
+            // Retire the context's block (its region is about to be released)
+            // and give the thread its gen0 quantum back.
+            uint8_t* point = acontext->alloc_ptr;
+            if (point != 0)
+            {
+                size_t unused = (size_t)(acontext->alloc_limit - point);
+                acontext->alloc_bytes -= unused;
+                arena_flow_trim_block (point, acontext->alloc_limit);
+                Interlocked::ExchangeAdd64 (&arena_unlocked_alloc_bytes, -(int64_t)unused);
+            }
+            acontext->alloc_ptr = arena->saved_alloc_ptr;
+            acontext->alloc_limit = arena->saved_alloc_limit;
+            arena->saved_alloc_ptr = 0;
+            arena->saved_alloc_limit = 0;
+            arena->flow = nullptr;
+            flow->attached--;
+            flow->fstate = arena_flow_closed;
+            arena_flow_reset_fast (flow);
+        }
+        arena_flow_unlock (flow);
+#ifdef MULTIPLE_HEAPS
+        leave_spin_lock (&hp->more_space_lock_soh);
+#else
+        leave_spin_lock (&more_space_lock_soh);
+#endif //MULTIPLE_HEAPS
+        if (fast_p)
+        {
+            arena_flow_free (flow);
+            arena_count (arena_cnt_flow_detaches, 1);
+            arena_count (arena_cnt_flows_closed, 1);
+            return 1;
+        }
+    }
+
+    if (attached_here_p)
+    {
+        arena_flow_detach (arena, acontext);
+    }
+
+    arena_flow_lock (flow);
+    if ((flow->token != token) || (flow->fstate != arena_flow_open))
+    {
+        arena_flow_unlock (flow);
+        return 0;
+    }
+    flow->fstate = arena_flow_closed;
+    if (flow->block_ptr != nullptr)
+    {
+        size_t unused = (size_t)(flow->block_limit - flow->block_ptr);
+        arena_flow_trim_block (flow->block_ptr, flow->block_limit);
+        Interlocked::ExchangeAdd64 (&arena_unlocked_alloc_bytes, -(int64_t)unused);
+        flow->block_ptr = nullptr;
+        flow->block_limit = nullptr;
+    }
+    if (flow->attached > 0)
+    {
+        arena_count (arena_cnt_flow_close_attached, 1);
+    }
+    arena_flow_retire_arena (flow, arena_retire_close);
+    bool free_p = (flow->attached == 0);
+    arena_flow_unlock (flow);
+
+    if (free_p)
+    {
+        arena_flow_free (flow);
+    }
+    arena_count (arena_cnt_flows_closed, 1);
+
+    arena_flow_pace_pending();
+    return 1;
+}
+
+// The bytes of retired arenas since the last GC that start a GC: the
+// configured budget, or the gen0 budget the last GC set (all heaps), so that
+// flows are paced like the gen0 allocation they replace.
+size_t gc_heap::arena_flow_pending_budget()
+{
+    if (arena_flow_pending_budget_config != 0)
+    {
+        return arena_flow_pending_budget_config;
+    }
+
+    size_t budget = 0;
+#ifdef MULTIPLE_HEAPS
+    for (int i = 0; i < n_heaps; i++)
+    {
+        budget += dd_desired_allocation (g_heaps[i]->dynamic_data_of (0));
+    }
+#else
+    budget = dd_desired_allocation (dynamic_data_of (0));
+#endif //MULTIPLE_HEAPS
+    return max (budget, (size_t)(6 * 1024 * 1024));
+}
+
+// After a close, in cooperative mode, holding no lock: starts a gen0 GC when
+// the retired bytes since the last GC reached the pending budget.
+void gc_heap::arena_flow_pace_pending()
+{
+    if (settings.pause_mode == pause_no_gc)
+    {
+        return;
+    }
+    size_t budget = arena_flow_pending_budget();
+    if (VolatileLoadWithoutBarrier (&arena_pending_bytes) < (int64_t)budget)
+    {
+        return;
+    }
+
+#ifdef MULTIPLE_HEAPS
+    if (g_heaps[0]->arena_trigger_gen0())
+    {
+        arena_count (arena_cnt_flow_gcs_budget, 1);
+    }
+#else
+    enter_spin_lock_msl (&more_space_lock_soh);
+    if ((VolatileLoadWithoutBarrier (&arena_pending_bytes) >= (int64_t)budget) && arena_trigger_gen0())
+    {
+        arena_count (arena_cnt_flow_gcs_budget, 1);
+    }
+    leave_spin_lock (&more_space_lock_soh);
+#endif //MULTIPLE_HEAPS
+}
+
+// A free region for the flow's current arena (more_space_lock_soh of the
+// flow's heap is held, and the flow's lock). Encoded gen2, on no list, bricks
+// at -1 (arena allocation keeps none), escape byte clean.
+heap_segment* gc_heap::arena_flow_new_region (arena_flow* flow)
+{
+#ifdef MULTIPLE_HEAPS
+    assert (flow->heap == this);
+#endif //MULTIPLE_HEAPS
+    heap_segment* region = get_free_region (max_generation);
+    if (region == nullptr)
+    {
+        return nullptr;
+    }
+
+    assert (heap_segment_gen_num (region) == max_generation);
+    assert ((size_t)(heap_segment_reserved (region) - get_region_start (region)) ==
+            ((size_t)1 << min_segment_size_shr));
+    region->flags |= heap_segment_flags_arena;
+    region->flags &= ~(heap_segment_flags_arena_pending | heap_segment_flags_arena_release);
+    heap_segment_next (region) = nullptr;
+    arena_set_escape_byte (region, GC_ARENA_ESC_CLEAN);
+
+    size_t end_brick = brick_of (heap_segment_reserved (region) - 1);
+    for (size_t b = brick_of (heap_segment_mem (region)); b <= end_brick; b++)
+    {
+        set_brick (b, -1);
+    }
+
+    if (flow->tail != nullptr)
+    {
+        heap_segment_next (flow->tail) = region;
+    }
+    else
+    {
+        flow->head = region;
+    }
+    flow->tail = region;
+
+    arena_count (arena_cnt_regions_acquired, 1);
+    return region;
+}
+
+// Serves a gen0 allocation of a thread attached to a flow from the flow's
+// arena. more_space_lock_soh of the flow's heap is held on entry. Returns true
+// when the context has a block and the lock was released (by
+// adjust_limit_clr). Returns false, with the lock still held, when the thread
+// left the flow (it closed meanwhile, or no region could be had): the context
+// then holds the thread's gen0 quantum and the caller goes on with the gen0
+// path. Flow allocation is not charged to the gen0 budget.
+bool gc_heap::arena_flow_try_allocate (arena_state* arena, alloc_context* acontext, size_t size,
+                                       uint32_t flags, int align_const)
+{
+    arena_flow* flow = arena->flow;
+    size_t pad = Align (min_obj_size, align_const);
+    size_t padded_size = size + pad;
+    size_t quantum = min (max (allocation_quantum, arena_quantum), arena_context_cap());
+
+    arena_flow_lock (flow);
+
+    // The context's block is too small for this object.
+    if (acontext->alloc_ptr != 0)
+    {
+        uint8_t* point = acontext->alloc_ptr;
+        size_t unused = (size_t)(acontext->alloc_limit - point);
+        arena_flow_trim_block (point, acontext->alloc_limit);
+        acontext->alloc_bytes -= unused;
+        Interlocked::ExchangeAdd64 (&arena_unlocked_alloc_bytes, -(int64_t)unused);
+        acontext->alloc_ptr = 0;
+        acontext->alloc_limit = 0;
+    }
+
+    if ((flow->fstate == arena_flow_open) && (settings.pause_mode != pause_no_gc))
+    {
+        heap_segment* region = flow->tail;
+        bool fresh_p = false;
+        while (true)
+        {
+            if (region != nullptr)
+            {
+                uint8_t* allocated = heap_segment_allocated (region);
+                uint8_t* end = heap_segment_reserved (region) - pad;
+                if ((allocated <= end) && ((size_t)(end - allocated) >= padded_size))
+                {
+                    size_t desired = (flags & GC_ALLOC_ZEROING_OPTIONAL) ? padded_size : max (padded_size, quantum);
+                    size_t limit = min (desired, (size_t)(end - allocated));
+                    if (!grow_heap_segment (region, allocated + limit))
+                    {
+                        break;
+                    }
+                    // No context may hold a large object (see arena_context_cap).
+                    assert ((limit - pad) < loh_size_threshold);
+                    heap_segment_allocated (region) = allocated + limit;
+                    flow->bytes += limit;
+                    arena_flow_unlock (flow);
+                    arena_count (arena_cnt_bytes_allocated, (int64_t)limit);
+
+                    // Clears the memory, hands [allocated, allocated + limit)
+                    // to the context and releases more_space_lock_soh.
+                    adjust_limit_clr (allocated, limit, size, acontext, flags, region, align_const, 0);
+                    return true;
+                }
+                if (fresh_p)
+                {
+                    break;
+                }
+            }
+
+            // GCArenaFlowMaxSize: the arena is full; it is retired and the
+            // flow continues in a further arena.
+            if ((flow->head != nullptr) && ((flow->bytes + padded_size + quantum) > arena_flow_max_size))
+            {
+                arena_flow_retire_arena (flow, arena_retire_size_cap);
+                arena_count (arena_cnt_flow_further_arenas, 1);
+            }
+            region = arena_flow_new_region (flow);
+            if (region == nullptr)
+            {
+                break;
+            }
+            fresh_p = true;
+        }
+    }
+
+    // The thread leaves the flow and allocates in gen0 from here on (the EE
+    // learns it at its next switch).
+    acontext->alloc_ptr = arena->saved_alloc_ptr;
+    acontext->alloc_limit = arena->saved_alloc_limit;
+    arena->saved_alloc_ptr = 0;
+    arena->saved_alloc_limit = 0;
+    arena->flow = nullptr;
+    assert (flow->attached > 0);
+    flow->attached--;
+    bool free_p = ((flow->fstate == arena_flow_closed) && (flow->attached == 0));
+    arena_flow_unlock (flow);
+    if (free_p)
+    {
+        arena_flow_free (flow);
+    }
+    arena_count (arena_cnt_flow_detaches, 1);
+    return false;
+}
+
+// The travelling blocks of the flows (blocks in no context), fixed like
+// thread contexts (fix_allocation_contexts, repair_allocation_contexts), each
+// on the heap of its region. op: 0 = make parseable (a fix not for a GC),
+// 1 = retire (a fix for a GC), 2 = undo 0 (repair), 3 = retire (repair
+// without repairing).
+void gc_heap::arena_flow_fix_blocks (int op)
+{
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        uint8_t* point = flow->block_ptr;
+        if (point == nullptr)
+        {
+            continue;
+        }
+#ifdef MULTIPLE_HEAPS
+        if (heap_of (point) != this)
+        {
+            continue;
+        }
+#endif //MULTIPLE_HEAPS
+        uint8_t* limit = flow->block_limit;
+        switch (op)
+        {
+        case 0:
+            make_unused_array (point, (size_t)(limit + Align (min_obj_size) - point));
+            break;
+        case 2:
+            memclr (point - plug_skew, (size_t)(limit - point) + Align (min_obj_size));
+            break;
+        default:
+            arena_trim_quantum (point, limit);
+            Interlocked::ExchangeAdd64 (&arena_unlocked_alloc_bytes, -(int64_t)(limit - point));
+            flow->block_ptr = nullptr;
+            flow->block_limit = nullptr;
+            break;
+        }
+    }
+}
+
+// Folds one arena region into this heap's gen0 (see arena_fold). The EE is
+// suspended (a GC) or more_space_lock_soh is held.
+void gc_heap::arena_fold_one (heap_segment* region)
+{
+    generation* gen0 = generation_of (0);
+    assert ((region->flags & heap_segment_flags_arena) != 0);
+    assert (heap_segment_mem (region) <= heap_segment_allocated (region));
+#ifdef MULTIPLE_HEAPS
+    assert (heap_segment_heap (region) == this);
+#endif //MULTIPLE_HEAPS
+
+    set_region_gen_num (region, 0);
+    heap_segment_plan_gen_num (region) = 0;
+    VOLATILE_MEMORY_BARRIER();
+    region->flags &= ~(heap_segment_flags_arena | heap_segment_flags_arena_pending |
+                       heap_segment_flags_arena_release | heap_segment_flags_demoted);
+    if (arena_safe_p)
+    {
+        arena_count_escape (region);
+        arena_set_escape_byte (region, GC_ARENA_ESC_NONE);
+    }
+
+    heap_segment* prev_region = generation_tail_ro_region (gen0);
+    if (prev_region != nullptr)
+    {
+        heap_segment_next (region) = heap_segment_next (prev_region);
+        heap_segment_next (prev_region) = region;
+    }
+    else
+    {
+        heap_segment_next (region) = generation_start_segment (gen0);
+        generation_start_segment (gen0) = region;
+    }
+    assert (heap_segment_next (region) != nullptr);
+}
+
+// Folds an open flow's current arena into gen0 at GC start (EE suspended,
+// contexts fixed). The flow stays open; its next allocation takes a new arena.
+size_t gc_heap::arena_flow_fold_open (arena_flow* flow)
+{
+    size_t folded = 0;
+    heap_segment* region = flow->head;
+    while (region != nullptr)
+    {
+        heap_segment* next_region = heap_segment_next (region);
+#ifdef MULTIPLE_HEAPS
+        heap_segment_heap (region)->arena_fold_one (region);
+#else
+        arena_fold_one (region);
+#endif //MULTIPLE_HEAPS
+        folded++;
+        region = next_region;
+    }
+    flow->head = nullptr;
+    flow->tail = nullptr;
+    flow->bytes = 0;
+    flow->parked_gcs = 0;
+    arena_count (arena_cnt_regions_folded_gc, (int64_t)folded);
+    return folded;
+}
+
+// Called from arena_on_gc_start (EE suspended, one thread, contexts and
+// travelling blocks retired, condemned generation final).
+bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
+{
+    // Retired arenas: condemned as gen0 for this GC's marking.
+    arena_pending_condemned_p = false;
+    arena_deciding_list = arena_pending_list;
+    arena_pending_list = nullptr;
+    arena_pending_bytes = 0;
+    size_t pending = 0;
+    for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
+    {
+        for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
+        {
+            assert ((region->flags & (heap_segment_flags_arena | heap_segment_flags_arena_pending)) ==
+                    (heap_segment_flags_arena | heap_segment_flags_arena_pending));
+            set_region_gen_num (region, 0);
+            heap_segment_plan_gen_num (region) = 0;
+            heap_segment_survived (region) = 0;
+            pending += heap_segment_allocated (region) - heap_segment_mem (region);
+        }
+    }
+    if (arena_deciding_list != nullptr)
+    {
+        arena_pending_condemned_p = true;
+        arena_count (arena_cnt_flow_pending_bytes, (int64_t)pending);
+        arena_count (arena_cnt_flow_pending_gcs, 1);
+    }
+
+    // Open flows.
+    size_t parked = 0;
+    arena_flow* last = nullptr;
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        last = flow;
+        assert (flow->block_ptr == nullptr);
+        if ((flow->fstate != arena_flow_open) || (flow->head == nullptr))
+        {
+            continue;
+        }
+        if (full_gc_p)
+        {
+            arena_flow_fold_open (flow);
+            arena_count (arena_cnt_flow_folded_full_gc, 1);
+            continue;
+        }
+        if (flow->attached == 0)
+        {
+            flow->parked_gcs++;
+            if ((arena_flow_park_gcs != 0) && (flow->parked_gcs >= arena_flow_park_gcs))
+            {
+                arena_flow_fold_open (flow);
+                arena_count (arena_cnt_flow_folded_parked_gcs, 1);
+                continue;
+            }
+            parked += flow->bytes;
+        }
+        else
+        {
+            flow->parked_gcs = 0;
+        }
+    }
+
+    // GCArenaFlowParkedCap: fold the oldest parked flows beyond it (the list
+    // is newest first).
+    for (arena_flow* flow = last; (flow != nullptr) && (parked > arena_flow_parked_cap); flow = flow->prev)
+    {
+        if ((flow->fstate == arena_flow_open) && (flow->head != nullptr) && (flow->attached == 0))
+        {
+            parked -= min (parked, flow->bytes);
+            arena_flow_fold_open (flow);
+            arena_count (arena_cnt_flow_folded_parked_cap, 1);
+        }
+    }
+
+    size_t in_place = 0;
+    bool in_place_p = false;
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        if ((flow->fstate == arena_flow_open) && (flow->head != nullptr))
+        {
+            in_place_p = true;
+            for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
+            {
+                in_place += heap_segment_allocated (region) - heap_segment_mem (region);
+            }
+        }
+    }
+    if (in_place_p)
+    {
+        arena_left_in_place_p = true;
+        arena_count (arena_cnt_flow_parked_bytes, (int64_t)in_place);
+    }
+    return in_place_p;
+}
+
+// Bytes marked in a condemned retired region. survived_per_region holds what
+// every marking path recorded (add_to_promoted_bytes, the figure the plan
+// phase uses for every condemned region); without it the region is walked.
+size_t gc_heap::arena_flow_region_survived (heap_segment* region)
+{
+    size_t index = get_basic_region_index_for_address (heap_segment_mem (region));
+#ifdef MULTIPLE_HEAPS
+    if (g_heaps[0]->survived_per_region != nullptr)
+    {
+        size_t total = 0;
+        for (int i = 0; i < n_heaps; i++)
+        {
+            total += g_heaps[i]->survived_per_region[index];
+        }
+        return total;
+    }
+#else
+    if (survived_per_region != nullptr)
+    {
+        return survived_per_region[index];
+    }
+#endif //MULTIPLE_HEAPS
+
+    size_t total = 0;
+    uint8_t* o = heap_segment_mem (region);
+    uint8_t* end = heap_segment_allocated (region);
+    while (o < end)
+    {
+        size_t s = size (o);
+        if (marked (o))
+        {
+            total += s;
+        }
+        o += Align (s);
+    }
+    return total;
+}
+
+// After marking, where sync_promoted_bytes runs (one thread, before the
+// per-heap records are reused): records what each condemned retired region
+// had marked.
+void gc_heap::arena_flow_capture_survived()
+{
+    if (!arena_pending_condemned_p)
+    {
+        return;
+    }
+    for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
+    {
+        for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
+        {
+            heap_segment_survived (region) = arena_flow_region_survived (region);
+        }
+    }
+}
+
+// Folds a condemned retired region that has marked objects into gen0 of its
+// heap, after marking and before the plan phase (one thread). The plan phase
+// then handles it as any gen0 region with survivors.
+void gc_heap::arena_flow_fold_region_after_mark (heap_segment* region, size_t survived)
+{
+#ifdef MULTIPLE_HEAPS
+    gc_heap* hp = heap_segment_heap (region);
+#else
+    gc_heap* hp = pGenGCHeap;
+#endif //MULTIPLE_HEAPS
+    hp->arena_fold_one (region);
+    heap_segment_survived (region) = survived;
+    heap_segment_old_card_survived (region) = 0;
+}
+
+// Releases a condemned retired region with nothing marked (one thread, EE
+// suspended): to the free list, or to the quarantine in poison mode.
+void gc_heap::arena_flow_release_region (heap_segment* region)
+{
+#ifdef MULTIPLE_HEAPS
+    gc_heap* hp = heap_segment_heap (region);
+#else
+    gc_heap* hp = pGenGCHeap;
+#endif //MULTIPLE_HEAPS
+    region->flags &= ~(heap_segment_flags_arena_pending | heap_segment_flags_arena_release);
+    // A region on no list keeps its gen0 encoding only until it is freed.
+    set_region_gen_num (region, max_generation);
+    heap_segment_plan_gen_num (region) = max_generation;
+    if (arena_poison_mode != 0)
+    {
+        hp->arena_quarantine_region (nullptr, region, heap_segment_allocated (region));
+    }
+    else
+    {
+        hp->arena_release_region (region);
+    }
+}
+
+// The decision for the retired regions this GC condemned, after marking and
+// the weak reference scans, before the plan phase (one thread, EE
+// suspended): a region with nothing marked is released whole, one with
+// marked objects is folded into gen0. With the oracle, release candidates are
+// checked the slow way first (arena_flow_verify_release).
+void gc_heap::arena_flow_decide_pending()
+{
+    if (!arena_pending_condemned_p)
+    {
+        return;
+    }
+    arena_pending_condemned_p = false;
+
+    bool any_release_p = false;
+    for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
+    {
+        for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
+        {
+            if (heap_segment_survived (region) == 0)
+            {
+                region->flags |= heap_segment_flags_arena_release;
+                any_release_p = true;
+            }
+        }
+    }
+
+    if (any_release_p && arena_verify_close_p)
+    {
+        arena_flow_verify_release();
+    }
+
+    arena_retired* r = arena_deciding_list;
+    while (r != nullptr)
+    {
+        arena_retired* next_r = r->next;
+        bool whole_p = true;
+        heap_segment* region = r->head;
+        while (region != nullptr)
+        {
+            heap_segment* next_region = heap_segment_next (region);
+            if ((region->flags & heap_segment_flags_arena_release) != 0)
+            {
+                arena_count (arena_cnt_flow_regions_released, 1);
+                arena_count (arena_cnt_flow_bytes_released, (int64_t)(heap_segment_allocated (region) - heap_segment_mem (region)));
+                arena_flow_release_region (region);
+            }
+            else
+            {
+                whole_p = false;
+                arena_count (arena_cnt_flow_regions_folded, 1);
+                arena_flow_fold_region_after_mark (region, heap_segment_survived (region));
+            }
+            region = next_region;
+        }
+
+        if (whole_p)
+        {
+            arena_count (arena_cnt_flow_reclaimed_whole, 1);
+        }
+        else if (r->reason == arena_retire_size_cap)
+        {
+            arena_count (arena_cnt_flow_folded_size_cap, 1);
+        }
+        else
+        {
+            arena_count (arena_cnt_flow_folded_survivors, 1);
+        }
+
+        r->head = nullptr;
+        r->next = arena_retired_pool;
+        arena_retired_pool = r;
+        Interlocked::Decrement (&arena_flow_busy);
+        r = next_r;
+    }
+    arena_deciding_list = nullptr;
+}
+
+// ---------------------------------------------------------------------------
+// The oracle for flow reclaim (GCArenaVerifyClose): re-derives, without the
+// cards and without the mark bits of the regions it checks, that nothing
+// reachable refers into a region about to be released. A referrer is
+// reachable when it is a root (every thread's stack and registers, explicit
+// frames, thread statics: GcScanRoots), a handle of any kind (the weak
+// scans have already cleared every handle to an unmarked object), or an
+// object that this GC keeps: anything not condemned (older generations, the
+// UOH generations, frozen segments excepted, open arenas left in place) or a
+// condemned object that is marked. A reference found is a missed escape:
+// mode 1 terminates with ARENA SAFE RESET MISS, modes 2 and 3 count it in
+// counter 53 and the region is folded instead.
+
+bool gc_heap::arena_flow_condemned_p (uint8_t* o)
+{
+    return (is_in_heap_range (o) && ((region_of (o)->flags & heap_segment_flags_arena_release) != 0));
+}
+
+bool gc_heap::arena_flow_verify_objects (heap_segment* region, bool marked_only, int align_const)
+{
+    bool found_p = false;
+    uint8_t* o = heap_segment_mem (region);
+    uint8_t* end = heap_segment_allocated (region);
+    while (o < end)
+    {
+        size_t s = size (o);
+        if ((!marked_only || marked (o)) && contain_pointers (o))
+        {
+            go_through_object_nostart (method_table (o), o, s, poo,
+            {
+                uint8_t* child = *poo;
+                if ((child != nullptr) && arena_flow_condemned_p (child))
+                {
+                    fprintf (stderr,
+                        "ARENA SAFE RESET MISS flow heap: object %p (method table %p, gen %d%s) slot %p refers to %p in a flow region with nothing marked that is being released\n",
+                        (void*)o, (void*)method_table (o), heap_segment_gen_num (region),
+                        (((region->flags & heap_segment_flags_arena) != 0) ? ", arena" : ""), (void*)poo, (void*)child);
+                    fflush (stderr);
+                    found_p = true;
+                    region_of (child)->flags &= ~heap_segment_flags_arena_release;
+                }
+            });
+        }
+        o += Align (s, align_const);
+    }
+    return found_p;
+}
+
+void gc_heap::arena_flow_verify_root (Object** ppObject, ScanContext* sc, uint32_t flags)
+{
+    uint8_t* o = (uint8_t*)*ppObject;
+    if ((o != nullptr) && arena_flow_condemned_p (o))
+    {
+        fprintf (stderr, "ARENA SAFE RESET MISS flow stack: root %p of thread %p (flags 0x%x) refers to %p in a flow region with nothing marked that is being released\n",
+            (void*)ppObject, (void*)sc->thread_under_crawl, flags, (void*)o);
+        fflush (stderr);
+        arena_flow_verify_found_p = true;
+        region_of (o)->flags &= ~heap_segment_flags_arena_release;
+    }
+}
+
+void gc_heap::arena_flow_verify_handle (Object** pRef, Object* pSec, uint32_t flags, ScanContext* sc, bool isDependent)
+{
+    UNREFERENCED_PARAMETER(sc);
+    uint8_t* refs[2] = { (uint8_t*)*pRef, isDependent ? (uint8_t*)pSec : nullptr };
+    for (int i = 0; i < 2; i++)
+    {
+        uint8_t* o = refs[i];
+        if ((o != nullptr) && arena_flow_condemned_p (o))
+        {
+            fprintf (stderr, "ARENA SAFE RESET MISS flow handle: %s%s %p (flags 0x%x) refers to %p in a flow region with nothing marked that is being released\n",
+                (isDependent ? "dependent handle" : "handle"), ((i == 1) ? " secondary" : ""), (void*)pRef, flags, (void*)o);
+            fflush (stderr);
+            arena_flow_verify_found_p = true;
+            region_of (o)->flags &= ~heap_segment_flags_arena_release;
+        }
+    }
+}
+
+void gc_heap::arena_flow_verify_release()
+{
+    arena_flow_verify_found_p = false;
+    int condemned_gen = settings.condemned_generation;
+
+#ifdef MULTIPLE_HEAPS
+    for (int i = 0; i < n_heaps; i++)
+    {
+        gc_heap* hp = g_heaps[i];
+#else
+    {
+        gc_heap* hp = pGenGCHeap;
+#endif //MULTIPLE_HEAPS
+        for (int gen_number = 0; gen_number < total_generation_count; gen_number++)
+        {
+            int align_const = get_alignment_constant (gen_number <= max_generation);
+            // A condemned generation's unmarked objects are dead.
+            bool marked_only = (gen_number <= condemned_gen);
+            for (heap_segment* region = generation_start_segment (hp->generation_of (gen_number));
+                 region != nullptr;
+                 region = heap_segment_next (region))
+            {
+                if (heap_segment_read_only_p (region))
+                {
+                    continue;
+                }
+                if (hp->arena_flow_verify_objects (region, marked_only, align_const))
+                {
+                    arena_flow_verify_found_p = true;
+                }
+            }
+        }
+    }
+
+    // Arenas left in place are kept whole; retired regions being folded keep
+    // their marked objects.
+    for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
+    {
+        if (arena->state != arena_active)
+        {
+            continue;
+        }
+        for (heap_segment* region = arena->head; region != nullptr; region = heap_segment_next (region))
+        {
+            if (arena_heap (arena)->arena_flow_verify_objects (region, false, get_alignment_constant (TRUE)))
+            {
+                arena_flow_verify_found_p = true;
+            }
+        }
+    }
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
+        {
+            if (arena_flow_verify_objects (region, false, get_alignment_constant (TRUE)))
+            {
+                arena_flow_verify_found_p = true;
+            }
+        }
+    }
+    for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
+    {
+        for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
+        {
+            if ((region->flags & heap_segment_flags_arena_release) == 0)
+            {
+                if (arena_flow_verify_objects (region, true, get_alignment_constant (TRUE)))
+                {
+                    arena_flow_verify_found_p = true;
+                }
+            }
+        }
+    }
+
+    // Roots of every thread, scanned once per heap number as the mark phase
+    // does (see arena_check_strict).
+#ifdef MULTIPLE_HEAPS
+    int scan_count = n_heaps;
+    int scan_condemned = max_generation - 1;
+#else
+    int scan_count = 1;
+    int scan_condemned = max_generation;
+#endif //MULTIPLE_HEAPS
+    for (int scan_number = 0; scan_number < scan_count; scan_number++)
+    {
+        ScanContext sc;
+        sc.thread_number = scan_number;
+        sc.thread_count = scan_count;
+        sc.promotion = TRUE;
+        sc.concurrent = FALSE;
+        GCToEEInterface::GcScanRoots (&gc_heap::arena_flow_verify_root, scan_condemned, max_generation, &sc);
+    }
+
+    ScanContext hsc;
+    hsc.thread_number = 0;
+    hsc.thread_count = 1;
+    hsc.promotion = TRUE;
+    GCScan::GcScanHandlesForProfilerAndETW (max_generation, &hsc, &gc_heap::arena_flow_verify_handle);
+    GCScan::GcScanDependentHandlesForProfilerAndETW (max_generation, &hsc, &gc_heap::arena_flow_verify_handle);
+
+    arena_count (arena_cnt_flow_verify_checks, 1);
+    if (arena_flow_verify_found_p)
+    {
+        arena_flow_verify_found_p = false;
+        if (!arena_verify_count_p)
+        {
+            FATAL_GC_ERROR();
+        }
+        // Counting mode: the regions found were taken off the release list
+        // (they fold); counted as missed escapes.
+        arena_count (arena_cnt_safe_misses, 1);
+    }
+}
+
+// Bytes in open arenas left in place (reporting).
+size_t gc_heap::arena_in_place_bytes()
+{
+    size_t bytes = 0;
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
+        {
+            bytes += heap_segment_allocated (region) - heap_segment_mem (region);
+        }
+    }
+    return bytes;
 }
 
 #endif //ARENA_SCOPES

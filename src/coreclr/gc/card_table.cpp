@@ -1071,6 +1071,14 @@ void gc_heap::copy_brick_card_table_on_growth ()
 
 void gc_heap::clear_gen1_cards()
 {
+#ifdef ARENA_SCOPES
+    // gen1 objects may refer into a flow arena left in place, which reads as
+    // gen2 but is younger: their cards stay.
+    if (arena_cards_p)
+    {
+        return;
+    }
+#endif //ARENA_SCOPES
 #if defined(_DEBUG) && !defined(USE_REGIONS)
     for (int x = 0; x <= max_generation; x++)
     {

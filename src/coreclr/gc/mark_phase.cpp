@@ -3357,6 +3357,10 @@ void gc_heap::mark_phase (int condemned_gen_number)
 
 #ifdef USE_REGIONS
         sync_promoted_bytes();
+#ifdef ARENA_SCOPES
+        // Before the per-heap survival records are reused by sort_mark_list.
+        arena_flow_capture_survived();
+#endif //ARENA_SCOPES
         equalize_promoted_bytes(settings.condemned_generation);
 #endif //USE_REGIONS
 
@@ -3389,6 +3393,12 @@ void gc_heap::mark_phase (int condemned_gen_number)
         record_mark_time (gc_time_info[time_mark_long_weak], current_mark_time, last_mark_time);
         gc_time_info[time_plan] = last_mark_time;
 #endif //FEATURE_EVENT_TRACE
+
+#ifdef ARENA_SCOPES
+        // Retired flow regions: released whole or folded into gen0, after the
+        // weak reference and sync block scans and before the plan phase.
+        arena_flow_decide_pending();
+#endif //ARENA_SCOPES
 
         //decide on promotion
         if (!settings.promotion)

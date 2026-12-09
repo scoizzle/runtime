@@ -143,6 +143,9 @@ public:
 extern "C"
 {
     FCDECL0(INT64, GC_GetCurrentObjSize);
+    // Flow arenas: attach the calling thread to the flow of token (0 = none);
+    // -1 asks the caller to use GCInterface_ArenaFlowSwitchSlow.
+    FCDECL1(INT32, GC__ArenaFlowSwitch, UINT32 token);
     FCDECL0(INT64, GC_GetGCNow);
     FCDECL0(INT64, GC_GetLastGCStartTime);
     FCDECL0(INT64, GC_GetLastGCDuration);
@@ -199,6 +202,13 @@ extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeAt(SIZE_T sizeHint, INT_PTR
 extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcallError);
 
 extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionStatus* qcallError);
+
+// Flow arenas (GCArenaFlow): begin a flow (its token, 0 = none), let the
+// calling thread attach to flows without waiting (creates its arena state,
+// then switches to token), and close a flow.
+extern "C" UINT32 QCALLTYPE GCInterface_ArenaFlowBegin(QCallExceptionStatus* qcallError);
+extern "C" int QCALLTYPE GCInterface_ArenaFlowSwitchSlow(UINT32 token, QCallExceptionStatus* qcallError);
+extern "C" int QCALLTYPE GCInterface_ArenaFlowClose(UINT32 token, QCallExceptionStatus* qcallError);
 
 extern "C" void QCALLTYPE GCInterface_ReRegisterForFinalize(QCall::ObjectHandleOnStack pObj, QCallExceptionStatus* qcallError);
 

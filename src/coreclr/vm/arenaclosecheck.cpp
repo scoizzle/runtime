@@ -944,6 +944,52 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext, TADDR enterSite, 
         return false;
     }
 
+    uint32_t flags = CheckRanges(ranges, count, enterSite, force, start);
+    int64_t end = minipal_hires_ticks();
+    pHeap->ExitArenaScopeChecked(acontext, flags, (uint64_t)(end - start));
+    return true;
+}
+
+// Flow arenas (GCArenaFlow): the synchronous fast path at close. When the GC
+// says the flow was only ever run by this thread (ArenaFlowCloseRanges), this
+// thread's roots are checked exactly as for a synchronous scope; the result,
+// with GC_ARENA_CLOSE_CHECKED, goes to ArenaFlowClose. Returns 0 when no
+// check applies (the flow is retired for the next GC instead).
+uint32_t ArenaCloseCheck::CheckFlowClose(gc_alloc_context* acontext, uint32_t token)
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_NOTRIGGER;
+        MODE_COOPERATIVE;
+    }
+    CONTRACTL_END;
+
+    IGCHeap* pHeap = GCHeapUtilities::GetGCHeap();
+    int64_t start = minipal_hires_ticks();
+
+    uint8_t* ranges[2 * ARENA_MAX_RANGES];
+    size_t count = pHeap->ArenaFlowCloseRanges(acontext, token, ranges, ARENA_MAX_RANGES);
+    if (count == 0)
+    {
+        return 0;
+    }
+
+    return CheckRanges(ranges, count, 0, true, start) | GC_ARENA_CLOSE_CHECKED;
+}
+
+// The check of the closing thread's roots against [ranges[2i], ranges[2i+1])
+// (count ranges, possibly more than fit). Returns GC_ARENA_CLOSE_* flags.
+uint32_t ArenaCloseCheck::CheckRanges(uint8_t** ranges, size_t count, TADDR enterSite, bool force, int64_t start)
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_NOTRIGGER;
+        MODE_COOPERATIVE;
+    }
+    CONTRACTL_END;
+
     uint32_t flags;
     Thread* pThread = GetThread();
     Frame* pFrame = pThread->GetFrame();
@@ -1061,9 +1107,7 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext, TADDR enterSite, 
         }
     }
 
-    int64_t end = minipal_hires_ticks();
-    pHeap->ExitArenaScopeChecked(acontext, flags, (uint64_t)(end - start));
-    return true;
+    return flags;
 }
 
 // ---------------------------------------------------------------------------
@@ -1319,6 +1363,12 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext, TADDR enterSite, 
 {
     LIMITED_METHOD_CONTRACT;
     return false;
+}
+
+uint32_t ArenaCloseCheck::CheckFlowClose(gc_alloc_context* acontext, uint32_t token)
+{
+    LIMITED_METHOD_CONTRACT;
+    return 0;
 }
 
 int ArenaCloseCheck::QueryAutoScope(gc_alloc_context* acontext)

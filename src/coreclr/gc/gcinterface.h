@@ -1144,7 +1144,36 @@ public:
     // counted in counter 60. The EE closes such a scope with
     // ExitArenaScopeChecked and GC_ARENA_CLOSE_AUTO.
     virtual bool EnterArenaScopeAuto(gc_alloc_context* acontext) PURE_VIRTUAL
+
+    // Flow arenas (GCArenaFlow). All are called on the calling thread in
+    // cooperative mode and never start a GC (ArenaFlowClose may start the gen0
+    // GC the pending budget asks for, after the close is complete).
+    // ArenaFlowBegin creates a flow and returns its token (0: flows are off or
+    // none could be created). The caller attaches with ArenaFlowSwitch.
+    virtual uint32_t ArenaFlowBegin(gc_alloc_context* acontext) PURE_VIRTUAL
+    // Detaches the thread from the flow it is attached to (if any) and
+    // attaches it to the flow of token (0 = none). Returns 1 when the thread
+    // is attached to that flow afterwards, 0 otherwise (token 0, a flow that
+    // closed or is unknown, or a synchronous scope open on the thread), and
+    // -1 when the thread has no arena state yet and mayCreate is false (an
+    // FCall, which must not wait for a lock): the caller then calls again
+    // from a context that may wait, with mayCreate true.
+    virtual int ArenaFlowSwitch(gc_alloc_context* acontext, uint32_t token, bool mayCreate) PURE_VIRTUAL
+    // The synchronous fast path at close (GetArenaScopeRanges for a flow):
+    // non-zero only when the flow was only ever attached by this thread, this
+    // thread is its only attached thread, and no escape was recorded.
+    virtual size_t ArenaFlowCloseRanges(gc_alloc_context* acontext, uint32_t token, uint8_t** ranges, size_t maxRanges) PURE_VIRTUAL
+    // Closes the flow of token: detaches this thread if it is attached to it,
+    // and retires the flow's arena for the next GC to decide; flags are
+    // GC_ARENA_CLOSE_* bits of the EE's check when ArenaFlowCloseRanges
+    // returned ranges (without GC_ARENA_CLOSE_FOLD the arena is reset at once,
+    // as a synchronous scope is). Returns 1 if the flow was open, 0 if it was
+    // already closed or unknown.
+    virtual int ArenaFlowClose(gc_alloc_context* acontext, uint32_t token, uint32_t flags) PURE_VIRTUAL
 };
+
+// GetArenaCounter id (not a counter): 1 if flow arenas are in effect.
+#define GC_ARENA_FLOW_ENABLED (-6)
 
 #define GC_ARENA_UNCHARGED_BYTES (-1)
 // GetArenaCounter id (not a counter): unused bytes of the quantum this context's
@@ -1173,6 +1202,7 @@ public:
 #define GC_ARENA_CLOSE_ROOT_HIT       0x8   // a root outside the stack frames refers into the scope
 #define GC_ARENA_CLOSE_SKIPPED        0x10  // the per-site back-off skipped the check
 #define GC_ARENA_CLOSE_AUTO           0x80  // an auto scope (GCArenaAutoScope): counted in counters 61 to 63
+#define GC_ARENA_CLOSE_CHECKED        0x100 // flow arenas: the close check ran for IGCHeap::ArenaFlowClose's fast path
 
 // One reference into an arena scope that broke the contract, recorded by the
 // oracle in attribution mode (GCArenaVerifyClose=3) while the EE is

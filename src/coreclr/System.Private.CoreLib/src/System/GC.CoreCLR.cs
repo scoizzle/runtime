@@ -200,6 +200,25 @@ namespace System
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_GetArenaCounter")]
         internal static safe partial long _GetArenaCounter(int id);
 
+        // Flow arenas (System.Runtime.ArenaFlowScope). The switch runs at every
+        // ExecutionContext change while flows are enabled, so it is an FCall: it
+        // only takes spin locks and never triggers a GC; -1 asks for the QCall.
+        /// <safety>Takes a scalar token; accesses no caller-supplied memory.</safety>
+        [MethodImpl(MethodImplOptions.InternalCall)]
+        internal static extern safe int _ArenaFlowSwitch(uint token);
+
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_ArenaFlowSwitchSlow")]
+        internal static safe partial int _ArenaFlowSwitchSlow(uint token);
+
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_ArenaFlowBegin")]
+        internal static safe partial uint _ArenaFlowBeginCore();
+
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_ArenaFlowClose")]
+        internal static safe partial int _ArenaFlowCloseCore(uint token);
+
         // keep in sync with GC_ALLOC_FLAGS in gcinterface.h
         internal enum GC_ALLOC_FLAGS
         {

@@ -2937,4 +2937,51 @@ bool GCHeap::EnterArenaScopeAuto(gc_alloc_context* acontext)
 #endif //ARENA_SCOPES
 }
 
+uint32_t GCHeap::ArenaFlowBegin(gc_alloc_context* acontext)
+{
+#ifdef ARENA_SCOPES
+    return gc_heap::arena_flow_begin (static_cast<alloc_context*>(acontext));
+#else
+    (void)acontext;
+    return 0;
+#endif //ARENA_SCOPES
+}
+
+int GCHeap::ArenaFlowSwitch(gc_alloc_context* acontext, uint32_t token, bool mayCreate)
+{
+#ifdef ARENA_SCOPES
+    return gc_heap::arena_flow_switch (static_cast<alloc_context*>(acontext), token, mayCreate);
+#else
+    (void)acontext;
+    (void)token;
+    (void)mayCreate;
+    return 0;
+#endif //ARENA_SCOPES
+}
+
+size_t GCHeap::ArenaFlowCloseRanges(gc_alloc_context* acontext, uint32_t token, uint8_t** ranges, size_t maxRanges)
+{
+#ifdef ARENA_SCOPES
+    return gc_heap::arena_flow_close_ranges (static_cast<alloc_context*>(acontext), token, ranges, maxRanges);
+#else
+    (void)acontext;
+    (void)token;
+    (void)ranges;
+    (void)maxRanges;
+    return 0;
+#endif //ARENA_SCOPES
+}
+
+int GCHeap::ArenaFlowClose(gc_alloc_context* acontext, uint32_t token, uint32_t flags)
+{
+#ifdef ARENA_SCOPES
+    return gc_heap::arena_flow_close (static_cast<alloc_context*>(acontext), token, flags);
+#else
+    (void)acontext;
+    (void)token;
+    (void)flags;
+    return 0;
+#endif //ARENA_SCOPES
+}
+
 } // namespace SVR/WKS

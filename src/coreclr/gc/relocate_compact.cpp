@@ -77,6 +77,13 @@ void gc_heap::check_demotion_helper_sip (uint8_t** pval, int parent_gen_num, uin
     {
         set_card (card_of (parent_loc));
     }
+#ifdef ARENA_SCOPES
+    else if ((child_object_plan_gen == max_generation) && arena_cards_p && arena_card_child_p (child_object))
+    {
+        // See mark_through_cards_helper.
+        set_card (card_of (parent_loc));
+    }
+#endif //ARENA_SCOPES
 
     dprintf (3, ("SCS %d, %d", child_object_plan_gen, parent_gen_num));
 }
@@ -630,6 +637,14 @@ gc_heap::check_demotion_helper (uint8_t** pval, uint8_t* parent_obj)
     {
         set_card (card_of (parent_obj));
     }
+#ifdef ARENA_SCOPES
+    else if ((child_object_plan_gen == max_generation) && arena_cards_p && arena_card_child_p (child_object))
+    {
+        // A promoted referrer of a flow arena left in place keeps a card
+        // (see mark_through_cards_helper); compact_phase copies cards then.
+        set_card (card_of (parent_obj));
+    }
+#endif //ARENA_SCOPES
 
     dprintf (3, ("SC %d (%s)", child_object_plan_gen, (child_obj_demoted_p ? "D" : "ND")));
 #else //USE_REGIONS

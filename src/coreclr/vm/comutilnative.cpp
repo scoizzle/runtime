@@ -1550,6 +1550,88 @@ extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcall
     END_QCALL;
 }
 
+// Flow arenas (GCArenaFlow). The switch is an FCall because it runs at every
+// ExecutionContext change of a thread while flows are enabled: it only takes
+// spin locks held in cooperative mode and never triggers a GC.
+FCIMPL1(INT32, GC__ArenaFlowSwitch, UINT32 token)
+{
+    FCALL_CONTRACT;
+
+    ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+    return GCHeapUtilities::GetGCHeap()->ArenaFlowSwitch(&pEEAllocContext->m_GCAllocContext, token, false);
+}
+FCIMPLEND
+
+extern "C" UINT32 QCALLTYPE GCInterface_ArenaFlowBegin(QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    UINT32 token = 0;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+        token = GCHeapUtilities::GetGCHeap()->ArenaFlowBegin(&pEEAllocContext->m_GCAllocContext);
+    }
+
+    END_QCALL;
+
+    return token;
+}
+
+extern "C" int QCALLTYPE GCInterface_ArenaFlowSwitchSlow(UINT32 token, QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    int result = 0;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+        result = GCHeapUtilities::GetGCHeap()->ArenaFlowSwitch(&pEEAllocContext->m_GCAllocContext, token, true);
+    }
+
+    END_QCALL;
+
+    return result;
+}
+
+// Closes the flow of token. When the flow was only ever run by this thread,
+// its roots are checked first as at a synchronous scope's close (the
+// synchronous fast path); otherwise the flow's arena is retired for the next
+// GC to decide.
+extern "C" int QCALLTYPE GCInterface_ArenaFlowClose(UINT32 token, QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    int result = 0;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+        gc_alloc_context* pGCAllocContext = &pEEAllocContext->m_GCAllocContext;
+        uint32_t flags = 0;
+        if (ArenaCloseCheck::IsEnabled(pGCAllocContext))
+        {
+            flags = ArenaCloseCheck::CheckFlowClose(pGCAllocContext, token);
+        }
+        result = GCHeapUtilities::GetGCHeap()->ArenaFlowClose(pGCAllocContext, token, flags);
+    }
+
+    END_QCALL;
+
+    return result;
+}
+
 extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionStatus* qcallError)
 {
     QCALL_CONTRACT;

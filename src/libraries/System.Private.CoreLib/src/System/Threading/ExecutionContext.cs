@@ -28,6 +28,12 @@ namespace System.Threading
         private readonly IAsyncLocal[]? m_localChangeNotifications;
         private readonly bool m_isFlowSuppressed;
         private readonly bool m_isDefault;
+#if CORECLR
+        // Flow arena prototype (System.Runtime.ArenaFlowScope): the token of the flow
+        // this context belongs to, 0 for none. Fits the object's padding, so a context
+        // is the same size as without it. Always 0 unless flow arenas are enabled.
+        private readonly uint m_arenaFlow;
+#endif
 
         private ExecutionContext()
         {
@@ -42,6 +48,57 @@ namespace System.Threading
             m_localValues = localValues;
             m_localChangeNotifications = localChangeNotifications;
             m_isFlowSuppressed = isFlowSuppressed;
+        }
+
+#if CORECLR
+        private ExecutionContext(
+            IAsyncLocalValueMap localValues,
+            IAsyncLocal[]? localChangeNotifications,
+            bool isFlowSuppressed,
+            uint arenaFlow)
+        {
+            m_localValues = localValues;
+            m_localChangeNotifications = localChangeNotifications;
+            m_isFlowSuppressed = isFlowSuppressed;
+            m_arenaFlow = arenaFlow;
+        }
+
+        internal uint ArenaFlowToken => m_arenaFlow;
+
+        // The context with the same values whose flow is arenaFlow (0 = none).
+        internal static ExecutionContext? WithArenaFlow(ExecutionContext? executionContext, uint arenaFlow)
+        {
+            if (executionContext == null || executionContext.m_isDefault)
+            {
+                return (arenaFlow == 0) ? null : new ExecutionContext(AsyncLocalValueMap.Empty, null, isFlowSuppressed: false, arenaFlow);
+            }
+
+            if (arenaFlow == 0 && (executionContext.m_localValues == null || AsyncLocalValueMap.IsEmpty(executionContext.m_localValues)))
+            {
+                return executionContext.m_isFlowSuppressed ? DefaultFlowSuppressed : null;
+            }
+
+            return new ExecutionContext(executionContext.m_localValues ?? AsyncLocalValueMap.Empty, executionContext.m_localChangeNotifications,
+                executionContext.m_isFlowSuppressed, arenaFlow);
+        }
+#endif
+
+        /// <summary>
+        /// Every write of <see cref="Thread._executionContext"/> goes through here. With flow
+        /// arenas enabled the thread then attaches to the flow of the context it installs
+        /// (System.Runtime.ArenaFlowScope); otherwise this is the plain store (the switch is a
+        /// static readonly the JIT folds).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void SetThreadContext(Thread thread, ExecutionContext? executionContext)
+        {
+            thread._executionContext = executionContext;
+#if CORECLR
+            if (System.Runtime.ArenaFlowScope.Enabled)
+            {
+                System.Runtime.ArenaFlowScope.OnContextInstalled(executionContext);
+            }
+#endif
         }
 
         [Obsolete(Obsoletions.LegacyFormatterImplMessage, DiagnosticId = Obsoletions.LegacyFormatterImplDiagId, UrlFormat = Obsoletions.SharedUrlFormat)]
@@ -100,6 +157,15 @@ namespace System.Threading
         {
             Debug.Assert(isFlowSuppressed != m_isFlowSuppressed);
 
+#if CORECLR
+            if (System.Runtime.ArenaFlowScope.Enabled && m_arenaFlow != 0)
+            {
+                // The flow stays: suppressing flow changes what is captured, not
+                // what this thread runs in.
+                return new ExecutionContext(m_localValues ?? AsyncLocalValueMap.Empty, m_localChangeNotifications, isFlowSuppressed, m_arenaFlow);
+            }
+#endif
+
             if (m_localValues == null || AsyncLocalValueMap.IsEmpty(m_localValues))
             {
                 return isFlowSuppressed ?
@@ -118,7 +184,7 @@ namespace System.Threading
             AsyncFlowControl asyncFlowControl = default;
             if (!executionContext.m_isFlowSuppressed)
             {
-                currentThread._executionContext = executionContext.ShallowClone(isFlowSuppressed: true);
+                SetThreadContext(currentThread, executionContext.ShallowClone(isFlowSuppressed: true));
                 asyncFlowControl.Initialize(currentThread);
             }
 
@@ -134,7 +200,7 @@ namespace System.Threading
                 throw new InvalidOperationException(SR.InvalidOperation_CannotRestoreUnsuppressedFlow);
             }
 
-            currentThread._executionContext = executionContext.ShallowClone(isFlowSuppressed: false);
+            SetThreadContext(currentThread, executionContext.ShallowClone(isFlowSuppressed: false));
         }
 
         public static bool IsFlowSuppressed()
@@ -315,7 +381,7 @@ namespace System.Threading
             Debug.Assert(executionContext != null && !executionContext.m_isDefault, "ExecutionContext argument is Default.");
 
             // Restore Non-Default context
-            Thread.CurrentThread._executionContext = executionContext;
+            SetThreadContext(Thread.CurrentThread, executionContext);
             if (executionContext.HasChangeNotifications)
             {
                 OnValuesChanged(previousExecutionCtx: null, executionContext);
@@ -332,7 +398,7 @@ namespace System.Threading
             Debug.Assert(contextToRestore != currentContext);
 
             // Restore changed ExecutionContext back to previous
-            currentThread._executionContext = contextToRestore;
+            SetThreadContext(currentThread, contextToRestore);
             if ((currentContext != null && currentContext.HasChangeNotifications) ||
                 (contextToRestore != null && contextToRestore.HasChangeNotifications))
             {
@@ -349,7 +415,7 @@ namespace System.Threading
 
             // Reset to defaults
             currentThread._synchronizationContext = null;
-            currentThread._executionContext = null;
+            SetThreadContext(currentThread, null);
 
             if (currentExecutionCtx != null && currentExecutionCtx.HasChangeNotifications)
             {
@@ -357,7 +423,7 @@ namespace System.Threading
 
                 // Reset to defaults again without change notifications in case the Change handler changed the contexts
                 currentThread._synchronizationContext = null;
-                currentThread._executionContext = null;
+                SetThreadContext(currentThread, null);
             }
         }
 
@@ -542,10 +608,20 @@ namespace System.Threading
                 }
             }
 
-            Thread.CurrentThread._executionContext =
-                (!isFlowSuppressed && AsyncLocalValueMap.IsEmpty(newValues)) ?
-                null : // No values, return to Default context
-                new ExecutionContext(newValues, newChangeNotifications, isFlowSuppressed);
+#if CORECLR
+            if (System.Runtime.ArenaFlowScope.Enabled && current != null && current.m_arenaFlow != 0)
+            {
+                // The new context stays in the flow (and is never the Default one).
+                SetThreadContext(Thread.CurrentThread, new ExecutionContext(newValues, newChangeNotifications, isFlowSuppressed, current.m_arenaFlow));
+            }
+            else
+#endif
+            {
+                SetThreadContext(Thread.CurrentThread,
+                    (!isFlowSuppressed && AsyncLocalValueMap.IsEmpty(newValues)) ?
+                    null : // No values, return to Default context
+                    new ExecutionContext(newValues, newChangeNotifications, isFlowSuppressed));
+            }
 
             if (needChangeNotifications)
             {

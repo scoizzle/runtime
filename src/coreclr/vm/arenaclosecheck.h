@@ -43,6 +43,11 @@ public:
     // skips it (the scope is an enter back-off probe).
     static bool CheckAndExit(gc_alloc_context* acontext, TADDR enterSite = 0, bool force = false);
 
+    // Flow arenas: the check of the synchronous fast path at a flow's close.
+    // Returns GC_ARENA_CLOSE_* flags with GC_ARENA_CLOSE_CHECKED for
+    // IGCHeap::ArenaFlowClose, or 0 when the fast path does not apply.
+    static uint32_t CheckFlowClose(gc_alloc_context* acontext, uint32_t token);
+
     // Auto-scope stress mode (GCArenaAutoScope=N, see arenaclosecheck.cpp):
     // true when N > 0 and safe reset is in effect.
     static bool IsAutoScopeEnabled(gc_alloc_context* acontext)
@@ -67,6 +72,7 @@ public:
     static void AutoScopeClose(gc_alloc_context* acontext);
 
 private:
+    static uint32_t CheckRanges(uint8_t** ranges, size_t count, TADDR enterSite, bool force, int64_t start);
     static int QueryEnabled(gc_alloc_context* acontext);
     static int QueryAutoScope(gc_alloc_context* acontext);
     static int s_enabled;

@@ -1731,6 +1731,10 @@ struct arena_state
     // thread id of the owner (both only for the use-after-reset report).
     uint64_t resets;
     uint64_t os_thread;
+    // GCArenaFlow: the flow this thread is attached to (its context holds a
+    // block of the flow's arena, or nothing, and saved_alloc_ptr/limit the
+    // thread's gen0 quantum), or null. Never set while state != arena_closed.
+    arena_flow* flow;
 
     ~arena_state() { delete escape_log; }
 };
@@ -1825,10 +1829,141 @@ enum arena_counter_id
     // Reuse mode: gen0 GCs started at a close because the bytes reset since
     // the last GC reached GCArenaResetGCBudget (arena_pace_reset_budget).
     arena_cnt_gcs_reset_budget = 66,
-    arena_cnt_count = 67
+    arena_cnt_count = 67,
     // 67 to 70 are the EE's enter back-off counters (vm/comutilnative.cpp),
     // read through the same GetArenaCounter QCall: enters it made inert,
     // probes, probes that reset, sites (per thread) currently backed off.
+
+    // Flow arenas (GCArenaFlow, see arena_flow).
+    arena_cnt_flows_begun = 71,
+    arena_cnt_flows_closed = 72,
+    // Retired arenas decided at a GC: nothing marked (every region released),
+    // or folded because something in them was marked (by why they were
+    // retired: closed, or full at the size cap).
+    arena_cnt_flow_reclaimed_whole = 73,
+    arena_cnt_flow_folded_survivors = 74,
+    // Open arenas folded at GC start: parked too many GCs, over the parked
+    // bytes cap, by a blocking gen2 GC.
+    arena_cnt_flow_folded_parked_gcs = 75,
+    arena_cnt_flow_folded_parked_cap = 76,
+    arena_cnt_flow_folded_full_gc = 77,
+    arena_cnt_flow_folded_size_cap = 78,
+    arena_cnt_flow_attaches = 79,
+    // Attaches to a flow another thread was attached to at the time.
+    arena_cnt_flow_fanout_attaches = 80,
+    // Further arenas a flow took because its arena reached the size cap.
+    arena_cnt_flow_further_arenas = 81,
+    // Arenas left in place by ephemeral GCs (flows and synchronous scopes),
+    // in the mark phase: bytes walked (the full walk, or the card scan with
+    // GCArenaCardScan), bytes in place, regions with no card set in their
+    // objects, regions with any card set (read from the card table).
+    arena_cnt_card_bytes_walked = 82,
+    arena_cnt_card_bytes_in_place = 83,
+    arena_cnt_card_regions_skipped = 84,
+    arena_cnt_card_regions_walked = 85,
+    // Bytes of retired flow arenas at GC start (summed over GCs), and the
+    // GCs that found any.
+    arena_cnt_flow_pending_bytes = 86,
+    arena_cnt_flow_pending_gcs = 87,
+    // Flow closes that took the synchronous reset at close.
+    arena_cnt_flow_fast_closes = 88,
+    // GCs started because retired flow bytes reached the pending budget.
+    arena_cnt_flow_gcs_budget = 89,
+    // Regions of retired arenas released whole and folded, and the bytes
+    // released.
+    arena_cnt_flow_regions_released = 90,
+    arena_cnt_flow_regions_folded = 91,
+    arena_cnt_flow_bytes_released = 92,
+    // Time spent walking (or card-scanning) arenas left in place, mark and
+    // relocate phases, in microseconds; ephemeral GCs that did.
+    arena_cnt_walk_micros = 93,
+    arena_cnt_walk_gcs = 94,
+    // Closes with another thread still attached.
+    arena_cnt_flow_close_attached = 95,
+    arena_cnt_flow_detaches = 96,
+    // Oracle checks of flow regions before release.
+    arena_cnt_flow_verify_checks = 97,
+    // Open flow bytes left in place at GC start (summed over GCs).
+    arena_cnt_flow_parked_bytes = 98,
+    arena_cnt_total = 100
+};
+
+// Flow arenas (GCArenaFlow): one arena per logical operation, shared by every
+// thread that runs it. The EE attaches a thread when it installs an
+// ExecutionContext that carries the flow's token and detaches it when it
+// removes it (GCHeap::ArenaFlowSwitch). Each attached thread allocates from
+// its own block of the flow's current arena, handed out under the flow's lock
+// (and the owning heap's more_space_lock_soh for a new region). The block of
+// the last thread to detach is kept on the flow (the travelling block) and
+// handed to the next thread that attaches alone.
+//
+// An open flow's regions are encoded gen2, on no generation list, and left in
+// place by an ephemeral GC like an open synchronous scope: their references
+// into the condemned generations are found through cards (arena_card_scan).
+// Close (and a full arena) retires the arena: its regions join
+// arena_pending_list. At the next GC they are condemned as gen0 for marking
+// (arena_on_gc_start); after marking, a region with nothing marked is
+// released whole and one with marked objects is folded into gen0
+// (arena_flow_decide_pending). Nothing is ever freed on any other basis.
+enum arena_flow_state : uint8_t
+{
+    arena_flow_free = 0,
+    arena_flow_open = 1,
+    arena_flow_closed = 2
+};
+
+// Why an arena was retired (arena_retired::reason).
+enum arena_retire_reason : uint8_t
+{
+    arena_retire_close = 0,
+    arena_retire_size_cap = 1
+};
+
+// A retired arena waiting for the next GC's decision. Records are pooled and
+// never freed (a GC can recycle one without calling the allocator).
+struct arena_retired
+{
+    heap_segment* head;
+    size_t bytes;
+    arena_retired* next;
+    uint8_t reason;
+};
+
+struct arena_flow
+{
+#ifdef MULTIPLE_HEAPS
+    // The heap that owns the current arena's regions (taken from, locked for
+    // a new region, folded into). Changed only with the EE suspended (heap
+    // count change, see arena_rehome) or at begin.
+    gc_heap* heap;
+#endif //MULTIPLE_HEAPS
+    // Slot index + 1 in the low 20 bits, a reuse generation in the high 12
+    // (arena_flow_token_of). 0 is never a token.
+    uint32_t token;
+    uint8_t fstate;
+    // Only the opening thread was ever attached (the synchronous fast path at
+    // close is possible).
+    bool single_thread;
+    // A spin lock held only in cooperative mode, never across anything that
+    // can wait or start a GC (taken after more_space_lock_soh, never before).
+    volatile int32_t lock;
+    int32_t attached;
+    // Consecutive GCs that found the flow open, not attached and holding objects.
+    uint32_t parked_gcs;
+    // The current arena: regions linked through heap_segment_next, tail being
+    // allocated from, bytes handed out from it.
+    heap_segment* head;
+    heap_segment* tail;
+    size_t bytes;
+    // The travelling block: unused part of the last detached thread's block.
+    uint8_t* block_ptr;
+    uint8_t* block_limit;
+    // The context of the thread that opened the flow (fast path at close).
+    gc_alloc_context* opener;
+    // Open flows (arena_flow_list).
+    arena_flow* next;
+    arena_flow* prev;
+    arena_flow* next_free;
 };
 
 // Outcome of gc_heap::arena_exit.
@@ -2803,6 +2938,52 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_end_divert (alloc_context* acontext, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_on_gc_start ();
     PER_HEAP_METHOD void arena_walk_objects (card_fn fn, bool relocating);
+    PER_HEAP_METHOD size_t arena_walk_region (heap_segment* region, card_fn fn, bool relocating, size_t& n_gen, size_t& cg_pointers_found);
+    // Card scan of the arenas left in place (replaces the full walk; see
+    // arena_card_scan in allocation.cpp) and its cross-check.
+    PER_HEAP_METHOD void arena_card_scan (card_fn fn, bool relocating);
+    PER_HEAP_METHOD size_t arena_card_scan_region (heap_segment* region, card_fn fn, bool relocating);
+    PER_HEAP_ISOLATED_METHOD bool arena_region_has_card_p (heap_segment* region);
+    // An arena region left in place by this GC (encoded gen2): references to
+    // it keep their cards (mark_through_cards_helper, check_demotion_helper).
+    PER_HEAP_ISOLATED_METHOD bool arena_card_child_p (uint8_t* child);
+    PER_HEAP_ISOLATED_METHOD void arena_extend_gc_range (uint8_t*& low, uint8_t*& high, bool pending_only);
+    // Flow arenas (GCArenaFlow, see arena_flow).
+    PER_HEAP_ISOLATED_METHOD uint32_t arena_flow_begin (alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD int arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t flags);
+    PER_HEAP_ISOLATED_METHOD size_t arena_flow_close_ranges (alloc_context* acontext, uint32_t token, uint8_t** ranges, size_t max_ranges);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_reset_fast (arena_flow* flow);
+    PER_HEAP_ISOLATED_METHOD int arena_flow_switch (alloc_context* acontext, uint32_t token, bool may_create);
+    PER_HEAP_ISOLATED_METHOD arena_flow* arena_flow_lookup (uint32_t token);
+    PER_HEAP_ISOLATED_METHOD arena_state* arena_state_for (alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_lock (arena_flow* flow);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_unlock (arena_flow* flow);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_global_lock ();
+    PER_HEAP_ISOLATED_METHOD void arena_flow_global_unlock ();
+    PER_HEAP_ISOLATED_METHOD bool arena_flow_attach (arena_state* arena, alloc_context* acontext, arena_flow* flow, uint32_t token);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_detach (arena_state* arena, alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_trim_block (uint8_t* point, uint8_t* limit);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_free (arena_flow* flow);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_retire_arena (arena_flow* flow, uint8_t reason);
+    PER_HEAP_METHOD bool arena_flow_try_allocate (arena_state* arena, alloc_context* acontext, size_t size,
+                                                  uint32_t flags, int align_const);
+    PER_HEAP_METHOD heap_segment* arena_flow_new_region (arena_flow* flow);
+    PER_HEAP_METHOD void arena_flow_fix_blocks (BOOL for_gc_p, BOOL repair_p);
+    PER_HEAP_ISOLATED_METHOD size_t arena_flow_fold_open (arena_flow* flow);
+    PER_HEAP_ISOLATED_METHOD bool arena_flow_on_gc_start (bool full_gc_p);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_decide_pending ();
+    PER_HEAP_ISOLATED_METHOD size_t arena_flow_region_survived (heap_segment* region);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_fold_region_after_mark (heap_segment* region, size_t survived);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_release_region (heap_segment* region);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_verify_release ();
+    PER_HEAP_ISOLATED_METHOD bool arena_flow_verify_objects (heap_segment* region, bool marked_only, int align_const);
+    static void arena_flow_verify_root (Object** ppObject, ScanContext* sc, uint32_t flags);
+    static void arena_flow_verify_handle (Object** pRef, Object* pSec, uint32_t flags, ScanContext* sc, bool isDependent);
+    PER_HEAP_ISOLATED_METHOD bool arena_flow_condemned_p (uint8_t* o);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_pace_pending ();
+    PER_HEAP_ISOLATED_METHOD size_t arena_flow_pending_budget ();
+    PER_HEAP_ISOLATED_METHOD arena_retired* arena_retired_new ();
+    PER_HEAP_ISOLATED_METHOD size_t arena_in_place_bytes ();
     PER_HEAP_ISOLATED_METHOD bool arena_rejuvenate_handles_p ();
     PER_HEAP_ISOLATED_METHOD bool arena_owns_p (arena_state* arena, uint8_t* o);
     PER_HEAP_METHOD bool arena_check_region_objects (heap_segment* region, int align_const, arena_state* arena);
@@ -2828,7 +3009,7 @@ private:
     // True when some arena state is not idle (see arena_busy_count), or
     // GCArenaPoisonReset holds regions in quarantine (whose committed bytes
     // the committed-bytes verification must count).
-    PER_HEAP_ISOLATED_METHOD bool arena_any_busy_p () { return (arena_busy_count != 0) || (arena_quarantine_count != 0); }
+    PER_HEAP_ISOLATED_METHOD bool arena_any_busy_p () { return (arena_busy_count != 0) || (arena_quarantine_count != 0) || (arena_flow_busy != 0); }
     PER_HEAP_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
     // Safe reset (GCArenaSafeReset, see arena_state).
     PER_HEAP_ISOLATED_METHOD bool arena_initialize_escape_table ();
@@ -2964,7 +3145,54 @@ private:
     PER_HEAP_ISOLATED_FIELD_SINGLE_GC arena_state* arena_verify_target;
     // Open (active or spilled) scopes. See arena_state for the locking rules.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_state* arena_open_list;
-    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_counters[arena_cnt_count];
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_counters[arena_cnt_total];
+    // GCArenaFlow (see arena_flow). Flow arenas need the escape barrier for
+    // its cards (arena_safe_p and arena_safe_reset_covered_p).
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_enabled_p;
+    // GCArenaFlowParkGCs: an open flow found unattached at this many GCs in a
+    // row is folded. GCArenaFlowParkedCap: bytes of unattached open flows
+    // left in place by an ephemeral GC; the largest are folded beyond it.
+    // GCArenaFlowMaxSize: bytes of one arena before the flow takes a further
+    // one. GCArenaFlowPendingBudget (0 = the gen0 budget): retired bytes
+    // since the last GC that start a GC.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY uint32_t arena_flow_park_gcs;
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_flow_parked_cap;
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_flow_max_size;
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_flow_pending_budget_config;
+    // GCArenaCardScan: ephemeral GCs find the references of arenas left in
+    // place through cards (arena_card_scan) instead of the full walk.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_card_scan_p;
+    // Flow slots: arena_flow_table[i] is the flow of slot i (structures are
+    // never freed; a freed flow goes on arena_flow_free_list and its slot's
+    // generation advances, so stale tokens never match).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_flow** arena_flow_table;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED uint32_t arena_flow_slots_used;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_flow* arena_flow_free_list;
+    // Open flows (and closed ones still attached), linked through next/prev.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_flow* arena_flow_list;
+    // Retired arenas waiting for the next GC, and the record pool.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_retired* arena_pending_list;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_retired* arena_retired_pool;
+    // Bytes on arena_pending_list (the counter the pending budget reads).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_pending_bytes;
+    // Spin lock (cooperative mode only) for the table, the lists and the pool.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_flow_global_lock_word;
+    // Flows not free plus retired arenas pending: non-zero keeps the arena
+    // GC hooks running (arena_any_busy_p).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_flow_busy;
+    // Set by arena_on_gc_start for the current GC: retired regions were
+    // condemned as gen0 and must be decided after marking.
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC bool arena_pending_condemned_p;
+    // The regions being decided were taken off arena_pending_list here.
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC arena_retired* arena_deciding_list;
+    // Oracle for flow reclaim: set while it checks (EE suspended).
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC bool arena_flow_verify_found_p;
+    // Set by arena_on_gc_start when this GC leaves flow arena regions in
+    // place (encoded gen2 but logically younger, and referred to from older
+    // objects): the GC then keeps every card of a slot that refers into an
+    // arena region (arena_card_child_p, clear_gen1_cards, compact_phase), so
+    // the GC that condemns the region later finds those referrers.
+    PER_HEAP_ISOLATED_FIELD_SINGLE_GC bool arena_cards_p;
     // Set by arena_on_gc_start for the current GC: it is ephemeral and at
     // least one open arena with objects was left in place. Only meaningful
     // while arena_open_list is not empty.
@@ -6750,6 +6978,13 @@ struct loh_padding_obj
 // The region belongs to an open arena scope: it is on no generation's region
 // list and is encoded as gen2/plan gen2 in the region table (see ARENA_SCOPES).
 #define heap_segment_flags_arena         4096
+// With heap_segment_flags_arena: a region of a retired flow arena
+// (arena_pending_list). From GC start to the decision after marking it is
+// encoded gen0 (condemned) but still on no list.
+#define heap_segment_flags_arena_pending 8192
+// With heap_segment_flags_arena_pending, during the decision only: nothing in
+// the region was marked and it is about to be released (the oracle checks it).
+#define heap_segment_flags_arena_release 16384
 
 struct generation_region_info
 {
@@ -7496,6 +7731,14 @@ gc_heap::mark_through_cards_helper (uint8_t** poo, size_t& n_gen,
         dprintf (4, ("cg pointer %zx found, %zd so far",
                         (size_t)*poo, cg_pointers_found ));
     }
+#ifdef ARENA_SCOPES
+    else if ((child_object_gen == max_generation) && arena_cards_p && arena_card_child_p (saved_child_object))
+    {
+        // A reference into a flow arena left in place keeps its card: the
+        // arena reads as gen2 but is condemned when it is retired.
+        cg_pointers_found++;
+    }
+#endif //ARENA_SCOPES
 #else //USE_REGIONS
     assert (condemned_gen == -1);
     if ((gc_low <= *poo) && (gc_high > *poo))

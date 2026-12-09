@@ -779,7 +779,7 @@ namespace System.Runtime.CompilerServices
                 SynchronizationContext? suspendingSyncContext = stackState->LeafSynchronizationContext;
                 if (suspendingExecutionContext != currentThread._executionContext)
                 {
-                    currentThread._executionContext = suspendingExecutionContext;
+                    ExecutionContext.SetThreadContext(currentThread, suspendingExecutionContext);
                 }
 
                 if (suspendingSyncContext != currentThread._synchronizationContext)
@@ -1455,7 +1455,7 @@ namespace System.Runtime.CompilerServices
 
                 if (previousExecCtx != thread._executionContext)
                 {
-                    thread._executionContext = previousExecCtx;
+                    ExecutionContext.SetThreadContext(thread, previousExecCtx);
                 }
             }
         }
@@ -1702,7 +1702,7 @@ namespace System.Runtime.CompilerServices
 
                 if (previousExecCtx != threadExecCtx)
                 {
-                    thread._executionContext = previousExecCtx;
+                    ExecutionContext.SetThreadContext(thread, previousExecCtx);
                 }
             }
         }
@@ -1768,7 +1768,7 @@ namespace System.Runtime.CompilerServices
 
                 if (previousExecCtx != threadExecCtx)
                 {
-                    thread._executionContext = previousExecCtx;
+                    ExecutionContext.SetThreadContext(thread, previousExecCtx);
                 }
             }
         }

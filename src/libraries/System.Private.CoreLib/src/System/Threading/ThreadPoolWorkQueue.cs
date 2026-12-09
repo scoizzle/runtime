@@ -940,7 +940,7 @@ namespace System.Threading
             Thread currentThread = tl.currentThread;
 
             // Start on clean ExecutionContext and SynchronizationContext
-            currentThread._executionContext = null;
+            ExecutionContext.SetThreadContext(currentThread, null);
             currentThread._synchronizationContext = null;
 
             //

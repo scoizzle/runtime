@@ -4955,8 +4955,13 @@ void gc_heap::plan_phase (int condemned_gen_number)
         GCToEEInterface::DiagWalkSurvivors(__this, true);
 
         relocate_phase (condemned_gen_number, first_condemned_address);
-        compact_phase (condemned_gen_number, first_condemned_address,
-                       (!settings.demotion && settings.promotion));
+        bool clear_cards_p = (!settings.demotion && settings.promotion);
+#ifdef ARENA_SCOPES
+        // Survivors that refer into a flow arena left in place carry their
+        // cards to their new address (see check_demotion_helper).
+        clear_cards_p = clear_cards_p && !arena_cards_p;
+#endif //ARENA_SCOPES
+        compact_phase (condemned_gen_number, first_condemned_address, clear_cards_p);
         fix_generation_bounds (condemned_gen_number, consing_gen);
         assert (generation_allocation_limit (youngest_generation) ==
                 generation_allocation_pointer (youngest_generation));
