@@ -9,29 +9,34 @@ namespace System.Runtime
     /// <summary>
     /// Flow arena prototype (DOTNET_GCArenaFlow, with the safe-reset switches): an
     /// allocation scope that follows the logical operation across <c>await</c> and
-    /// thread hops. <see cref="Begin"/> creates a flow and installs on the current
-    /// thread an <see cref="ExecutionContext"/> that carries its token; every thread
-    /// that installs a context with that token allocates in the flow's arena until it
-    /// removes the context (ExecutionContext.SetThreadContext). <see cref="Dispose"/>
-    /// closes the flow: the GC releases the arena's regions at its next collection if
-    /// nothing in them is reachable, and folds them into gen0 otherwise.
+    /// thread hops. The flow is the value of an <see cref="AsyncLocal{T}"/> (this scope
+    /// object), so it travels with the <see cref="ExecutionContext"/> and the
+    /// AsyncLocal change notification attaches a thread to the flow when it installs
+    /// a context whose value is this scope, and detaches it when it removes it.
+    /// <see cref="Dispose"/> closes the flow: the GC releases the arena's regions at its
+    /// next collection if nothing in them is reachable, and folds them into gen0
+    /// otherwise.
     /// </summary>
     /// <remarks>
+    /// With flows off nothing here runs: <see cref="ExecutionContext"/> is unchanged,
+    /// and only the runtime-async context restores (which do not raise AsyncLocal
+    /// notifications) test <see cref="Enabled"/>.
     /// A class rather than a ref struct, so that it can live in an async state
     /// machine. Lifetime rules: a scope begun inside another flow is a separate flow
     /// and its <see cref="Dispose"/> puts the outer flow back on the current context;
     /// a scope begun while a synchronous scope is open on the thread attaches once the
     /// thread installs its context after that scope closed; dispose on any thread,
-    /// any number of times (the first closes); a scope never disposed is closed by
-    /// its finalizer once it is unreachable (and its flow, until then, is folded by
-    /// the GC after it has been parked for GCArenaFlowParkGCs collections).
+    /// any number of times (the first closes). A disposed scope's token is 0, so a
+    /// context captured inside a flow never attaches to a later flow. A scope never
+    /// disposed has no finalizer: the GC closes its flow after it has been parked for
+    /// GCArenaFlowParkGCs collections.
     /// </remarks>
     internal sealed class ArenaFlowScope : IDisposable
     {
-        // GC_ARENA_FLOW_ENABLED (gcinterface.h). Fixed for the life of the process; a
-        // static readonly the JIT folds, so that with flows off the ExecutionContext
-        // paths compile to the same code as without this feature.
+        // GC_ARENA_FLOW_ENABLED (gcinterface.h). Fixed for the life of the process.
         internal static readonly bool Enabled = GC._GetArenaCounter(-6) != 0;
+
+        private static readonly AsyncLocal<ArenaFlowScope?> s_flow = new AsyncLocal<ArenaFlowScope?>(OnFlowChanged);
 
         // The token of the flow this thread is attached to as far as it asked the
         // runtime (the runtime may have detached it since: a closed flow).
@@ -39,15 +44,14 @@ namespace System.Runtime
         private static uint t_attached;
 
         private uint _token;
-        private readonly uint _outer;
+        private ArenaFlowScope? _outer;
 
-        private ArenaFlowScope(uint token, uint outer)
+        private ArenaFlowScope(uint token)
         {
             _token = token;
-            _outer = outer;
         }
 
-        /// <summary>True until the scope is disposed (or finalized).</summary>
+        /// <summary>True until the scope is disposed.</summary>
         internal bool IsActive => _token != 0;
 
         /// <summary>The flow's token, 0 once disposed.</summary>
@@ -70,12 +74,13 @@ namespace System.Runtime
                 return null;
             }
 
-            Thread thread = Thread.CurrentThread;
-            ExecutionContext? current = thread._executionContext;
-            // Allocated before the thread attaches, so that the thread's context
-            // object is not one of the flow's objects.
-            var scope = new ArenaFlowScope(token, current?.ArenaFlowToken ?? 0);
-            ExecutionContext.SetThreadContext(thread, ExecutionContext.WithArenaFlow(current, token));
+            // Attach first, so that the scope object and the context the AsyncLocal
+            // creates for it are the flow's objects (allocated in its arena), not
+            // gen0 objects every state machine of the flow would refer to.
+            Switch(token);
+            var scope = new ArenaFlowScope(token);
+            scope._outer = s_flow.Value;
+            s_flow.Value = scope;
             return scope;
         }
 
@@ -88,35 +93,36 @@ namespace System.Runtime
                 return;
             }
 
-            GC.SuppressFinalize(this);
             // Close first: the runtime's synchronous fast path needs this thread
-            // still attached.
+            // still attached. Closing detaches it.
             GC._ArenaFlowCloseCore(token);
-
-            Thread thread = Thread.CurrentThread;
-            ExecutionContext? current = thread._executionContext;
-            if (current != null && current.ArenaFlowToken == token)
+            if (t_attached == token)
             {
-                ExecutionContext.SetThreadContext(thread, ExecutionContext.WithArenaFlow(current, _outer));
+                t_attached = 0;
+            }
+
+            if (s_flow.Value == this)
+            {
+                // The notification attaches the thread to the outer flow, if any.
+                s_flow.Value = _outer;
             }
         }
 
-        ~ArenaFlowScope()
+        private static void OnFlowChanged(AsyncLocalValueChangedArgs<ArenaFlowScope?> args)
         {
-            uint token = _token;
-            if (token != 0)
+            uint token = args.CurrentValue is { } scope ? scope._token : 0;
+            if (token != t_attached)
             {
-                _token = 0;
-                GC._ArenaFlowCloseCore(token);
+                Switch(token);
             }
         }
 
-        // Called by ExecutionContext.SetThreadContext after every write of
-        // Thread._executionContext, only when flows are enabled.
+        // After a store of Thread._executionContext that raises no AsyncLocal
+        // notification (the runtime-async restores), only when flows are enabled.
         [MethodImpl(MethodImplOptions.NoInlining)]
-        internal static void OnContextInstalled(ExecutionContext? executionContext)
+        internal static void OnContextStored()
         {
-            uint token = executionContext is null ? 0 : executionContext.ArenaFlowToken;
+            uint token = s_flow.Value is { } scope ? scope._token : 0;
             if (token != t_attached)
             {
                 Switch(token);

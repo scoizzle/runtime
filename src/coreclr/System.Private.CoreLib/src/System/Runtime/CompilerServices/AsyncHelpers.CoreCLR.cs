@@ -779,7 +779,11 @@ namespace System.Runtime.CompilerServices
                 SynchronizationContext? suspendingSyncContext = stackState->LeafSynchronizationContext;
                 if (suspendingExecutionContext != currentThread._executionContext)
                 {
-                    ExecutionContext.SetThreadContext(currentThread, suspendingExecutionContext);
+                    currentThread._executionContext = suspendingExecutionContext;
+                    if (System.Runtime.ArenaFlowScope.Enabled)
+                    {
+                        System.Runtime.ArenaFlowScope.OnContextStored();
+                    }
                 }
 
                 if (suspendingSyncContext != currentThread._synchronizationContext)
@@ -1455,7 +1459,11 @@ namespace System.Runtime.CompilerServices
 
                 if (previousExecCtx != thread._executionContext)
                 {
-                    ExecutionContext.SetThreadContext(thread, previousExecCtx);
+                    thread._executionContext = previousExecCtx;
+                    if (System.Runtime.ArenaFlowScope.Enabled)
+                    {
+                        System.Runtime.ArenaFlowScope.OnContextStored();
+                    }
                 }
             }
         }
@@ -1702,7 +1710,11 @@ namespace System.Runtime.CompilerServices
 
                 if (previousExecCtx != threadExecCtx)
                 {
-                    ExecutionContext.SetThreadContext(thread, previousExecCtx);
+                    thread._executionContext = previousExecCtx;
+                    if (System.Runtime.ArenaFlowScope.Enabled)
+                    {
+                        System.Runtime.ArenaFlowScope.OnContextStored();
+                    }
                 }
             }
         }
@@ -1768,7 +1780,11 @@ namespace System.Runtime.CompilerServices
 
                 if (previousExecCtx != threadExecCtx)
                 {
-                    ExecutionContext.SetThreadContext(thread, previousExecCtx);
+                    thread._executionContext = previousExecCtx;
+                    if (System.Runtime.ArenaFlowScope.Enabled)
+                    {
+                        System.Runtime.ArenaFlowScope.OnContextStored();
+                    }
                 }
             }
         }

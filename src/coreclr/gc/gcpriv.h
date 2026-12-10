@@ -1655,6 +1655,7 @@ struct arena_quarantine_entry
 };
 
 struct arena_flow;
+class arena_flow_timer;
 
 enum arena_scope_state : uint8_t
 {
@@ -1896,6 +1897,9 @@ enum arena_counter_id
     // GCs where the flow oracle's counting mode kept a region it rescued
     // (arena_flow_keep_rescued).
     arena_cnt_flow_verify_rescued = 101,
+    // Flows closed by the GC because they stayed parked GCArenaFlowParkGCs
+    // collections (the scope has no finalizer).
+    arena_cnt_flow_closed_parked = 102,
     // GCArenaCardCensus (arena_card_census_object): slots under a set card,
     // slots whose child is condemned under a set card and under a clear card,
     // slots of pairs beyond the table; then 8 entries of (referrer method
@@ -1905,7 +1909,17 @@ enum arena_counter_id
     arena_cnt_census_need_uncarded = 106,
     arena_cnt_census_other = 107,
     arena_cnt_census_first = 112,
-    arena_cnt_total = 136
+    // GCArenaFlowTiming (diagnostic): calls and hires ticks of arena_flow_begin,
+    // arena_flow_close, arena_flow_switch, arena_flow_new_region,
+    // arena_flow_release_region and arena_flow_retire_arena; the tick frequency.
+    arena_cnt_timing_begin = 136,
+    arena_cnt_timing_close = 138,
+    arena_cnt_timing_switch = 140,
+    arena_cnt_timing_new_region = 142,
+    arena_cnt_timing_release_region = 144,
+    arena_cnt_timing_retire = 146,
+    arena_cnt_timing_frequency = 148,
+    arena_cnt_total = 150
 };
 
 // Flow arenas (GCArenaFlow): one arena per logical operation, shared by every
@@ -2019,6 +2033,7 @@ enum arena_violation_kind
 class gc_heap
 {
     friend class GCHeap;
+    friend class arena_flow_timer;
 #ifdef FEATURE_PREMORTEM_FINALIZATION
     friend class CFinalize;
 #endif // FEATURE_PREMORTEM_FINALIZATION
@@ -3233,6 +3248,8 @@ private:
     PER_HEAP_ISOLATED_FIELD_MAINTAINED bool arena_retired_reserve_idle_p;
     // GCArenaCardCensus (diagnostic, see arena_card_census_object).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_card_census_p;
+    // GCArenaFlowTiming (diagnostic, see arena_flow_timer).
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_timing_p;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_card_census_lock;
     // Bytes on arena_pending_list (the counter the pending budget reads).
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_pending_bytes;

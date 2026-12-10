@@ -1451,6 +1451,7 @@ uint32_t     gc_heap::arena_flow_free_count = 0;
 arena_retired* gc_heap::arena_retired_reserve = nullptr;
 bool         gc_heap::arena_retired_reserve_idle_p = false;
 bool         gc_heap::arena_card_census_p = false;
+bool         gc_heap::arena_flow_timing_p = false;
 int32_t      gc_heap::arena_card_census_lock = 0;
 arena_flow*  gc_heap::arena_flow_list = nullptr;
 arena_retired* gc_heap::arena_pending_list = nullptr;

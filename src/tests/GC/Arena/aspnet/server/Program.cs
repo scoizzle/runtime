@@ -453,7 +453,7 @@ static class ArenaApi
     public static Func<bool> Enter = static () => false;
     public static Action Exit = static () => { };
     public static Func<int, long> Counter = static _ => 0;
-    public const int CounterCount = 136; // arena_cnt_total in src/coreclr/gc/gcpriv.h
+    public const int CounterCount = 150; // arena_cnt_total in src/coreclr/gc/gcpriv.h
 
     public static void Bind()
     {
@@ -1040,7 +1040,14 @@ static class Instr
                 ["cardedObjectBytes_99"] = delta[99],
                 ["cardedObjectBytesPerCardedRegion"] = delta[85] > 0 ? (double)delta[99] / delta[85] : null,
                 ["walkedBytesPerRegion"] = (delta[84] + delta[85]) > 0 ? (double)delta[82] / (delta[84] + delta[85]) : null,
-                ["overflowRescanned_100"] = delta[100], ["oracleRescues_101"] = delta[101],
+                ["overflowRescanned_100"] = delta[100], ["oracleRescues_101"] = delta[101], ["closedParked_102"] = delta[102],
+            },
+            // GCArenaFlowTiming=1: calls and nanoseconds per call of the flow entry points.
+            ["flowTiming"] = now[148] == 0 ? null : new Dictionary<string, object?>
+            {
+                ["begin"] = Timing(delta, 136, now[148]), ["close"] = Timing(delta, 138, now[148]),
+                ["switch"] = Timing(delta, 140, now[148]), ["newRegion"] = Timing(delta, 142, now[148]),
+                ["releaseRegion"] = Timing(delta, 144, now[148]), ["retire"] = Timing(delta, 146, now[148]),
             },
             // GCArenaCardCensus=1 (the mark-phase walk of arenas left in place): slots under a set
             // card, slots whose child is condemned under a set card and under a clear card, and the
@@ -1064,6 +1071,13 @@ static class Instr
         };
         return r;
     }
+
+    static Dictionary<string, object?> Timing(long[] delta, int id, long frequency) => new Dictionary<string, object?>
+    {
+        ["calls"] = delta[id],
+        ["nsPerCall"] = delta[id] > 0 ? delta[id + 1] * 1e9 / frequency / delta[id] : null,
+        ["msTotal"] = delta[id + 1] * 1e3 / frequency,
+    };
 
     static string TypeName(long methodTable)
     {

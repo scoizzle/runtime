@@ -511,3 +511,80 @@ branch folds). `AggressiveInlining` on it fixes this and changes PGO-on code els
   was condemned) is exactly what relocation needs; fall back to the full walk if the list overflows.
 - **Store paths this stage adds:** none in managed code. In the GC, the counting oracle sets the
   card of a slot it finds (`arena_flow_verify_objects`); the census reads only.
+
+## Stage C: designs proposed for review (not built)
+
+### Shared regions for small flows
+
+**What.** A flow starts in a per-heap shared flow region: each block it takes (one quantum) is
+carved from the heap's current shared region, which many flows use. A flow that reaches a threshold
+(proposed 64 KB) takes private regions from then on, as today. The aim is `/work`: 5.3 KB per flow
+in a whole 4 MB region, where pause, RSS and much of the per-flow cost follow the region count.
+
+**Membership.** A shared region keeps a count of the flows that still hold a block in it
+(incremented when a block is handed to a flow, decremented when that flow retires its arena: close,
+size cap, or the park fold), under the heap's `more_space_lock_soh`, which every block hand-out
+already holds. A flow lists the shared regions it took blocks from (at most a few, since it moves to
+private regions at the threshold).
+
+**When such a region may be condemned.** Only when its count is zero: every flow that allocated in
+it has retired. Until then it stays in place like an open flow's region (encoded gen2, on no
+generation list, walked as roots by the full walk or card scan, its referrers' cards kept), and the
+objects of flows that closed earlier stay in it, treated as live. When the last flow retires, the
+region joins `arena_pending_list` as a unit and the next GC condemns it like any retired region.
+A region still open for hand-out (the heap's current shared region) is first sealed: no further
+blocks.
+
+**What 'nothing marked' means for it.** The same as for a private region, over the whole region: at
+the deciding GC every object of every flow that used it is condemned, so nothing marked means no
+reachable reference to any of them (the stage A argument applies unchanged, because the argument is
+about a condemned region, not about a flow). Something marked folds the whole region, including dead
+objects of other flows, which the plan phase then frees as ordinary gen0 garbage.
+
+**The synchronous fast path** is not used for a flow that holds a block in a shared region: it
+resets a flow's regions at close without a GC, which needs the flow to own them. A flow that
+reached private regions keeps it for those only if it holds no shared block.
+
+**The parked limits.** A parked flow past the limit folds its arena; for a shared region that means
+folding the whole region, including the open blocks of other flows: always safe (folding never
+frees), and each such flow drops the region from its list and allocates elsewhere. The parked cap
+counts a shared region's bytes once.
+
+**What changes in the safety argument.** Only the condition for condemning a region (count zero,
+sealed) and the fold of shared regions; marking, the decision, the oracle and the cards are as now.
+The risk is in the count. Reachable objects of a flow still open are marked through its roots
+(stack, context, in-place arenas are walked as roots), so a wrong count does not by itself free a
+reachable object; the danger is a flow that keeps allocating into a region after the region was
+released (a block handed out without an increment, or a decrement before the flow's last block in
+it is retired). That is a use after release, which poison mode detects (released regions are
+quarantined and poisoned) and which the oracle cannot see. So the count needs its own check: in the
+Checked build, a GC that condemns a shared region asserts that no open flow lists it and no context
+holds a block in it.
+
+### The watermark for parked flows (the card scan made independent of the store catalogue)
+
+**What.** Each open flow region gets a mark at each GC: its `allocated` at the end of that GC.
+At the next ephemeral GC the objects above the mark (allocated since) are walked in full; those
+below are card-scanned (only slots under set cards).
+
+**Conditions for soundness** (all needed):
+1. Every object allocated after a GC lies above that GC's mark. Contexts and travelling blocks are
+   retired at GC start (`fix_allocation_contexts`, `arena_flow_fix_blocks`), and blocks are handed
+   out from `allocated` upward, so yes.
+2. When an object crosses the mark (its first card-scanned GC follows the full walk), the full walk
+   sets the card of every slot whose child is in a condemned generation, **or in any other arena
+   region** (open or retired: a reference into an open flow needs no card now but does once that
+   flow retires and its region is condemned), and the card of the object's start if its type is
+   collectible (what `check_class_object_demotion` does for a promoted object).
+3. Those cards are never cleared while their slots refer into an arena region (as `arena_cards_p`
+   keeps them now; the stock clearing rule counts a reference into an arena region as younger).
+4. A store into an object below the mark goes through the write barrier (it sets the card for an
+   ephemeral or arena referent). Stores that skip the barrier because the destination is believed
+   fresh must happen with no GC between the allocation and the store, so the object is still above
+   the mark. The stock GC already relies on that for objects that survive a GC.
+5. Relocation updates slots exactly as marking visited them (full above, carded below), and the
+   mark moves to `allocated` only after the GC.
+
+Under these, a slot below the mark that refers to a condemned object always has its card set, so
+the card scan finds every reference the full walk would, without trusting the store catalogue for
+the risk class it exists for (barrier-less fills of fresh objects).

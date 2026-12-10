@@ -5981,6 +5981,11 @@ void gc_heap::arena_initialize()
     arena_retired_reserve = nullptr;
     arena_retired_reserve_idle_p = false;
     arena_card_census_p = arena_enabled_p && (GCConfig::GetGCArenaCardCensus() != 0);
+    arena_flow_timing_p = arena_enabled_p && (GCConfig::GetGCArenaFlowTiming() != 0);
+    if (arena_flow_timing_p)
+    {
+        arena_counters[arena_cnt_timing_frequency] = minipal_hires_tick_frequency();
+    }
     arena_card_census_lock = 0;
     arena_pending_bytes = 0;
     arena_flow_global_lock_word = 0;
@@ -9762,8 +9767,28 @@ arena_retired* gc_heap::arena_retired_new()
 // or no flow can be created. Does not attach: the EE installs the
 // ExecutionContext that carries the token and attaches through
 // arena_flow_switch.
+// GCArenaFlowTiming: counts a call and its hires ticks into the counter pair
+// starting at id when the scope ends.
+class arena_flow_timer
+{
+    int id;
+    int64_t start;
+public:
+    arena_flow_timer (int counter_id) : id (counter_id), start (gc_heap::arena_flow_timing_p ? minipal_hires_ticks () : 0) {}
+    ~arena_flow_timer ()
+    {
+        if (gc_heap::arena_flow_timing_p)
+        {
+            int64_t ticks = minipal_hires_ticks () - start;
+            Interlocked::ExchangeAdd64 (&gc_heap::arena_counters[id], (int64_t)1);
+            Interlocked::ExchangeAdd64 (&gc_heap::arena_counters[id + 1], ticks);
+        }
+    }
+};
+
 uint32_t gc_heap::arena_flow_begin (alloc_context* acontext)
 {
+    arena_flow_timer timer (arena_cnt_timing_begin);
     if (!arena_flow_enabled_p || !arena_safe_reset_covered_p || (acontext == nullptr) ||
         (arena_flow_table == nullptr) || (settings.pause_mode == pause_no_gc)
 #ifdef BACKGROUND_GC
@@ -9938,6 +9963,7 @@ void gc_heap::arena_flow_trim_block (uint8_t* point, uint8_t* limit)
 // contexts before it condemns the regions.
 void gc_heap::arena_flow_retire_arena (arena_flow* flow, uint8_t reason)
 {
+    arena_flow_timer timer (arena_cnt_timing_retire);
     heap_segment* head = flow->head;
     flow->head = nullptr;
     flow->tail = nullptr;
@@ -10113,6 +10139,7 @@ void gc_heap::arena_flow_detach (arena_state* arena, alloc_context* acontext)
 // may_create that returns -1.
 int gc_heap::arena_flow_switch (alloc_context* acontext, uint32_t token, bool may_create)
 {
+    arena_flow_timer timer (arena_cnt_timing_switch);
     if (acontext == nullptr)
     {
         return 0;
@@ -10264,6 +10291,7 @@ void gc_heap::arena_flow_reset_fast (arena_flow* flow)
 // the flow was open.
 int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t flags)
 {
+    arena_flow_timer timer (arena_cnt_timing_close);
     arena_flow* flow = arena_flow_lookup (token);
     if (flow == nullptr)
     {
@@ -10505,6 +10533,7 @@ void gc_heap::arena_flow_pace_pending()
 // at -1 (arena allocation keeps none), escape byte clean.
 heap_segment* gc_heap::arena_flow_new_region (arena_flow* flow)
 {
+    arena_flow_timer timer (arena_cnt_timing_new_region);
 #ifdef MULTIPLE_HEAPS
     assert (flow->heap == this);
 #endif //MULTIPLE_HEAPS
@@ -10804,10 +10833,24 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
     // Open flows.
     size_t parked = 0;
     arena_flow* last = nullptr;
-    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    arena_flow* next_flow = nullptr;
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = next_flow)
     {
-        last = flow;
+        next_flow = flow->next;
         assert (flow->block_ptr == nullptr);
+        if ((flow->fstate == arena_flow_open) && (flow->attached == 0) && (flow->head == nullptr))
+        {
+            // Open, parked and holding nothing: count it towards the park limit
+            // too, so that a scope that is never disposed is closed.
+            flow->parked_gcs++;
+            if ((arena_flow_park_gcs != 0) && (flow->parked_gcs >= arena_flow_park_gcs))
+            {
+                flow->fstate = arena_flow_closed;
+                arena_flow_recycle (flow);
+                arena_count (arena_cnt_flow_closed_parked, 1);
+                continue;
+            }
+        }
         if ((flow->fstate != arena_flow_open) || (flow->head == nullptr))
         {
             continue;
@@ -10823,8 +10866,15 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
             flow->parked_gcs++;
             if ((arena_flow_park_gcs != 0) && (flow->parked_gcs >= arena_flow_park_gcs))
             {
+                // Parked too long: its objects become gen0 objects, and the flow
+                // is closed (there is no finalizer to close a scope that is never
+                // disposed; a flow that is resumed later allocates in gen0, and
+                // its Dispose finds the token no longer matching).
                 arena_flow_fold_open (flow);
                 arena_count (arena_cnt_flow_folded_parked_gcs, 1);
+                flow->fstate = arena_flow_closed;
+                arena_flow_recycle (flow);
+                arena_count (arena_cnt_flow_closed_parked, 1);
                 continue;
             }
             // Bytes in use (the travelling block was given back above).
@@ -10837,6 +10887,12 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
         {
             flow->parked_gcs = 0;
         }
+    }
+
+    // The oldest flow still on the list (some were closed and unlinked above).
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        last = flow;
     }
 
     // GCArenaFlowParkedCap: fold the oldest parked flows beyond it (the list
@@ -10957,6 +11013,7 @@ void gc_heap::arena_flow_fold_region_after_mark (heap_segment* region, size_t su
 // suspended): to the free list, or to the quarantine in poison mode.
 void gc_heap::arena_flow_release_region (heap_segment* region)
 {
+    arena_flow_timer timer (arena_cnt_timing_release_region);
 #ifdef MULTIPLE_HEAPS
     gc_heap* hp = heap_segment_heap (region);
 #else
