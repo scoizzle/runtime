@@ -218,7 +218,7 @@ internal static class Program
     private const int VerifyChecks = 97;
     private const int FlowEnabledId = -6;
 
-    private static readonly int[] s_reportIds = { 4, 5, 53, 100, 102, 103, 108, 109, 110, 111, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98 };
+    private static readonly int[] s_reportIds = { 4, 5, 53, 100, 102, 103, 108, 109, 110, 111, 150, 151, 152, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98 };
 
     private static bool s_enabled;
     private static bool s_countMode;
@@ -1540,6 +1540,52 @@ internal static class Program
             Churn();
             GC.Collect(1);
             CheckHolder(h, "shared-walk-gen0-child (closed)");
+        }, ref failures);
+
+        Run("sized-flow-private", only, () =>
+        {
+            // (d) A size hint at or above the shared limit: the flow takes private
+            // regions from the start, never a shared block, and is not hybrid; the
+            // same work without a hint starts shared and becomes hybrid.
+            MethodInfo sized = s_flowType.GetMethod("BeginSized", BindingFlags.NonPublic | BindingFlags.Static);
+            PropertyInfo bytesProp = s_flowType.GetProperty("BytesAllocated", BindingFlags.NonPublic | BindingFlags.Instance);
+            Require(sized != null && bytesProp != null, "sized-flow-private: BeginSized or BytesAllocated not found");
+            var kept = new List<Payload>();
+            long blocks = C(SharedBlocks), hinted = C(152), hybrid = C(150);
+            object scope = sized.Invoke(null, new object[] { 1L << 20 });
+            using ((IDisposable)scope ?? new NoScope())
+            {
+                for (int i = 0; i < 40; i++)
+                {
+                    kept.Add(Payload.Make(2000 + i * 4, 64));
+                }
+            }
+            long bytes = scope != null ? (long)bytesProp.GetValue(scope) : 0;
+            if (s_enabled)
+            {
+                Require(C(SharedBlocks) == blocks, "sized-flow-private: a hinted flow took a shared block");
+                Require(C(152) > hinted, "sized-flow-private: the hinted flow was not counted as private");
+                Require(C(150) == hybrid, "sized-flow-private: the hinted flow became hybrid");
+                Require(bytes >= 40 * 3 * 64 * 8, "sized-flow-private: BytesAllocated " + bytes + " is less than the flow allocated");
+            }
+            using (Begin())
+            {
+                for (int i = 0; i < 40; i++)
+                {
+                    kept.Add(Payload.Make(3000 + i * 4, 64));
+                }
+            }
+            if (s_enabled)
+            {
+                Require(C(150) > hybrid, "sized-flow-private: the unhinted flow did not become hybrid");
+            }
+            GC.Collect(0);
+            Churn();
+            for (int i = 0; i < 40; i++)
+            {
+                Payload.Check(kept[i], 2000 + i * 4, 64, "sized-flow-private hinted");
+                Payload.Check(kept[40 + i], 3000 + i * 4, 64, "sized-flow-private unhinted");
+            }
         }, ref failures);
 
         Run("shared-many-flows", only, () =>
