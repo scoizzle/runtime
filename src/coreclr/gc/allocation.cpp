@@ -6026,6 +6026,7 @@ void gc_heap::arena_initialize()
         {
             arena_retired_reserve->head = nullptr;
             arena_retired_reserve->next = nullptr;
+            arena_retired_reserve->hybrid = false;
             arena_retired_reserve_idle_p = true;
         }
     }
@@ -9874,6 +9875,7 @@ arena_retired* gc_heap::arena_retired_new()
         r->next = nullptr;
         r->bytes = 0;
         r->reason = arena_retire_close;
+        r->hybrid = false;
     }
     return r;
 }
@@ -9902,7 +9904,7 @@ public:
     }
 };
 
-uint32_t gc_heap::arena_flow_begin (alloc_context* acontext)
+uint32_t gc_heap::arena_flow_begin (alloc_context* acontext, size_t size_hint)
 {
     arena_flow_timer timer (arena_cnt_timing_begin);
     if (!arena_flow_enabled_p || !arena_safe_reset_covered_p || (acontext == nullptr) ||
@@ -9995,8 +9997,16 @@ uint32_t gc_heap::arena_flow_begin (alloc_context* acontext)
     flow->single_thread = true;
     flow->next_free = nullptr;
     flow->nshared = 0;
-    flow->private_mode = !arena_flow_shared_p;
     flow->shared_bytes = 0;
+    flow->total_bytes = 0;
+    flow->hybrid = false;
+    // A size hint at or above the shared limit: private regions from the
+    // start, so the flow never becomes hybrid.
+    flow->private_mode = !arena_flow_shared_p || ((size_hint != 0) && (size_hint >= arena_flow_shared_limit));
+    if (arena_flow_shared_p && flow->private_mode)
+    {
+        arena_count (arena_cnt_flow_hinted_private, 1);
+    }
 #ifdef MULTIPLE_HEAPS
     flow->heap = arena_heap_for_enter (acontext);
 #endif //MULTIPLE_HEAPS
@@ -10136,6 +10146,7 @@ void gc_heap::arena_flow_retire_arena (arena_flow* flow, uint8_t reason)
             r->head = nullptr;
             r->bytes = 0;
             r->reason = reason;
+            r->hybrid = false;
             r->next = arena_pending_list;
             arena_pending_list = r;
             Interlocked::Increment (&arena_flow_busy);
@@ -10143,12 +10154,14 @@ void gc_heap::arena_flow_retire_arena (arena_flow* flow, uint8_t reason)
         heap_segment_next (last) = r->head;
         r->head = head;
         r->bytes += bytes;
+        r->hybrid = r->hybrid || flow->hybrid;
     }
     else
     {
         r->head = head;
         r->bytes = bytes;
         r->reason = reason;
+        r->hybrid = flow->hybrid;
         r->next = arena_pending_list;
         arena_pending_list = r;
         Interlocked::Increment (&arena_flow_busy);
@@ -10411,13 +10424,22 @@ void gc_heap::arena_flow_reset_fast (arena_flow* flow)
 // retired for the next GC (or reset at once on the synchronous fast path),
 // and the flow structure is freed once no thread is attached. Returns 1 if
 // the flow was open.
-int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t flags)
+int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t flags, size_t* bytes)
 {
     arena_flow_timer timer (arena_cnt_timing_close);
+    if (bytes != nullptr)
+    {
+        *bytes = 0;
+    }
     arena_flow* flow = arena_flow_lookup (token);
     if (flow == nullptr)
     {
         return 0;
+    }
+    if (bytes != nullptr)
+    {
+        // A hint for the caller: read without the flow's lock.
+        *bytes = VolatileLoadWithoutBarrier (&flow->total_bytes);
     }
 
     arena_state* arena = arena_of (acontext);
@@ -10705,6 +10727,18 @@ heap_segment* gc_heap::arena_flow_new_region (arena_flow* flow)
     return region;
 }
 
+// The flow takes private regions from now on; it is hybrid if it already took
+// shared blocks (flow lock held).
+void gc_heap::arena_flow_set_private (arena_flow* flow)
+{
+    flow->private_mode = true;
+    if ((flow->shared_bytes != 0) && !flow->hybrid)
+    {
+        flow->hybrid = true;
+        arena_count (arena_cnt_flow_hybrid, 1);
+    }
+}
+
 // GCArenaFlowShared: a block for a small flow from this heap's current shared
 // region (more_space_lock_soh of this heap and the flow's lock are held).
 // Returns true when the context has a block and both locks were released (by
@@ -10721,7 +10755,7 @@ bool gc_heap::arena_flow_shared_allocate (arena_flow* flow, alloc_context* acont
     size_t block = min (max (allocation_quantum, padded_size), arena_context_cap());
     if ((flow->shared_bytes + block) > arena_flow_shared_limit)
     {
-        flow->private_mode = true;
+        arena_flow_set_private (flow);
         return false;
     }
 
@@ -10743,7 +10777,7 @@ bool gc_heap::arena_flow_shared_allocate (arena_flow* flow, alloc_context* acont
                 }
                 if ((i == flow->nshared) && (flow->nshared == arena_flow_max_shared))
                 {
-                    flow->private_mode = true;
+                    arena_flow_set_private (flow);
                     return false;
                 }
 
@@ -10751,7 +10785,7 @@ bool gc_heap::arena_flow_shared_allocate (arena_flow* flow, alloc_context* acont
                 size_t limit = min (desired, (size_t)(end - allocated));
                 if (!grow_heap_segment (region, allocated + limit))
                 {
-                    flow->private_mode = true;
+                    arena_flow_set_private (flow);
                     return false;
                 }
                 if (i == flow->nshared)
@@ -10765,6 +10799,7 @@ bool gc_heap::arena_flow_shared_allocate (arena_flow* flow, alloc_context* acont
                             ((limit == padded_size) && (size <= loh_size_threshold)));
                 heap_segment_allocated (region) = allocated + limit;
                 flow->shared_bytes += limit;
+                flow->total_bytes += limit;
                 arena_flow_unlock (flow);
                 arena_count (arena_cnt_bytes_allocated, (int64_t)limit);
                 arena_count (arena_cnt_shared_blocks, 1);
@@ -10783,7 +10818,7 @@ bool gc_heap::arena_flow_shared_allocate (arena_flow* flow, alloc_context* acont
         arena_shared_current = s;
     }
 
-    flow->private_mode = true;
+    arena_flow_set_private (flow);
     return false;
 }
 
@@ -11104,6 +11139,7 @@ bool gc_heap::arena_flow_try_allocate (arena_state* arena, alloc_context* aconte
                             ((limit == padded_size) && (size <= loh_size_threshold)));
                     heap_segment_allocated (region) = allocated + limit;
                     flow->bytes += limit;
+                    flow->total_bytes += limit;
                     arena_flow_unlock (flow);
                     arena_count (arena_cnt_bytes_allocated, (int64_t)limit);
 
@@ -11591,6 +11627,10 @@ void gc_heap::arena_flow_decide_pending()
             {
                 whole_p = false;
                 arena_count (arena_cnt_flow_regions_folded, 1);
+                if (r->hybrid)
+                {
+                    arena_count (arena_cnt_flow_hybrid_folded, 1);
+                }
 #ifdef _DEBUG
                 // GCArenaFlowFoldDiag (Checked only): what keeps a retired region.
                 if (arena_flow_fold_diag_p)

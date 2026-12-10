@@ -389,6 +389,12 @@ static class FlowMiddleware
     public static bool Present;
     public static bool Enabled;
     static Func<IDisposable?> s_begin = static () => null;
+    // Size hints (ArenaFlowScope.BeginSized): per path, the largest size the path's flows
+    // reached lately (FLOW_HINT=0 withholds them: every flow starts shared).
+    static Func<long, IDisposable?>? s_beginSized;
+    static Func<IDisposable, long>? s_bytes;
+    static readonly bool s_hints = Environment.GetEnvironmentVariable("FLOW_HINT") != "0";
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> s_pathBytes = new();
 
     public static void Bind()
     {
@@ -397,6 +403,31 @@ static class FlowMiddleware
         if (begin != null)
         {
             s_begin = (Func<IDisposable?>)begin.CreateDelegate(typeof(Func<IDisposable?>));
+            MethodInfo? sized = t!.GetMethod("BeginSized", BindingFlags.NonPublic | BindingFlags.Static);
+            PropertyInfo? bytes = t.GetProperty("BytesAllocated", BindingFlags.NonPublic | BindingFlags.Instance);
+            if (sized != null && bytes != null)
+            {
+                var beginSized = (Func<long, object?>)sized.CreateDelegate(typeof(Func<long, object?>));
+                s_beginSized = hint => (IDisposable?)beginSized(hint);
+                MethodInfo getter = bytes.GetGetMethod(nonPublic: true)!;
+                try
+                {
+                    var p = System.Linq.Expressions.Expression.Parameter(typeof(IDisposable));
+                    s_bytes = System.Linq.Expressions.Expression.Lambda<Func<IDisposable, long>>(
+                        System.Linq.Expressions.Expression.Call(System.Linq.Expressions.Expression.Convert(p, t), getter), p).Compile();
+                    using (IDisposable? probeSized = s_beginSized(0))
+                    {
+                        if (probeSized != null)
+                        {
+                            s_bytes(probeSized);
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    s_bytes = scope => (long)getter.Invoke(scope, null)!;
+                }
+            }
             Present = true;
             using IDisposable? probe = s_begin();
             Enabled = probe != null;
@@ -425,7 +456,10 @@ static class FlowMiddleware
     static async void RunInFlow(HttpContext ctx, RequestDelegate next, TaskCompletionSource done)
     {
         Exception? error = null;
-        using (s_begin())
+        string path = ctx.Request.Path.Value ?? "";
+        long hint = (s_hints && s_beginSized != null && s_pathBytes.TryGetValue(path, out long seen)) ? seen : 0;
+        IDisposable? scope = (hint != 0) ? s_beginSized!(hint) : s_begin();
+        try
         {
             try
             {
@@ -435,6 +469,17 @@ static class FlowMiddleware
             {
                 error = e;
             }
+        }
+        finally
+        {
+            scope?.Dispose();
+        }
+        if (scope != null && s_bytes != null)
+        {
+            // The largest size of the path's recent flows: a new maximum at once, a
+            // smaller one decays it by an eighth per flow.
+            long bytes = s_bytes(scope);
+            s_pathBytes.AddOrUpdate(path, bytes, (_, old) => bytes >= old ? bytes : old - ((old - bytes) >> 3));
         }
         if (error != null)
         {
@@ -453,7 +498,7 @@ static class ArenaApi
     public static Func<bool> Enter = static () => false;
     public static Action Exit = static () => { };
     public static Func<int, long> Counter = static _ => 0;
-    public const int CounterCount = 150; // arena_cnt_total in src/coreclr/gc/gcpriv.h
+    public const int CounterCount = 154; // arena_cnt_total in src/coreclr/gc/gcpriv.h
 
     public static void Bind()
     {
@@ -1041,6 +1086,9 @@ static class Instr
                 ["cardedObjectBytesPerCardedRegion"] = delta[85] > 0 ? (double)delta[99] / delta[85] : null,
                 ["walkedBytesPerRegion"] = (delta[84] + delta[85]) > 0 ? (double)delta[82] / (delta[84] + delta[85]) : null,
                 ["overflowRescanned_100"] = delta[100], ["oracleRescues_101"] = delta[101], ["closedParked_102"] = delta[102],
+                ["sharedCheckHits_103"] = delta[103], ["sharedCondemned_108"] = delta[108], ["sharedFolded_109"] = delta[109],
+                ["sharedRegions_110"] = delta[110], ["sharedBlocks_111"] = delta[111],
+                ["hybridFlows_150"] = delta[150], ["hybridRegionsFolded_151"] = delta[151], ["hintedPrivate_152"] = delta[152],
             },
             // GCArenaFlowTiming=1: calls and nanoseconds per call of the flow entry points.
             ["flowTiming"] = now[148] == 0 ? null : new Dictionary<string, object?>

@@ -1566,7 +1566,7 @@ FCIMPL1(INT32, GC__ArenaFlowSwitch, UINT32 token)
 }
 FCIMPLEND
 
-extern "C" UINT32 QCALLTYPE GCInterface_ArenaFlowBegin(QCallExceptionStatus* qcallError)
+extern "C" UINT32 QCALLTYPE GCInterface_ArenaFlowBegin(INT64 sizeHint, QCallExceptionStatus* qcallError)
 {
     QCALL_CONTRACT;
 
@@ -1578,7 +1578,7 @@ extern "C" UINT32 QCALLTYPE GCInterface_ArenaFlowBegin(QCallExceptionStatus* qca
     if (GCHeapUtilities::IsArenaScopeSupported())
     {
         ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
-        token = GCHeapUtilities::GetGCHeap()->ArenaFlowBegin(&pEEAllocContext->m_GCAllocContext);
+        token = GCHeapUtilities::GetGCHeap()->ArenaFlowBegin(&pEEAllocContext->m_GCAllocContext, (sizeHint > 0) ? (size_t)sizeHint : 0);
         pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
     }
 
@@ -1612,9 +1612,11 @@ extern "C" int QCALLTYPE GCInterface_ArenaFlowSwitchSlow(UINT32 token, QCallExce
 // its roots are checked first as at a synchronous scope's close (the
 // synchronous fast path); otherwise the flow's arena is retired for the next
 // GC to decide.
-extern "C" int QCALLTYPE GCInterface_ArenaFlowClose(UINT32 token, QCallExceptionStatus* qcallError)
+extern "C" int QCALLTYPE GCInterface_ArenaFlowClose(UINT32 token, INT64* bytes, QCallExceptionStatus* qcallError)
 {
     QCALL_CONTRACT;
+
+    *bytes = 0;
 
     int result = 0;
 
@@ -1630,7 +1632,9 @@ extern "C" int QCALLTYPE GCInterface_ArenaFlowClose(UINT32 token, QCallException
         {
             flags = ArenaCloseCheck::CheckFlowClose(pGCAllocContext, token);
         }
-        result = GCHeapUtilities::GetGCHeap()->ArenaFlowClose(pGCAllocContext, token, flags);
+        size_t flowBytes = 0;
+        result = GCHeapUtilities::GetGCHeap()->ArenaFlowClose(pGCAllocContext, token, flags, &flowBytes);
+        *bytes = (INT64)flowBytes;
         pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
     }
 

@@ -213,11 +213,11 @@ namespace System
 
         [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_ArenaFlowBegin")]
-        internal static safe partial uint _ArenaFlowBeginCore();
+        internal static safe partial uint _ArenaFlowBeginCore(long sizeHint);
 
         [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_ArenaFlowClose")]
-        internal static safe partial int _ArenaFlowCloseCore(uint token);
+        internal static safe partial int _ArenaFlowCloseCore(uint token, out long bytes);
 
         // keep in sync with GC_ALLOC_FLAGS in gcinterface.h
         internal enum GC_ALLOC_FLAGS

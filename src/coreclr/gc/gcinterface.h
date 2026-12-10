@@ -1150,7 +1150,10 @@ public:
     // GC the pending budget asks for, after the close is complete).
     // ArenaFlowBegin creates a flow and returns its token (0: flows are off or
     // none could be created). The caller attaches with ArenaFlowSwitch.
-    virtual uint32_t ArenaFlowBegin(gc_alloc_context* acontext) PURE_VIRTUAL
+    // sizeHint: the bytes the caller expects the flow to allocate (0 = none);
+    // at or above GCArenaFlowSharedLimit the flow takes private regions from
+    // the start and never a shared block.
+    virtual uint32_t ArenaFlowBegin(gc_alloc_context* acontext, size_t sizeHint) PURE_VIRTUAL
     // Detaches the thread from the flow it is attached to (if any) and
     // attaches it to the flow of token (0 = none). Returns 1 when the thread
     // is attached to that flow afterwards, 0 otherwise (token 0, a flow that
@@ -1169,7 +1172,9 @@ public:
     // returned ranges (without GC_ARENA_CLOSE_FOLD the arena is reset at once,
     // as a synchronous scope is). Returns 1 if the flow was open, 0 if it was
     // already closed or unknown.
-    virtual int ArenaFlowClose(gc_alloc_context* acontext, uint32_t token, uint32_t flags) PURE_VIRTUAL
+    // *bytes receives the bytes the flow allocated in its arenas (shared and
+    // private), for a caller that learns size hints.
+    virtual int ArenaFlowClose(gc_alloc_context* acontext, uint32_t token, uint32_t flags, size_t* bytes) PURE_VIRTUAL
     // Diagnostic: prints to stderr where obj lies (region, generation, arena
     // state, free object or not). Called by the EE before it tears down on an
     // object validation failure.

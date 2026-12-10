@@ -206,9 +206,9 @@ extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionSta
 // Flow arenas (GCArenaFlow): begin a flow (its token, 0 = none), let the
 // calling thread attach to flows without waiting (creates its arena state,
 // then switches to token), and close a flow.
-extern "C" UINT32 QCALLTYPE GCInterface_ArenaFlowBegin(QCallExceptionStatus* qcallError);
+extern "C" UINT32 QCALLTYPE GCInterface_ArenaFlowBegin(INT64 sizeHint, QCallExceptionStatus* qcallError);
 extern "C" int QCALLTYPE GCInterface_ArenaFlowSwitchSlow(UINT32 token, QCallExceptionStatus* qcallError);
-extern "C" int QCALLTYPE GCInterface_ArenaFlowClose(UINT32 token, QCallExceptionStatus* qcallError);
+extern "C" int QCALLTYPE GCInterface_ArenaFlowClose(UINT32 token, INT64* bytes, QCallExceptionStatus* qcallError);
 
 extern "C" void QCALLTYPE GCInterface_ReRegisterForFinalize(QCall::ObjectHandleOnStack pObj, QCallExceptionStatus* qcallError);
 

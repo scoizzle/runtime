@@ -1929,7 +1929,13 @@ enum arena_counter_id
     // GCArenaFlowFoldDiag (Checked only): the method table of the first marked
     // object of the last retired region folded.
     arena_cnt_fold_diag_mt = 149,
-    arena_cnt_total = 150
+    // Flows that went from shared blocks to private regions (hybrid), private
+    // regions of hybrid flows that were folded, and flows begun private from a
+    // size hint (ArenaFlowBegin).
+    arena_cnt_flow_hybrid = 150,
+    arena_cnt_flow_hybrid_folded = 151,
+    arena_cnt_flow_hinted_private = 152,
+    arena_cnt_total = 154
 };
 
 // Flow arenas (GCArenaFlow): one arena per logical operation, shared by every
@@ -1973,6 +1979,9 @@ struct arena_retired
     size_t bytes;
     arena_retired* next;
     uint8_t reason;
+    // A flow that started in shared blocks and outgrew them (hybrid): its
+    // private regions may be folded because a shared region in place marks them.
+    bool hybrid;
 };
 
 // A shared flow region (GCArenaFlowShared, see 'Shared regions' in
@@ -2036,6 +2045,10 @@ struct arena_flow
     uint8_t nshared;
     bool private_mode;
     size_t shared_bytes;
+    // Bytes handed out to the flow (shared and private, all arenas), and
+    // whether it went from shared blocks to private regions (hybrid).
+    size_t total_bytes;
+    bool hybrid;
 };
 
 // Outcome of gc_heap::arena_exit.
@@ -3022,8 +3035,8 @@ private:
     PER_HEAP_ISOLATED_METHOD bool arena_card_child_p (uint8_t* child);
     PER_HEAP_ISOLATED_METHOD void arena_extend_gc_range (uint8_t*& low, uint8_t*& high, bool pending_only);
     // Flow arenas (GCArenaFlow, see arena_flow).
-    PER_HEAP_ISOLATED_METHOD uint32_t arena_flow_begin (alloc_context* acontext);
-    PER_HEAP_ISOLATED_METHOD int arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t flags);
+    PER_HEAP_ISOLATED_METHOD uint32_t arena_flow_begin (alloc_context* acontext, size_t size_hint);
+    PER_HEAP_ISOLATED_METHOD int arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t flags, size_t* bytes);
     PER_HEAP_ISOLATED_METHOD size_t arena_flow_close_ranges (alloc_context* acontext, uint32_t token, uint8_t** ranges, size_t max_ranges);
     PER_HEAP_ISOLATED_METHOD void arena_flow_reset_fast (arena_flow* flow);
     PER_HEAP_ISOLATED_METHOD int arena_flow_switch (alloc_context* acontext, uint32_t token, bool may_create);
@@ -3057,6 +3070,7 @@ private:
     PER_HEAP_METHOD arena_shared* arena_shared_new ();
     PER_HEAP_ISOLATED_METHOD void arena_shared_on_gc_start (bool full_gc_p);
     PER_HEAP_ISOLATED_METHOD void arena_shared_unlist (arena_shared* s);
+    PER_HEAP_ISOLATED_METHOD void arena_flow_set_private (arena_flow* flow);
     PER_HEAP_ISOLATED_METHOD bool arena_shared_unused_p (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD void arena_diag_object (uint8_t* o);
     PER_HEAP_ISOLATED_METHOD gc_heap* arena_heap_of_region (heap_segment* region);

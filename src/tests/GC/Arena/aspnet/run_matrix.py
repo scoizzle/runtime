@@ -142,6 +142,10 @@ FLOW_CONFIGS["FW4s0"] = ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCArenaFlowSha
 FLOW_CONFIGS["FW5s0"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCArenaFlowShared="0"), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
 # Shared regions on (the default), as explicit rows for the same cells.
 FLOW_CONFIGS["FW4s1"] = ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCArenaFlowShared="1"), ["/work-flow"], [256], {"isServerGC": False, "concurrent": False})
+# Size hints withheld (FLOW_HINT=0, read by the server's flow middleware): every flow starts
+# shared, so heavy flows become hybrid (the cost of a misprediction).
+FLOW_CONFIGS["FW4h0"] = ("arena", dict(WKS, **UXS, **FLOW, FLOW_HINT="0"), FLOW_EPS, [64, 256], {"isServerGC": False, "concurrent": False})
+FLOW_CONFIGS["FW5h0"] = ("arena", dict(SVR, **UXS, **FLOW, FLOW_HINT="0"), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
 FLOW_CONFIGS["FW5q"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCArenaQuantum="0x2000"), FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False})
 FLOW_DEFAULT = "FW1,FW2,FW3,FW4"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]

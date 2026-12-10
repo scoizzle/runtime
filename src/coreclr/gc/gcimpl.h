@@ -206,11 +206,11 @@ public:
     void ExitArenaScopeChecked(gc_alloc_context* acontext, uint32_t flags, uint64_t checkNanos);
     int TakeArenaEscapes(gc_alloc_context* acontext, gc_arena_escape* escapes, int max_count, int* dropped);
     bool EnterArenaScopeAuto(gc_alloc_context* acontext);
-    uint32_t ArenaFlowBegin(gc_alloc_context* acontext);
+    uint32_t ArenaFlowBegin(gc_alloc_context* acontext, size_t sizeHint);
     int ArenaFlowSwitch(gc_alloc_context* acontext, uint32_t token, bool mayCreate);
     size_t ArenaFlowCloseRanges(gc_alloc_context* acontext, uint32_t token, uint8_t** ranges, size_t maxRanges);
     void ArenaDiagObject(Object* obj);
-    int ArenaFlowClose(gc_alloc_context* acontext, uint32_t token, uint32_t flags);
+    int ArenaFlowClose(gc_alloc_context* acontext, uint32_t token, uint32_t flags, size_t* bytes);
     enable_no_gc_region_callback_status EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callback_threshold);
     FinalizerWorkItem* GetExtraWorkForFinalization();
     uint64_t GetGenerationBudget(int generation);

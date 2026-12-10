@@ -2937,12 +2937,13 @@ bool GCHeap::EnterArenaScopeAuto(gc_alloc_context* acontext)
 #endif //ARENA_SCOPES
 }
 
-uint32_t GCHeap::ArenaFlowBegin(gc_alloc_context* acontext)
+uint32_t GCHeap::ArenaFlowBegin(gc_alloc_context* acontext, size_t sizeHint)
 {
 #ifdef ARENA_SCOPES
-    return gc_heap::arena_flow_begin (static_cast<alloc_context*>(acontext));
+    return gc_heap::arena_flow_begin (static_cast<alloc_context*>(acontext), sizeHint);
 #else
     (void)acontext;
+    (void)sizeHint;
     return 0;
 #endif //ARENA_SCOPES
 }
@@ -2981,14 +2982,18 @@ void GCHeap::ArenaDiagObject(Object* obj)
 #endif //ARENA_SCOPES
 }
 
-int GCHeap::ArenaFlowClose(gc_alloc_context* acontext, uint32_t token, uint32_t flags)
+int GCHeap::ArenaFlowClose(gc_alloc_context* acontext, uint32_t token, uint32_t flags, size_t* bytes)
 {
 #ifdef ARENA_SCOPES
-    return gc_heap::arena_flow_close (static_cast<alloc_context*>(acontext), token, flags);
+    return gc_heap::arena_flow_close (static_cast<alloc_context*>(acontext), token, flags, bytes);
 #else
     (void)acontext;
     (void)token;
     (void)flags;
+    if (bytes != nullptr)
+    {
+        *bytes = 0;
+    }
     return 0;
 #endif //ARENA_SCOPES
 }

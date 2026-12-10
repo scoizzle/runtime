@@ -62,17 +62,34 @@ namespace System.Runtime
         internal uint Token => _token;
 
         /// <summary>
+        /// The bytes the flow allocated in its arenas, known once it is disposed (0
+        /// before): what a caller that begins flows at the same place passes to
+        /// <see cref="BeginSized"/> next time.
+        /// </summary>
+        internal long BytesAllocated { get; private set; }
+
+        /// <summary>
+        /// Begins a flow with a size hint: at or above GCArenaFlowSharedLimit (64 KB)
+        /// the flow takes private regions from the start instead of shared blocks
+        /// (a flow that starts shared and outgrows them is hybrid, which can cost a
+        /// fold of its private regions).
+        /// </summary>
+        internal static ArenaFlowScope? BeginSized(long sizeHint) => BeginCore(sizeHint);
+
+        /// <summary>
         /// Begins a flow and makes it the current context's flow. Returns null when flow
         /// arenas are off or no flow could be created.
         /// </summary>
-        internal static ArenaFlowScope? Begin()
+        internal static ArenaFlowScope? Begin() => BeginCore(0);
+
+        private static ArenaFlowScope? BeginCore(long sizeHint)
         {
             if (!Enabled)
             {
                 return null;
             }
 
-            uint token = GC._ArenaFlowBeginCore();
+            uint token = GC._ArenaFlowBeginCore(sizeHint);
             if (token == 0)
             {
                 return null;
@@ -111,7 +128,8 @@ namespace System.Runtime
 
             // Close first: the runtime's synchronous fast path needs this thread
             // still attached. Closing detaches it.
-            GC._ArenaFlowCloseCore(token);
+            GC._ArenaFlowCloseCore(token, out long bytes);
+            BytesAllocated = bytes;
             if (t_attached == token)
             {
                 t_attached = 0;

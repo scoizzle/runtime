@@ -18,6 +18,8 @@
       <method name="Dispose" />
       <method name="get_IsActive" />
       <method name="get_Token" />
+      <method name="BeginSized" />
+      <method name="get_BytesAllocated" />
     </type>
     <!-- Accessed via native code. -->
     <type fullname="System.Runtime.InteropServices.CustomMarshalers.*" />
