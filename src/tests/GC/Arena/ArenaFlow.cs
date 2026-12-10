@@ -1355,6 +1355,57 @@ internal static class Program
             s_collectible = null;
         }, ref failures);
 
+        Run("fallback-context-bounded", only, () =>
+        {
+            // A thread attached to a flow whose allocation falls back to gen0 (here
+            // a no-GC region, where flows take no blocks; in the wild, no free
+            // region) gets its parked gen0 quantum back. The quantum still has room:
+            // the slow path must allocate there, not hand out a further quantum
+            // that extends it (contiguous at the region's end), or 64 fallbacks leave
+            // a context of over 85 KB and the JIT fast path then puts a large array
+            // in gen0. Flows cannot begin in a no-GC region: 64 are begun first, each
+            // in its own context, and the thread runs on each context in turn.
+            const int flows = 64;
+            var scopes = new IDisposable[flows];
+            var contexts = new ExecutionContext[flows];
+            for (int i = 0; i < flows; i++)
+            {
+                int k = i;
+                ExecutionContext.Run(ExecutionContext.Capture()!, _ =>
+                {
+                    scopes[k] = Begin();
+                    contexts[k] = ExecutionContext.Capture()!;
+                }, null);
+            }
+            byte[] big;
+            if (!GC.TryStartNoGCRegion(64 * 1024 * 1024))
+            {
+                throw new TestFailure("fallback-context-bounded: no no-GC region");
+            }
+            try
+            {
+                s_sink = new byte[64];
+                for (int i = 0; i < flows; i++)
+                {
+                    ExecutionContext.Run(contexts[i], static _ => { s_sink = new Leaf { Value = 1 }; }, null);
+                }
+                big = new byte[100_000];
+            }
+            finally
+            {
+                if (System.Runtime.GCSettings.LatencyMode == System.Runtime.GCLatencyMode.NoGCRegion)
+                {
+                    GC.EndNoGCRegion();
+                }
+                foreach (IDisposable scope in scopes)
+                {
+                    scope.Dispose();
+                }
+            }
+            Console.WriteLine("  fallback-context-bounded: a 100,000-byte array is in generation " + GC.GetGeneration(big));
+            Require(GC.GetGeneration(big) == GC.MaxGeneration, "fallback-context-bounded: a large array was allocated in a small-object region");
+        }, ref failures);
+
         Run("stale-token", only, () =>
         {
             // A context captured in a closed flow must not attach to the flows

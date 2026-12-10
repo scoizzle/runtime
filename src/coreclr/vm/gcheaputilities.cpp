@@ -425,3 +425,15 @@ void GCHeapUtilities::RecordEventStateChange(bool isPublicProvider, GCEventKeywo
 }
 
 #endif // DACCESS_COMPILE
+
+#ifdef _DEBUG
+// No context may expose a large object: the allocation fast paths would
+// bump-allocate it into a small-object region. Gen0 quanta are a few KB and
+// arena blocks are capped below the LOH threshold (arena_context_cap).
+void AssertAllocContextBounded(gc_alloc_context* context)
+{
+    _ASSERTE((context->alloc_ptr == nullptr) ||
+             ((context->alloc_limit >= context->alloc_ptr) &&
+              ((size_t)(context->alloc_limit - context->alloc_ptr) <= GCHeapUtilities::GetGCHeap()->GetLOHThreshold())));
+}
+#endif // _DEBUG

@@ -4011,8 +4011,15 @@ allocation_state gc_heap::try_allocate_more_space (alloc_context* acontext, size
             // arena_flow_try_allocate released more_space_lock_soh.
             return a_state_can_allocate;
         }
-        // The thread left the flow; the context holds its gen0 quantum and
-        // the lock is still held: on to the gen0 path.
+        // The thread left the flow; the context holds its parked gen0
+        // quantum, which may still have room. Let allocate() retry the bump
+        // there, as the scopes' spill path does (arena_try_allocate): stock
+        // code never enters the gen0 path with room left in the context, and
+        // a quantum handed out contiguously at the region's end would extend
+        // this one past any quantum's size (a large object then fits in gen0).
+        // An empty or too small quantum comes back here with no flow attached.
+        leave_spin_lock (msl);
+        return a_state_can_allocate;
     }
     else if ((gen_number == 0) && (arena_of (acontext) != nullptr))
     {
@@ -4037,6 +4044,11 @@ allocation_state gc_heap::try_allocate_more_space (alloc_context* acontext, size
             return a_state_can_allocate;
         }
     }
+    // The stock invariant the gen0 path relies on: it is entered only when
+    // the thread's context cannot serve the request (an arena path that gave
+    // the thread its gen0 quantum back returned to allocate() instead).
+    assert ((gen_number != 0) || (arena_of (acontext) == nullptr) || (acontext->alloc_ptr == nullptr) ||
+            ((acontext->alloc_ptr + size) > acontext->alloc_limit));
 #endif //ARENA_SCOPES
 
     if (fgn_maxgen_percent)

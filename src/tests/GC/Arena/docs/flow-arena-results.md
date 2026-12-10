@@ -991,3 +991,68 @@ folded regions from `ArenaFlowScope` to the flow's `AsyncLocalValueMap` (the con
 continuations captured in the flow still hold) at the same fold rate (0.0034 to 0.0045 per request,
 within noise); it was dropped. The benchmark's middleware drops its reference to the scope after
 reading the flow's bytes.
+
+## The `ValidateInner` assert: an allocation context extended past any quantum (fixed)
+
+**What was seen.** Checked, server GC, the oracle on, whole suite: about 1 run in 10 at
+`629cfb5ec7e` asserted in `Object::ValidateInner` (a large object in a small-object region). A full
+dump (`DbgMiniDumpType=4`; type 2 dies in createdump's DAC heap walk while the heap is mid-GC) showed:
+- the root was the live local `warm = new Leaf[24000]` (192,024 bytes) of `mark-list-wide`, in an OSR
+  body;
+- the array had been bump-allocated by the JIT fast path into a gen0 region, with 1.2 MB of the main
+  thread's objects contiguous around it. The thread's allocation context had exposed more than 192 KB.
+
+**The transition** (a ring of the last 16 writes of each thread's context, Checked diagnostics):
+1. A thread attached to a flow parks its gen0 quantum, which still has room.
+2. Its first allocation in the flow takes the slow path. `arena_flow_try_allocate` finds no free
+   region: under the oracle, 20,000 back-to-back flows in `stale-token` retire 4 MB regions faster
+   than collections return them. Its failure path restores the parked quantum, detaches the thread
+   and returns false with `more_space_lock_soh` held.
+3. `try_allocate_more_space` then took the stock gen0 path. Stock code never enters that path with room
+   left in the context, so it does not check. `soh_try_fit` handed out a new quantum at the region's
+   end, contiguous with the restored quantum's limit, and `adjust_limit_clr` extended the context:
+   same pointer, limit plus 8 KB, once per fallback.
+
+**What it could do on Release.** No overlap and no write past the region: each extension is memory
+`soh_try_fit` gave this context from the region's end under the heap lock. The worst case is objects
+of 85 KB or more allocated in a small-object region (`GC.GetGeneration` reports 0, compaction copies
+them, Checked asserts), and the unused middle charged as allocated until the next GC retires the
+context.
+
+**Without flows: not present.** The synchronous scopes' spill path (`arena_try_allocate`, also at the
+candidate without flow code) restores the quantum, then releases the lock and returns "can allocate",
+so `allocate()` retries the bump in it first.
+
+**Fix.** The flow failure path does the same: release the lock and return `a_state_can_allocate`.
+`allocate()` retries the bump in the restored quantum; an empty or too-small one comes back to the
+slow path with no flow attached and takes the stock gen0 path.
+
+**Permanent guards (Checked).**
+- At the end of the arena hooks in `try_allocate_more_space`: for an arena thread, the gen0 path is
+  entered only when the context cannot serve the request (`alloc_ptr + size > alloc_limit`, or an
+  empty context).
+- At every combined-limit recompute in the EE (`AssertAllocContextBounded`, from
+  `ee_alloc_context::UpdateCombinedLimit`): no context exposes more than the LOH threshold. Gen0 quanta
+  are a few KB, and arena blocks are capped below the threshold by `arena_context_cap`.
+
+**Case `fallback-context-bounded`.** 64 flows are begun, each in its own `ExecutionContext`. Inside
+`GC.TryStartNoGCRegion` (where a flow takes no block and falls back), the thread runs once on each
+context, then allocates a 100,000-byte array, which must be in the LOH. Without the fix (head build
+`7bb64b059a3`) the array is in generation 0 on Release and Checked, under both GC modes. With the
+fix it is in generation 2 on all four.
+
+**Audit: the exits of the arena allocation paths, and the context's state at each.**
+
+| exit | context | why no restored quantum is extended |
+|---|---|---|
+| `arena_try_allocate` (scopes): never returns false; the spill path restores the parked quantum | the parked quantum | releases the lock and returns true: `allocate()` retries the bump |
+| `arena_flow_try_allocate` success (a shared block, or a private block) | a fresh block, handed out by `adjust_limit_clr` | the lock is released by the hand-out; no gen0 path |
+| `arena_flow_try_allocate` failure: flow not open, `pause_no_gc`, commit failure, or no free region | the parked quantum (the entry trimmed the exhausted block first) | the fix: returns `a_state_can_allocate` |
+| `arena_flow_shared_allocate` false: over the shared limit, list full, commit failure, no shared region | empty, both locks held, `private_mode` set | not an exit: it continues to the private path above |
+| a finalizable allocation (divert) | the parked quantum, swapped in by `GCHeap::Alloc` | `allocate()`'s bump runs before any slow path |
+| attach | the travelling block or empty | not an allocation path |
+
+**Why the shared-region builds did not hit it in 17 runs.** The path is unchanged (same failure code
+at HEAD); only the trigger became rare. With sharing, the small flows of `stale-token` take 8 KB blocks
+from one shared region per heap instead of a fresh 4 MB region each, so the free regions do not run
+out. The new case shows the defect was present at the head before the fix.

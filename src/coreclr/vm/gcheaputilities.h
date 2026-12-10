@@ -18,6 +18,11 @@ extern "C" {
 
 const DWORD SamplingDistributionMean = (100 * 1024);
 
+#ifdef _DEBUG
+// Checked: asserts that the context exposes no large object (gcheaputilities.cpp).
+void AssertAllocContextBounded(gc_alloc_context* context);
+#endif // _DEBUG
+
 // This struct allows adding some state that is only visible to the EE onto the standard gc_alloc_context
 struct ee_alloc_context
 {
@@ -84,6 +89,12 @@ struct ee_alloc_context
 
     inline void UpdateCombinedLimit(bool samplingEnabled)
     {
+        // No context exposes a large object: the fast path would bump-allocate
+        // it into a small-object region (gen0 quanta are a few KB; arena blocks
+        // are capped below the LOH threshold, arena_context_cap).
+#ifdef _DEBUG
+        AssertAllocContextBounded(&m_GCAllocContext);
+#endif // _DEBUG
         if (!samplingEnabled)
         {
             m_CombinedLimit = m_GCAllocContext.alloc_limit;
