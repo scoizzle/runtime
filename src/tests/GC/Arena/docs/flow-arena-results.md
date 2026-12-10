@@ -429,6 +429,9 @@ on `/work` the region holds 5.3 KB and the carded objects 5.4 KB (everything; th
 | | `/heavy-work-flow` | 64 | 6,636 | 348 | 34.79 | 347 | 318 |
 | | | 256 | 12,826 | 316 | 61.39 | 393 | 384 |
 | FW6f: the same, S | `/heavy-work-flow` | 64 | 7,154 | 407 | 16.22 | 208 | 192 |
+| | | 256 | 11,459 | 524 | 28.38 | 323 | 287 |
+| | `/work-flow` | 64 | 15,097 | 104 | 6.76 | 167 | 160 |
+| | | 256 | 44,815 | 94 | 6.85 | 204 | 197 |
 | FW5v: S flows, `GCRetainVM=1` | `/heavy-work-flow` | 64 | 4,352 | 740 | 24.37 | 3,038 | 169 |
 | | | 256 | 5,188 | 727 | 131.67 | 3,120 | 229 |
 | | `/work-flow` | 64 | 8,938 | 290 | 14.61 | 425 | 176 |
@@ -440,7 +443,8 @@ on `/work` the region holds 5.3 KB and the carded objects 5.4 KB (everything; th
 
 - **The flow middleware** (an extra async layer, a `TaskCompletionSource` and the scope object per
   request) costs about 6 µs per request on `/work` (FW3f against FW3: 108 against 102 at 64, 100
-  against 95 at 256; −10% and −3.6% throughput) and nothing measurable on `/heavy-work`. Of the 58
+  against 95 at 256; −10% and −3.6% throughput) and nothing measurable on `/heavy-work`; under server GC (FW6f against FW6) −2.6% to −7.5%
+  with normal memory, so the server GC flow results are not the middleware's. Of the 58
   µs on `/work` at 64, about 30 remain unexplained after first touch, decommit, GCs, walk, attach
   and detach, and the middleware; what is left is per-flow work in `Begin`/`Dispose` and region
   acquisition and release, which `perf` would split (not installed here).
