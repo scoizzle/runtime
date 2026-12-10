@@ -322,6 +322,9 @@ bool gc_heap::decommit_step (uint64_t step_milliseconds)
             heap_segment* region = global_regions_to_decommit[kind].unlink_region_front();
             size_t size = decommit_region (region, recorded_committed_free_bucket, -1);
             decommit_size += size;
+#ifdef ARENA_SCOPES
+            arena_count (arena_cnt_mem_decommitted_step, (int64_t)size);
+#endif //ARENA_SCOPES
             if (decommit_size >= max_decommit_step_size)
             {
                 return true;

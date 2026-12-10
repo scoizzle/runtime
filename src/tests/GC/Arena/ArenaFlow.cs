@@ -1040,6 +1040,7 @@ internal static class Program
                 }, null);
             }
             byte[] big;
+            long fallbacks = C(188);
             if (!GC.TryStartNoGCRegion(64 * 1024 * 1024))
             {
                 throw new TestFailure("fallback-context-bounded: no no-GC region");
@@ -1064,7 +1065,11 @@ internal static class Program
                     scope.Dispose();
                 }
             }
-            Console.WriteLine("  fallback-context-bounded: a 100,000-byte array is in generation " + GC.GetGeneration(big));
+            Console.WriteLine("  fallback-context-bounded: a 100,000-byte array is in generation " + GC.GetGeneration(big) + ", fallbacks " + (C(188) - fallbacks));
+            if (s_enabled)
+            {
+                Require(C(188) - fallbacks >= flows, "fallback-context-bounded: a flow allocation in a no-GC region was not counted as a fallback (188)");
+            }
             Require(GC.GetGeneration(big) == GC.MaxGeneration, "fallback-context-bounded: a large array was allocated in a small-object region");
         }, ref failures);
 
@@ -1526,8 +1531,18 @@ internal static class Program
             t.Join();
             if (s_enabled)
             {
+                // The flow's blocks may be in a shared region that another open flow
+                // on the same heap still lists: the region is then decided at a later
+                // collection (R3). Wait for the decision (counter 90 released, 91
+                // folded), at most 8 collections.
+                int collections = 0;
+                while ((C(90) == released) && (C(91) == folded) && (collections < 8))
+                {
+                    GC.Collect(0);
+                    collections++;
+                }
                 Require(C(91) == folded, "outer-context-released: the flow's region was folded (something outside refers into it)");
-                Require(C(90) > released, "outer-context-released: the flow's region was not released");
+                Require(C(90) > released, "outer-context-released: the flow's region was not decided within 8 collections");
             }
         }, ref failures);
 

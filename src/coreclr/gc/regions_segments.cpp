@@ -1786,6 +1786,12 @@ void gc_heap::distribute_free_regions()
     }
 
     move_all_aged_regions(total_num_free_regions, aged_regions, joined_last_gc_before_oom);
+#ifdef ARENA_SCOPES
+    for (int kind = basic_free_region; kind < count_free_region_kinds; kind++)
+    {
+        arena_count (arena_cnt_mem_to_decommit_aged, (int64_t)aged_regions[kind].get_size_committed_in_free());
+    }
+#endif //ARENA_SCOPES
     // For now, we just decommit right away, but eventually these will be used in move_highest_free_regions
     move_regions_to_decommit(aged_regions);
 
@@ -1891,6 +1897,9 @@ void gc_heap::distribute_free_regions()
             {
                 // remember how many regions we had on the decommit list already due to aging
                 size_t num_regions_to_decommit_before = global_regions_to_decommit[kind].get_num_free_regions();
+#ifdef ARENA_SCOPES
+                size_t committed_before = global_regions_to_decommit[kind].get_size_committed_in_free();
+#endif //ARENA_SCOPES
 
                 // put the highest regions on the decommit list
                 global_region_allocator.move_highest_free_regions (balance_to_decommit * region_factor[kind],
@@ -1899,6 +1908,10 @@ void gc_heap::distribute_free_regions()
 
                 dprintf (REGIONS_LOG, ("Moved %zd %s regions to decommit list",
                          global_regions_to_decommit[kind].get_num_free_regions(), free_region_kind_name[kind]));
+#ifdef ARENA_SCOPES
+                arena_count (arena_cnt_mem_to_decommit_surplus,
+                             (int64_t)(global_regions_to_decommit[kind].get_size_committed_in_free() - committed_before));
+#endif //ARENA_SCOPES
 
                 if (kind == basic_free_region)
                 {

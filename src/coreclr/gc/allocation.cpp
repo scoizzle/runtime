@@ -9952,20 +9952,35 @@ public:
 uint32_t gc_heap::arena_flow_begin (alloc_context* acontext, size_t size_hint)
 {
     arena_flow_timer timer (arena_cnt_timing_begin);
-    if (!arena_flow_enabled_p || !arena_safe_reset_covered_p || (acontext == nullptr) ||
-        (arena_flow_table == nullptr) || (settings.pause_mode == pause_no_gc)
-#ifdef BACKGROUND_GC
-        || gc_can_use_concurrent
-#endif //BACKGROUND_GC
-        )
+    // The GC declines the hint (Begin returns no flow; the code runs as without
+    // one), counted by reason.
+    if (!arena_flow_enabled_p || (acontext == nullptr) || (arena_flow_table == nullptr))
     {
         return 0;
     }
+    if (!arena_safe_reset_covered_p)
+    {
+        arena_count (arena_cnt_flow_declined_barrier, 1);
+        return 0;
+    }
+    if (settings.pause_mode == pause_no_gc)
+    {
+        arena_count (arena_cnt_flow_declined_no_gc, 1);
+        return 0;
+    }
+#ifdef BACKGROUND_GC
+    if (gc_can_use_concurrent)
+    {
+        arena_count (arena_cnt_flow_declined_background, 1);
+        return 0;
+    }
+#endif //BACKGROUND_GC
 
     // The opening thread's arena state, so that attaching needs no lock that
     // can wait (arena_flow_switch is an FCall).
     if (arena_state_for (acontext) == nullptr)
     {
+        arena_count (arena_cnt_flow_declined_no_state, 1);
         return 0;
     }
 
@@ -11218,7 +11233,10 @@ bool gc_heap::arena_flow_try_allocate (arena_state* arena, alloc_context* aconte
     }
 
     // The thread leaves the flow and allocates in gen0 from here on (the EE
-    // learns it at its next switch).
+    // learns it at its next switch): the GC declines the hint for the rest of
+    // this thread's stay (no free region, a commit failure, a no-GC region, or
+    // the flow closed meanwhile).
+    arena_count (arena_cnt_flow_fallbacks, 1);
     acontext->alloc_ptr = arena->saved_alloc_ptr;
     acontext->alloc_limit = arena->saved_alloc_limit;
     arena->saved_alloc_ptr = 0;
@@ -11365,6 +11383,32 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
             arena_heap_of_region (region)->arena_flow_gen0_begin_extra +=
                 heap_segment_allocated (region) - heap_segment_mem (region);
         }
+    }
+
+    // Memory accounting gauges (189-191).
+    {
+        size_t in_free = 0;
+#ifdef MULTIPLE_HEAPS
+        for (int i = 0; i < n_heaps; i++)
+        {
+            gc_heap* hp = g_heaps[i];
+#else
+        {
+            gc_heap* hp = pGenGCHeap;
+#endif //MULTIPLE_HEAPS
+            for (int k = 0; k < count_free_region_kinds; k++)
+            {
+                in_free += hp->free_regions[k].get_size_committed_in_free();
+            }
+        }
+        size_t in_decommit = 0;
+        for (int k = 0; k < count_free_region_kinds; k++)
+        {
+            in_decommit += global_regions_to_decommit[k].get_size_committed_in_free();
+        }
+        arena_counters[arena_cnt_mem_committed_total] = (int64_t)current_total_committed;
+        arena_counters[arena_cnt_mem_committed_free] = (int64_t)in_free;
+        arena_counters[arena_cnt_mem_committed_decommit] = (int64_t)in_decommit;
     }
 
     // The pending budget in effect since the last GC (gauges: last, smallest,

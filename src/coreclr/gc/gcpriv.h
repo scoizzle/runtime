@@ -1954,7 +1954,31 @@ enum arena_counter_id
     arena_cnt_budget_last = 181,
     arena_cnt_budget_min = 182,
     arena_cnt_budget_max = 183,
-    arena_cnt_total = 184
+    // Hints the GC declined: Begin returned no flow because the write barrier
+    // does not record escapes on every store path (184), in a no-GC region
+    // (185), with background GC enabled (186), or with no arena state for the
+    // thread (187); a flow allocation that fell back to gen0 and detached the
+    // thread (188: no free region, a commit failure, a no-GC region, or the
+    // flow closed).
+    arena_cnt_flow_declined_barrier = 184,
+    arena_cnt_flow_declined_no_gc = 185,
+    arena_cnt_flow_declined_background = 186,
+    arena_cnt_flow_declined_no_state = 187,
+    arena_cnt_flow_fallbacks = 188,
+    // Gauges at GC start (memory accounting): every byte the GC has committed
+    // (current_total_committed, which GCMemoryInfo.TotalCommittedBytes does not
+    // show: it counts only regions on generation lists), and the bytes committed
+    // in the heaps' free lists and on the global decommit list.
+    arena_cnt_mem_committed_total = 189,
+    arena_cnt_mem_committed_free = 190,
+    arena_cnt_mem_committed_decommit = 191,
+    // Committed bytes moved to the global decommit list (cumulative): as
+    // surplus over the free-region budget (192) or as aged free regions (193);
+    // bytes decommitted by decommit_step (194).
+    arena_cnt_mem_to_decommit_surplus = 192,
+    arena_cnt_mem_to_decommit_aged = 193,
+    arena_cnt_mem_decommitted_step = 194,
+    arena_cnt_total = 196
 };
 
 // Flow arenas (GCArenaFlow): one arena per logical operation, shared by every
