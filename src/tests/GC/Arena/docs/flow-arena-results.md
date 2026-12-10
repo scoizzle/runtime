@@ -614,3 +614,17 @@ below are card-scanned (only slots under set cards).
 Under these, a slot below the mark that refers to a condemned object always has its card set, so
 the card scan finds every reference the full walk would, without trusting the store catalogue for
 the risk class it exists for (barrier-less fills of fresh objects).
+
+### Review note: arena objects and the finalization and weak-handle scans
+
+An inference in the design review was that an arena object is not marked in an ephemeral GC, so an
+object reachable only through another arena object would look unreachable to the finalization,
+weak-handle and dependent-handle scans. It does not, for regions in place: those scans ask
+`GCHeap::IsPromoted2`, which under regions returns true for any object whose region's generation is
+above the condemned one (`interface.cpp:772`, `is_in_condemned_gc` at `gcinternal.h:159`); an open
+flow's region is encoded gen2, so its objects count as promoted, and the objects they refer to in
+the condemned generations are marked by the arena walk (`mark_phase.cpp:3218`) before the short weak
+scan (3382), finalization (3406) and the dependent-handle rescans. A retired region being decided is
+different by design: it is encoded gen0 at GC start, so `is_mark_set` decides for its objects, an
+unmarked one is dead for those scans exactly as for the release decision, and that is the premise
+of the release. (A full GC folds open flows into gen0 first, so stock marking applies.)
