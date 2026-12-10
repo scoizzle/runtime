@@ -779,3 +779,62 @@ These replace the proposal above where they differ.
   that no allocation context and no travelling block points into it and that no open flow lists it;
   Checked asserts, Release folds the region instead of condemning it and counts it (counter 103), so
   a wrong membership costs speed, not memory safety.
+
+### Shared regions: where each rule is in the code (`a4f5052dff2`, `src/coreclr/gc/allocation.cpp` unless noted)
+
+- **R0.** Hand-out only from the heap's current shared region:
+  `arena_flow_shared_allocate` (10698), reached from `arena_flow_try_allocate` before the private
+  path (11016). A full current region is sealed there (`s->sealed = true`,
+  `arena_shared_current = nullptr`). Every GC start seals each heap's current region
+  (`arena_shared_on_gc_start`, 10877, at 10889), after contexts and travelling blocks were retired
+  (`arena_on_gc_start` runs `fix_allocation_contexts` and `arena_flow_fix_blocks` first). Nothing
+  hands out from a sealed region: the private path uses the flow's own `tail`, never a shared
+  region.
+- **R1.** Shared regions in place are enumerated by:
+  - `in_place_p`, so `arena_cards_p` and `arena_left_in_place_p` (11354);
+  - `arena_extend_gc_range` (9717);
+  - `arena_walk_objects` (8458) and `arena_card_scan` (9629), each heap walking its own regions;
+  - `arena_rehome` (6546);
+  - `arena_flow_verify_release` (11720);
+  - `arena_in_place_bytes`;
+  - `arena_accumulate_committed_bytes` (9434), the Checked commit check, which was missing from
+    the first draft of R1 and was caught by its assert;
+  - `arena_any_busy_p` (`gcpriv.h:3096`), so the GC hooks run while only shared regions remain;
+  - the gen0 pacing extras (11354).
+- **R2.** One list entry per (flow, region), added in `arena_flow_shared_allocate` under this
+  heap's `more_space_lock_soh` (held by the caller) and the flow lock. Use is computed only at GC
+  start (`arena_shared_on_gc_start`: `in_use` from open flows' lists). There is no shared counter.
+  A flow over `GCArenaFlowSharedLimit` or with a full list sets `private_mode`. `nshared` is reset
+  at begin (9983), recycle (10014), and for closed flows at GC start (10902).
+- **R3.** `arena_shared_on_gc_start`:
+  - not in use → retired onto `arena_pending_list` with `heap_segment_flags_arena_pending`, before
+    that list becomes this GC's deciding list (called at 11227);
+  - in use for `GCArenaFlowParkGCs` GCs → `arena_fold_one`, attached flows or not;
+  - full GC → fold.
+- **R4.** A fold or retire calls `arena_shared_unlist` (10812), which removes the region from every
+  flow's list with the EE suspended. `arena_trim_quantum` never gives space back in a shared region
+  (7770).
+- **R5.** The fast path's re-check requires `flow->nshared == 0` (10445), and
+  `arena_flow_close_ranges` returns no ranges for such a flow (10314).
+- **R6.** `arena_shared_unused_p` (10846) checks every allocation context
+  (`GcEnumAllocContexts`), every travelling block and every open flow's list. A region that fails
+  is folded, not condemned: Checked asserts (10935), Release counts it in counter 103.
+- **Pacing.** A closed flow's shared bytes count towards the pending budget (10520).
+
+**Tests** (`ArenaFlow`, Release and Checked, workstation and server GC):
+- `shared-escape-old` (correction 1): a flow with only shared blocks stores into an old array;
+  gen0 and gen1 GCs run with the flow open and after it closed; the holder is checked after churn.
+- `shared-many-flows` (R2/R6): 6 rounds of 64 flows hopping threads, with GCs; counter 103 must
+  stay 0.
+- `shared-parked-fold` (correction 3): one flow parked past the limit while 128 flows on the
+  thread pool allocate from shared regions across the fold.
+- `shared-attached-bounded` (correction 4): a flow that never detaches, 24 GCs; at most 3 shared
+  regions in place.
+- `leaked-flow-closed`: a scope never disposed is closed by the park limit; a late Dispose is
+  harmless.
+
+All pass, and counter 103 stayed 0. With R1 removed from `in_place_p` and `arena_extend_gc_range`
+(a build made only for this check), `shared-escape-old` is caught in every mode:
+- the oracle reports `ARENA SAFE RESET MISS` under both GC modes;
+- poison reports `ARENA USE AFTER RESET` under workstation GC;
+- plain runs die without a result.
