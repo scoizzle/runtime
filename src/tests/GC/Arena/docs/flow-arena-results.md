@@ -628,3 +628,110 @@ scan (3382), finalization (3406) and the dependent-handle rescans. A retired reg
 different by design: it is encoded gen0 at GC start, so `is_mark_set` decides for its objects, an
 unmarked one is dead for those scans exactly as for the release decision, and that is the premise
 of the release. (A full GC folds open flows into gen0 first, so stock marking applies.)
+
+## Stage C results
+
+Commits: `f8d5b04dd2d` (C0), `6f734ca4be7` (C1), `f91c60bfadb` (C2), `af951004e0a` (C3/C4, the flow
+as an `AsyncLocal`), `842bba79594` (outer-context fix). Timed rows: one pass of
+`aspnet/verify-flow.sh` (3 repetitions, 10 s + 20 s, medians) on `842bba79594`.
+
+| cell | config | req/s | p99 ms | pause % | gen0/gen1/gen2 | peak RSS MB | CPU µs/req |
+|---|---|--:|--:|--:|---|--:|--:|
+| W `/heavy-work` 64 | switches off | 6,448 | 37.56 | 17.6 | 0/188/2 | 346 | 354.9 |
+| | flows, no setting | **7,485** | 15.52 | 5.3 | 208/0/0 | 521 | 279.4 |
+| | flows, budget 128 MB | 7,478 | 15.55 | 4.3 | 165/0/0 | 580 | 283.0 |
+| W `/heavy-work` 256 | switches off | 12,301 | 71.51 | 43.5 | 0/188/0 | 394 | 308.3 |
+| | flows, no setting | **15,133** | 48.87 | 19.5 | 156/68/0 | 710 | 309.0 |
+| | flows, budget 128 MB | 17,202 | 30.40 | 26.5 | 250/133/0 | 603 | 295.4 |
+| S `/heavy-work` 64 | switches off | 6,927 | 22.83 | 19.3 | 192/533/0 | 206 | 351.0 |
+| | flows | 5,537 | 17.32 | 21.6 | 1,656/0/0 | 342 | 341.6 |
+| W `/work` 64 | switches off | 14,328 | 8.88 | 2.8 | 238/198/0 | 172 | 102.6 |
+| | flows | **14,796** | 9.76 | 5.4 | 320/0/0 | 471 | 129.4 |
+
+**C1 (server GC memory).** Cause and fix as reported: released flow regions were surplus to the
+free-region budget (`compute_basic_region_budgets`, from gen0..gen2 growth only) and server GC queued
+them for gradual decommit, committed and unusable; new flows took fresh regions (15,980 committed
+region heads of 196 KB at steady state, 2.7 GB resident against 167 MB the GC reported, which leaves
+the free bucket out). The budget now includes the regions flows took from each heap since the last
+GC (`arena_flow_regions_taken`, snapshotted at GC start, added to the budget but not the minimum: the
+minimum made the deficit loop in `distribute_free_regions` spin, which hung a run before the fix
+was committed). Server GC flows: RSS 3,034 → 342 MB, req/s 4,310 → 5,537 (against 6,927 off).
+
+**C2 (pacing).** The GC counts retired flow bytes as gen0 allocation (`dd_begin_data_size`) and bytes
+left in place as gen0 survival (`out` in `compute_new_dynamic_data`); the pending budget is the stock
+rule's per-heap result taken before server GC combines the heaps and DATAS bounds them by gen2 size
+(`arena_flow_gen0_rule_budget`), at least twice the bytes in place, capped by the gen0 minimum at
+high memory load and by a quarter of the room under the hard limit; the region trigger is the
+larger of the configured count and the budget over a quantum. Acceptance met: workstation
+`/heavy-work` +16% and +23% over switches off with no setting, p99 15.5 against 37.6 and 48.9
+against 71.5 ms; **peak RSS 521 against 346 and 710 against 394 MB**. Server GC: under DATAS the rule
+still gives about 10 MB per GC, so server flows run more GCs than before (1,656 gen0 in 20 s); not
+tuned further.
+
+**C3 (cards).** The scope object and the context its `AsyncLocal` creates are now allocated in the
+arena (attach before setting the value), and the scope has no finalizer (the GC closes a flow parked
+for `GCArenaFlowParkGCs` collections: counter 102, 0 in these runs). Census (`GCArenaCardCensus`, 64
+in flight): **every walked region still has a card** (8,810 of 8,810 W `/heavy-work-flow`; 11,757 of
+11,757 W `/work-flow`; 35,180 of 35,180 S `/heavy-work-flow`; 8,667 of 8,667 S `/work-flow`), and
+no slot that needed a card lacked one. The stores moved rather than went away: one per region each
+from the arena context's AsyncLocal value map to the request's `System.Diagnostics.Activity` (set
+by ASP.NET before the flow, gen0) and from the arena context to the shared change-notification
+array (gen0 by design, see below); under server GC also the middleware's box to its
+`TaskCompletionSource` and runtime-async continuations. Removing them would need every value the
+flow's context inherits to be old, which the flow does not control.
+
+**The ~30 µs per request on `/work` (counting, `GCArenaFlowTiming`, W, 64 in flight).** Per
+request: `arena_flow_begin` 1 call, 0.44 µs; `arena_flow_close` 1 call, 10.9 µs (it includes the GC
+that its pacing check starts and the wait for it: about 320 gen0 GCs over 295,000 requests); 3
+switches, 0.55 µs; `arena_flow_new_region` 1 call, 2.5 µs; `arena_flow_release_region` 1 call,
+1.0 µs (inside the GC); the retire 0.3 µs. With the middleware (about 6 µs) that accounts for most
+of the 27 µs gap now (129.4 against 102.6); the region per flow (2.5 + 1.0 µs) is what shared
+regions would remove.
+
+### The flow as an `AsyncLocal` (design change in `af951004e0a`)
+
+**Why.** C4: any test of the switch left in the context-install paths shows at tier 0 and in R2R
+code; with the flow carried by an `AsyncLocal` the install paths are the base code byte for byte
+(`ExecutionContext.cs`, `ThreadPoolWorkQueue.cs` reverted to `364d1c21604`; only the four
+runtime-async restores in `AsyncHelpers.CoreCLR.cs`, which raise no AsyncLocal notification in base,
+test `ArenaFlowScope.Enabled`).
+
+**Cost (instructions per await resume, `ArenaFlowBench`, one pinned core).**
+
+| mode | IL base / this | R2R base / this |
+|---|---|---|
+| tier 1 with PGO | 346 / 346 | 346 / 346 |
+| `TieredPGO=0` | 391 / 391 | 391 / 391 |
+| `TieredCompilation=0` | 397 / 397 | 455 / 455 |
+| no tier-up | 1,817 / 1,817 | 1,015 / 1,015 |
+
+Flows on: no flow open 384 instructions, 44.6 ns (token design: 456, 54.5 ns); inside a flow
+(attach and detach on every resume) 986 instructions, 137 ns (token design: 834, 89 ns): about 48 ns
+more per resume inside a flow.
+
+**What happens on a context switch.** A context whose chain set the flow `AsyncLocal` has change
+notifications; `ExecutionContext` already calls `OnValuesChanged` whenever either the outgoing or
+the incoming context has them (`RunInternal`/`RestoreChangedContextToThread`, the thread-pool
+dispatch and reset, `Restore`). `OnValuesChanged` looks the flow `AsyncLocal` up in both contexts'
+value maps and, if the scope object differs, calls `ArenaFlowScope.OnFlowChanged`, which compares
+the scope's token with the thread's attached token and calls the `GC__ArenaFlowSwitch` FCall only
+if they differ. Contexts whose chain never began a flow never take this path. `Begin` registers the
+notification with a sentinel value (token 0) before attaching, because the notification array is
+shared by reference by every later context of the chain: created inside the arena it made the outer
+context Dispose restores refer into the flow's region (found by `--violate old-nobarrier` no longer
+reaching its state; case `outer-context-released` fails without the fix and passes with it).
+
+**Behaviour.** Fan-out (`fanout-2/8/64`), `SuppressFlow` (`suppress-unsafe-queue`: the suppressed
+work runs without the context, so without the flow, as before), `ExecutionContext.Run` on a captured
+context (`run-other-context`), AsyncLocal semantics (`asynclocal`, `asynclocal-notifications`) and
+stale contexts (`stale-token`: 0 of 20,000) all pass. A stale context's value is the disposed scope,
+whose token is 0, so it never attaches; the token scheme (18 + 14 bits, oldest-first reuse) is kept
+as the GC-side check for a token read just before a concurrent `Dispose` zeroes it.
+
+**Suite on `842bba79594`.** `ArenaFlow` (35 cases) on Release and Checked, workstation and server
+GC: plain, oracle 1 and 2, poison 2, card scan, census, forced overflow: all pass except one
+Checked server GC oracle-2 run, which asserted in `Object::ValidateInner` (`object.cpp:504`,
+`!IsLargeObject(this)` for an object believed to be in the small-object heap) during `mark-list-wide`;
+not reproduced in 3 runs of that case and 11 further full runs (9 under lldb). Open. Forced
+violations: oracle mode 2 counts and folds (exit 100), poison aborts with `ARENA USE AFTER RESET`,
+`old-nobarrier` FOLDED, on both GC modes.
