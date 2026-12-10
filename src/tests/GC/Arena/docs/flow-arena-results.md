@@ -1039,7 +1039,10 @@ slow path with no flow attached and takes the stock gen0 path.
 `GC.TryStartNoGCRegion` (where a flow takes no block and falls back), the thread runs once on each
 context, then allocates a 100,000-byte array, which must be in the LOH. Without the fix (head build
 `7bb64b059a3`) the array is in generation 0 on Release and Checked, under both GC modes. With the
-fix it is in generation 2 on all four.
+fix it is in generation 2 on all four. The case runs first in the suite: later, other threads'
+allocations in the same region break the contiguity the defect needs (at its earlier place it passed
+on the build without the fix in 6 of 6 whole-suite runs). First, it fails in whole-suite runs on the
+build without the fix (Release and Checked, both GC modes) and passes with it.
 
 **Audit: the exits of the arena allocation paths, and the context's state at each.**
 
