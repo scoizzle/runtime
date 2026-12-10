@@ -1059,3 +1059,122 @@ build without the fix (Release and Checked, both GC modes) and passes with it.
 at HEAD); only the trigger became rare. With sharing, the small flows of `stale-token` take 8 KB blocks
 from one shared region per heap instead of a fresh 4 MB region each, so the free regions do not run
 out. The new case shows the defect was present at the head before the fix.
+
+## Flows as a lifetime hint: the shared limit, learning, and what a wrong hint costs (design note, no code)
+
+**Premise (the owner's).** The scope tells the GC one thing: the objects allocated inside are
+expected to die with it. The GC stays the authority. It decides at a collection whether a region is
+released (nothing reachable) or folded (kept, as gen0), and it may decline the hint at any time. A
+size is not something the caller knows, so the proposed API takes none.
+
+**API.** `ArenaFlowScope.Begin()` and `Dispose()` only. `BeginSized(long)` is not proposed. It stays an
+internal test hook (`sized-flow-private`) for the runtime's private-from-start path. If learning per
+origin is wanted (below), the smallest addition is `Begin(object? origin)`: a key that says where a
+flow comes from (an endpoint identity), never how big it is.
+
+### The rule the limit rests on (step 1)
+
+References between objects of one region cost nothing, and neither do references between regions
+decided at the same collection. A region folds only when a referrer region is still in place while
+the region is decided. A flow that lives wholly in shared regions is decided with its neighbours once
+they have all closed. A flow that outgrows the shared limit becomes hybrid: its private regions are
+decided at the next collection while its shared region stays in place (other flows still list it),
+and that region's dead objects then keep the private regions, which fold.
+
+Step 1, W `/heavy-work` at 64 in flight, flows of about 150 KB, no hints:
+
+| shared limit | hybrid | regions per request | folds per request | peak RSS |
+|---|---|---|---|---|
+| 64 KB (now) | all | about 1 private plus 0.014 shared | 0.046 | 4,444 MB |
+| 256 KB | 0 | 0.038 shared | 0.0008 | 389 MB |
+| 512 KB | 0 | 0.038 shared | 0.0009 | 387 MB |
+
+These numbers come from a build that had not passed the safety steps for the allocation-context defect
+since fixed (`b7f1014c443`). They show the direction only, and are re-measured in the timed pass.
+
+### The limit: one generous fixed value, learning only above it
+
+The limit is a cap, not a reservation: a flow takes 8 KB blocks on demand, so a light flow under a
+1 MB limit uses only what it allocates. What a large limit costs:
+- **Walk.** A shared region in place is walked as roots: 3.5 MB per region against 142 KB for private
+  flows. Per collection that is 11.6 to 12.1 MB (4.0 to 4.1 ms) against 5.7 to 5.9 MB (2.0 to 2.1 ms).
+  Pause share was 3.7 against 6.4 percent on W (141 collections against 223), and 3.8 against 3.1
+  percent under server GC.
+- **Holding.** A shared region stays in place while any of its flows (about 26 heavy ones) is open. A
+  slow flow keeps up to 4 regions (its memberships) in place until the park limit folds them. Not
+  measured yet.
+- **The hybrid penalty moves to flows above the limit.** It vanishes only for flows that start
+  private, which needs either a size from the caller (not proposed) or learning.
+- **Upper end.** A region is 4 MB and a flow lists at most 4 regions. A limit at or above a region makes
+  most large flows span regions and use up their memberships.
+
+**Runs that would settle it:**
+1. A slow flow among fast ones (1 request in 100 open for 2 s): regions in place, park-limit folds, RSS.
+2. Flows of 1 MB and 4 MB at limits of 256 KB, 1 MB and 4 MB.
+3. 256 in flight.
+4. Server GC at 8 and more heaps (one current shared region per heap).
+
+**What learning would decide, and whether it is worth it.**
+- **Above the limit:** an origin whose flows outgrow the limit should start private. That is one bit
+  per origin: set at a hybrid close; cleared after, say, 16 consecutive closes under half the limit,
+  and set again by one overflow.
+- **Duration:** if run 1 shows slow flows pinning regions, the same bit, set by time open.
+- **Small limits for small origins** buy nothing measured (a limit is not a reservation). Size classes
+  are not worth their complexity.
+
+Recommendation: a fixed limit (1 MB, pending runs 1 and 2) and no learning. Add the per-origin bit only
+if the hybrid cost of flows above the limit shows on a real workload. It needs `Begin(object? origin)`,
+because the call site is one middleware line for every ASP.NET request.
+
+### What a wrong hint costs, against the same code with no flow
+
+| wrong hint | cost today | parity would take | floor, if parity is not reachable |
+|---|---|---|---|
+| **Objects mostly outlive the flow** | every close folds. The region becomes gen0 as is (no copy); the costs are the region switch and the arena walk while it is open | ~0 if the fold is a relabel; the walk can be skipped when nothing is in place | one 4 MB region per flow until the next GC: address space and the touched pages, against the same bytes in stock gen0 |
+| **Outgrows the shared limit (hybrid)** | 64 KB limit: 2.2 to 2.5 GB resident and 0 to 14% throughput (`/heavy-work`); counters 150/151 | a limit above the flow's size (no hybrid at 256 KB for 150 KB flows), or the learned bit | flows above any fixed limit pay one fold of their private regions per collection that decides them |
+| **Parked past the limit (never closed, or very slow)** | folded after `GCArenaFlowParkGCs` collections (counters 75, 102): its regions become gen0 | it is then plain gen0 (parity), apart from the regions held until the park limit | the regions it held, for that many collections |
+| **Begun where flows are inert** | `Begin` returns null and the code runs as without flows: parity | | |
+
+### Conditions under which the GC declines the hint (specified behaviour)
+
+| condition | what happens | counter |
+|---|---|---|
+| flows disabled, or the write barrier does not record escapes on every store path | `Begin` returns null (inert) | none yet: a "begins declined" counter is needed |
+| a no-GC region (`pause_no_gc`) | `Begin` returns null; an open flow's allocations fall back to gen0 | none yet (same counter); a fallback shows as flow detaches without attaches |
+| background GC enabled (`gc_can_use_concurrent`) | `Begin` returns null (inert) | none yet (same counter) |
+| no free region, or a commit failure | the flow's allocation falls back to gen0 (the thread leaves the flow) | none yet: a "fallbacks" counter is needed |
+| something in the flow is still reachable at the deciding collection | its regions fold | 74, 91 |
+| parked past `GCArenaFlowParkGCs`, or the parked-bytes cap | the flow is folded or closed | 75, 76, 102 |
+| a full (gen2) collection | open flows' regions and shared regions fold | 77 |
+| the size cap (`GCArenaFlowMaxSize`) | the arena is retired; the flow continues in a further arena | 78 |
+| a shared region failing the R6 check | folded, not condemned | 103 (fatal in every build since review) |
+| conservative stack scanning | not declined explicitly: more roots only mark more, so more folds | none |
+
+### Safety: none of R0 to R6 depends on the limit's value
+
+- R0: hand-out only from the current region; no block survives a GC start.
+- R1: the enumeration of regions in place.
+- R2: one entry per (flow, region), at most 4. The limit only decides when a flow goes private.
+- R3: the seal and the park bound are counted in collections, not bytes.
+- R4: a fold updates every list; a trim never gives space back.
+- R5: the fast path needs an empty list.
+- R6: contexts, travelling blocks and parked quanta.
+
+A per-origin limit would be a field of the flow, read where the global is read now
+(`arena_flow_shared_allocate`, under the heap's lock and the flow's lock): no new rule. The shared
+block stays at most `arena_context_cap`: the invariant every context keeps, now a Checked assert at
+every combined-limit recompute.
+
+### Order of proof
+
+A cheap experiment first (step 1 for the limit); then the safety argument above, a review by someone
+who did not write it, and a test that fails when the rule is broken (`--violate shared-*`, R6); only
+then numbers quoted as results.
+
+### Server GC
+
+A heavy flow in shared regions takes 19 blocks per request against about 5 refills private (32 KB
+quantum): about 4 times the `more_space_lock_soh` acquisitions. This was not visible at 8 heaps (7,642
+against 7,553 req/s, CPU 313 against 318 us per request, untimed). If lock waits show at more heaps,
+the shared block can grow to the context cap (about 85 KB) with no rule change, which is about 2 refills
+per heavy flow.
