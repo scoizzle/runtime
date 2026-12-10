@@ -785,6 +785,19 @@ internal static class Program
         Require(c == null, where + ": comb too long");
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void AllocateInFlow()
+    {
+        using (Begin())
+        {
+            for (int i = 0; i < 100; i++)
+            {
+                s_sink = new Leaf { Value = i };
+            }
+            s_sink = null;
+        }
+    }
+
     private static object s_collectible;
 
     // A collectible type whose loader object is young and reachable only
@@ -1343,6 +1356,35 @@ internal static class Program
                         throw new TestFailure("mark-list-wide: round " + round + " object " + i + " corrupted or missing");
                     }
                 }
+            }
+        }, ref failures);
+
+        Run("outer-context-released", only, () =>
+        {
+            // After Dispose the context put back on the thread must not refer into the
+            // flow's arena (for example through the AsyncLocal's change-notification
+            // array): a flow whose objects are all dead is released whole.
+            // A fresh context chain (a thread started without the caller's context),
+            // which is alive with the context Dispose put back while the GC runs.
+            GC.Collect();
+            long released = C(90), folded = C(91);
+            using var done = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var t = new Thread(() =>
+            {
+                AllocateInFlow();
+                done.Set();
+                release.Wait();
+            });
+            t.UnsafeStart();
+            done.Wait();
+            GC.Collect(0);
+            release.Set();
+            t.Join();
+            if (s_enabled)
+            {
+                Require(C(91) == folded, "outer-context-released: the flow's region was folded (something outside refers into it)");
+                Require(C(90) > released, "outer-context-released: the flow's region was not released");
             }
         }, ref failures);
 

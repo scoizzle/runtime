@@ -38,6 +38,10 @@ namespace System.Runtime
 
         private static readonly AsyncLocal<ArenaFlowScope?> s_flow = new AsyncLocal<ArenaFlowScope?>(OnFlowChanged);
 
+        // 'No flow' as a value (token 0), so that the AsyncLocal is registered for
+        // change notifications outside any arena (Begin).
+        private static readonly ArenaFlowScope s_none = new ArenaFlowScope(0);
+
         // The token of the flow this thread is attached to as far as it asked the
         // runtime (the runtime may have detached it since: a closed flow).
         [ThreadStatic]
@@ -74,12 +78,24 @@ namespace System.Runtime
                 return null;
             }
 
-            // Attach first, so that the scope object and the context the AsyncLocal
-            // creates for it are the flow's objects (allocated in its arena), not
-            // gen0 objects every state machine of the flow would refer to.
+            // The AsyncLocal's change-notification array is shared by reference by
+            // every later context of this chain, including the one Dispose puts
+            // back: register it before attaching (a sentinel value with token 0),
+            // so that it is not one of the flow's objects and no outer context
+            // refers into the flow's arena.
+            ArenaFlowScope? outer = s_flow.Value;
+            if (outer is null)
+            {
+                s_flow.Value = s_none;
+                outer = s_none;
+            }
+
+            // Attach, so that the scope object and the context the AsyncLocal creates
+            // for it are the flow's objects (allocated in its arena), not gen0 objects
+            // every state machine of the flow would refer to.
             Switch(token);
             var scope = new ArenaFlowScope(token);
-            scope._outer = s_flow.Value;
+            scope._outer = outer;
             s_flow.Value = scope;
             return scope;
         }
