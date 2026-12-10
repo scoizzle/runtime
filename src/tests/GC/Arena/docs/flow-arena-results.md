@@ -838,3 +838,80 @@ All pass, and counter 103 stayed 0. With R1 removed from `in_place_p` and `arena
 - the oracle reports `ARENA SAFE RESET MISS` under both GC modes;
 - poison reports `ARENA USE AFTER RESET` under workstation GC;
 - plain runs die without a result.
+
+### Shared regions: code review corrections (`0005efcfb94`) and what stays known
+
+- **R0, restated** (the first wording was false: a full region is sealed between GCs while threads
+  still hold blocks in it): **no block survives a GC start, and nothing is handed out from a sealed
+  region after that GC start.** That is what condemning or folding a sealed region relies on.
+- **R6 is fatal in every build** (`ARENA SHARED REGION IN USE`, then `FATAL_GC_ERROR`): a hit is a
+  block that survived a GC start, and folding a region with a live block would let a thread
+  bump-allocate into space the plan phase reclaims. A retire of such a block could not be shown
+  complete, so there is no fallback. The check covers every allocation context, every travelling
+  block and every arena state's saved context (`saved_alloc_ptr`, a flow thread's block during a
+  diverted finalizable allocation). Its open-flow half was a tautology and was removed. It runs
+  before both a retire and a fold.
+- **R5 is redundant for safety, kept as defence in depth.** The arena barrier records every store
+  of an arena reference into another region as an escape (`jithelpers_fastwritebarriers.S`), and an
+  escape already rules out the fast path.
+- The exact-fit form of the boundary assert (from the candidate's `49613370455`) is used at the
+  three flow hand-out sites. A list entry is added only after the region has grown.
+- **Known, not safety:**
+  - shared retires do not count in `arena_pending_regions`, so the region trigger does not see them;
+  - the parked cap ignores shared bytes;
+  - `arena_shared::sealed` is read only by the assert.
+- **Tests added for the review:**
+  - `shared-walk-gen0-child` (R1, mark and relocate walks, with and without `GCArenaCardScan`);
+  - `--violate shared-referrer` (the oracle reports a referrer as `gen 2, arena, shared`);
+  - `--violate shared-keep-block` with Checked hook `GCArenaSharedHook=1` (R0 broken → R6 aborts);
+  - `--violate shared-unlist` with `GCArenaSharedHook=2` (R4 broken → `ARENA SHARED LIST DANGLING`,
+    a Checked validation at every GC start);
+  - `shared-attached-bounded`, pinned to the park-limit fold counter and at most 6 regions in place;
+  - the heap-count program with `GCDTargetTCP=28`: the heap count went down as well as up (4 to 32
+    changes), 139 to 599 rehomes, all pass under the oracle and under poison, R6 never hit (R1(d)).
+- **Cost of the async kind of 'library caches make a scope fold':** a static created lazily on first
+  use inside a flow lands in that flow's region and keeps it (the region folds instead of being
+  released). Example: Checked CoreLib's `Debug.Assert` in `ExecutionContext.SetLocalValue` creates
+  `EqualityComparer<IAsyncLocal>.Default` inside the first flow of a process. Release CoreLib does
+  not, but any library cache can. No cheap counter: it shows only as a fold.
+
+### (d): size hints, so that flows are not hybrid in the steady state
+
+Shared regions were a regression on heavy flows (`/heavy-work` peak RSS 2.5 to 3.7 GB, 10 to 17% of
+private regions folded against 1% before). A heavy flow starts shared and outgrows the 64 KB limit
+(**hybrid**). Its shared region is still in place, held by other open flows, after it closes, so its
+dead shared objects are walked as roots and mark its private region, which folds. Condemning shared
+regions at every GC would not cure it: the open flows' first blocks would be promoted to gen1 and
+mark the private regions through cards after they close.
+
+- `ArenaFlowScope.BeginSized(long)` passes a size hint (`ArenaFlowBegin(acontext, sizeHint)`). At or
+  above `GCArenaFlowSharedLimit` the flow is private from the start (counter 152) and never takes a
+  shared block.
+- `ArenaFlowClose` returns the bytes the flow allocated (`ArenaFlowScope.BytesAllocated`).
+- The server's middleware keeps, per path, the largest recent size: a new maximum at once, a smaller
+  value decays it by an eighth per flow. It passes that as the hint; the first flows of a path have
+  none. `FLOW_HINT=0` withholds the hints, for the misprediction rows.
+- A flow that outgrows the limit without a hint still becomes hybrid. That is safe and costs a
+  fold. Counter 150 counts hybrid flows and 151 their private regions that were folded.
+- Case `sized-flow-private`: a hinted flow takes no shared block and is not hybrid; the same work
+  without a hint is hybrid.
+- **The runtime learning the hint per call site itself** would need: a call-site key at `Begin`
+  (the caller's return address or a `CallerFilePath`/`CallerLineNumber` interned id, as the
+  synchronous close check keys its learned sites), a small table of the largest recent bytes per
+  key (written at close from the flow's `total_bytes`), and the same decay. It is about the size of
+  the close check's site table, and needs no API change.
+
+### The intermittent `ValidateInner` assert
+
+- **Seen:** on `842bba79594` (here, `VerifyClose=2`) and on `629cfb5ec7e` (the verifier,
+  `VerifyClose=1`), Checked, server GC, in `mark-list-wide`.
+- **Not reproduced on `a4f5052dff2` and later:** 17 valid whole-suite runs, Checked, server GC,
+  `VerifyClose=1`, with the new diagnostic on. 3 further runs were invalid (the test assembly was
+  recompiled while they ran).
+- **The diagnostic** (`GCHeap::ArenaDiagObject`, called from `Object::ValidateInner` before it
+  tears down) prints: the object's address; its region's bounds, generation, plan generation and
+  arena flags (arena, shared, retired, releasing); the method table and whether it is the free
+  type; the size; whether the address is beyond the region's allocated end; whether the region is
+  quarantined; and the GC index.
+- **Still open.** The review's remaining candidate, a stale non-interior root to a large free
+  object, is neither confirmed nor ruled out.
