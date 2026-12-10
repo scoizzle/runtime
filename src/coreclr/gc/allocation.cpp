@@ -5968,6 +5968,8 @@ void gc_heap::arena_initialize()
     arena_pending_regions = 0;
 #ifdef _DEBUG
     arena_flow_force_release_p = arena_flow_enabled_p && GCConfig::GetGCArenaFlowForceRelease();
+    int64_t stack_limit = GCConfig::GetGCArenaMarkStackLimit();
+    arena_mark_stack_limit = (stack_limit > 0) ? (size_t)stack_limit : 0;
 #endif //_DEBUG
     arena_flow_slots_used = 0;
     arena_flow_free_list = nullptr;

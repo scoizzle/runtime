@@ -102,6 +102,28 @@ internal sealed class Payload
     }
 }
 
+// A chain whose every node has a leaf on each side of the next link: marking
+// leaves one leaf pending per node whatever order the GC pushes children, so a
+// long chain overflows the mark stack.
+internal sealed class Comb
+{
+    public Leaf A;
+    public Comb Next;
+    public Leaf B;
+    public long Id;
+    // More references than a small mark stack has room for: marking it
+    // overflows (the room check in mark_object_simple1).
+    public Leaf[] Wide;
+}
+
+internal sealed class Leaf
+{
+    public long Value;
+    // A reference field (null): the GC pushes only children that contain
+    // references, so the leaves pile up on the mark stack.
+    public object Ref;
+}
+
 internal sealed class PayloadException : Exception
 {
     public Payload Payload;
@@ -187,7 +209,7 @@ internal static class Program
     private const int VerifyChecks = 97;
     private const int FlowEnabledId = -6;
 
-    private static readonly int[] s_reportIds = { 4, 5, 53, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98 };
+    private static readonly int[] s_reportIds = { 4, 5, 53, 100, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98 };
 
     private static bool s_enabled;
     private static bool s_countMode;
@@ -710,6 +732,55 @@ internal static class Program
         }
     }
 
+    private static Comb s_comb;
+
+    // A chain of `count` nodes built in a flow (several arenas, retired at the
+    // size cap) and kept from a static; the flow closes and the deciding GC
+    // must mark all of it through a mark stack overflow.
+    private static async Task BuildComb(int count)
+    {
+        using (Begin())
+        {
+            Comb head = null;
+            for (int i = count - 1; i >= 0; i--)
+            {
+                var wide = new Leaf[24];
+                for (int w = 0; w < wide.Length; w++)
+                {
+                    wide[w] = new Leaf { Value = i * 100 + w };
+                }
+                head = new Comb { A = new Leaf { Value = i * 3 + 1 }, B = new Leaf { Value = i * 3 + 2 }, Next = head, Id = i, Wide = wide };
+                if ((i % 100000) == 0)
+                {
+                    await Task.Yield();
+                }
+            }
+            s_comb = head;
+        }
+    }
+
+    private static void CheckComb(int count, string where)
+    {
+        Comb c = s_comb;
+        for (int i = 0; i < count; i++)
+        {
+            if (c == null || c.Id != i || c.A == null || c.A.Value != i * 3 + 1 || c.B == null || c.B.Value != i * 3 + 2 ||
+                c.Wide == null || c.Wide.Length != 24)
+            {
+                throw new TestFailure(where + ": comb node " + i + " corrupted or missing");
+            }
+            for (int w = 0; w < 24; w++)
+            {
+                if (c.Wide[w] == null || c.Wide[w].Value != i * 100 + w)
+                {
+                    throw new TestFailure(where + ": comb node " + i + " leaf " + w + " corrupted or missing");
+                }
+            }
+            c = c.Next;
+        }
+        Require(c == null, where + ": comb too long");
+    }
+
     // --- lifetime --------------------------------------------------------------
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1110,6 +1181,29 @@ internal static class Program
                 Require(regionsDelta >= 2, "overflow: the flow did not take a second region");
                 Require(furtherDelta >= 1, "overflow: the flow did not continue in a further arena (GCArenaFlowMaxSize)");
             }
+        }, ref failures);
+
+        Run("mark-overflow-retired", only, () =>
+        {
+            // GCArenaMarkStackLimit (Checked runtimes only) shrinks the mark
+            // stack so that the overflow is certain; otherwise a long chain
+            // may or may not overflow it.
+            bool forced = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DOTNET_GCArenaMarkStackLimit"));
+            int count = forced ? 20_000 : 300_000;
+            long overflow = C(100);
+            BuildComb(count).GetAwaiter().GetResult();
+            GC.Collect(0);
+            long overflowDelta = C(100) - overflow;
+            Churn();
+            GC.Collect(1);
+            Churn(1);
+            CheckComb(count, "mark-overflow-retired");
+            Console.WriteLine("  mark-overflow-retired: retired-region objects rescanned after overflow " + overflowDelta);
+            if (s_enabled && forced)
+            {
+                Require(overflowDelta > 0, "mark-overflow-retired: no mark stack overflow in a retired region (the case did not test it)");
+            }
+            s_comb = null;
         }, ref failures);
 
         Run("large-objects", only, () =>

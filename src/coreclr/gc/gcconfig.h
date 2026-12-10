@@ -176,6 +176,7 @@ public:
     INT_CONFIG   (GCArenaFlowPendingBudget,  "GCArenaFlowPendingBudget",  NULL,                                0,                  "Flow arenas: bytes of retired arenas since the last GC that start a gen0 GC; 0 = the gen0 budget") \
     INT_CONFIG   (GCArenaFlowPendingRegions, "GCArenaFlowPendingRegions", NULL,                                0x400,               "Flow arenas: retired regions since the last GC that start a gen0 GC (each retired arena holds at least one region, whatever bytes it used)") \
     BOOL_CONFIG  (GCArenaFlowForceRelease,   "GCArenaFlowForceRelease",   NULL,                                false,              "Checked builds only (read under _DEBUG): release every retired flow region at the next GC whatever its marking, to show that the oracle and poison mode catch a wrong release") \
+    INT_CONFIG   (GCArenaMarkStackLimit,     "GCArenaMarkStackLimit",     NULL,                                0,                  "Checked builds only (read under _DEBUG): mark stack pointer slots the mark phase may use, to force mark stack overflows in tests (0 = all)") \
     BOOL_CONFIG  (GCArenaCardScan,           "GCArenaCardScan",           NULL,                                false,              "Ephemeral GCs find the references of arenas left in place through cards, skipping regions with no card set, instead of walking every object")
 
 // This class is responsible for retreiving configuration information

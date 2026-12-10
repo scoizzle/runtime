@@ -1749,6 +1749,17 @@ void gc_heap::mark_object_simple1 (uint8_t* oo, uint8_t* start THREAD_NUMBER_DCL
 {
     SERVER_SC_MARK_VOLATILE(uint8_t*)* mark_stack_tos = (SERVER_SC_MARK_VOLATILE(uint8_t*)*)mark_stack_array;
     SERVER_SC_MARK_VOLATILE(uint8_t*)* mark_stack_limit = (SERVER_SC_MARK_VOLATILE(uint8_t*)*)&mark_stack_array[mark_stack_array_length];
+#if defined(ARENA_SCOPES) && defined(_DEBUG)
+    // GCArenaMarkStackLimit (Checked only): a small mark stack, so that tests
+    // overflow it deterministically (see process_mark_overflow_internal).
+    // The limit counts pointer slots (the array holds mark structs, which the
+    // marking loop uses as pointer slots).
+    if ((arena_mark_stack_limit != 0) &&
+        ((mark_stack_tos + arena_mark_stack_limit) < mark_stack_limit))
+    {
+        mark_stack_limit = mark_stack_tos + arena_mark_stack_limit;
+    }
+#endif //ARENA_SCOPES && _DEBUG
     SERVER_SC_MARK_VOLATILE(uint8_t*)* mark_stack_base = mark_stack_tos;
 
     // If we are doing a full GC we don't use mark list anyway so use m_boundary_fullgc that doesn't
@@ -2547,6 +2558,49 @@ void gc_heap::process_mark_overflow_internal (int condemned_gen_number,
                 seg = heap_segment_next_in_range (seg);
             }
         }
+#ifdef ARENA_SCOPES
+        // Retired flow arena regions are condemned but on no generation list
+        // until the decision after marking: an overflow may have left marked
+        // objects there whose children were never pushed. Scanned once per
+        // call (server GC: in this heap's turn of the loop).
+#ifdef MULTIPLE_HEAPS
+        if ((hp == this) && arena_pending_condemned_p)
+#else
+        if (arena_pending_condemned_p)
+#endif //MULTIPLE_HEAPS
+        {
+            size_t arena_obj_count = 0;
+            for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
+            {
+                for (heap_segment* seg = r->head; seg != nullptr; seg = heap_segment_next (seg))
+                {
+                    uint8_t* o = max (heap_segment_mem (seg), min_add);
+                    uint8_t* end = heap_segment_allocated (seg);
+                    if ((o >= end) || (o > max_add))
+                    {
+                        continue;
+                    }
+                    // min_add may fall inside an object: walk from the region start.
+                    uint8_t* p = heap_segment_mem (seg);
+                    while ((p < end) && (p <= max_add))
+                    {
+                        size_t s = Align (size (p));
+                        if ((p >= min_add) && marked (p))
+                        {
+                            mark_through_object (p, TRUE THREAD_NUMBER_ARG);
+                            arena_obj_count++;
+                        }
+                        p += s;
+                    }
+                }
+            }
+            obj_count += arena_obj_count;
+            if (arena_obj_count != 0)
+            {
+                arena_count (arena_cnt_flow_overflow_objects, (int64_t)arena_obj_count);
+            }
+        }
+#endif //ARENA_SCOPES
 #ifndef MULTIPLE_HEAPS
         // we should have found at least one object
         assert (obj_count > 0);

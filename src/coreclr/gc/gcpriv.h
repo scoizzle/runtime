@@ -1890,7 +1890,10 @@ enum arena_counter_id
     // Mark phase of the full walk: bytes of the objects that overlap a set
     // card (what a card scan starting at carded objects would visit).
     arena_cnt_carded_object_bytes = 99,
-    arena_cnt_total = 100
+    // Marked objects of retired flow regions rescanned after a mark stack
+    // overflow (process_mark_overflow_internal).
+    arena_cnt_flow_overflow_objects = 100,
+    arena_cnt_total = 104
 };
 
 // Flow arenas (GCArenaFlow): one arena per logical operation, shared by every
@@ -3174,6 +3177,9 @@ private:
 #ifdef _DEBUG
     // GCArenaFlowForceRelease (Checked only): the deliberate-violation hook.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_force_release_p;
+    // GCArenaMarkStackLimit (Checked only): entries of the mark stack
+    // mark_object_simple1 may use (0 = all), to force mark stack overflows.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_mark_stack_limit;
 #endif //_DEBUG
     // GCArenaCardScan: ephemeral GCs find the references of arenas left in
     // place through cards (arena_card_scan) instead of the full walk.
