@@ -1519,9 +1519,13 @@ GCHeap::Alloc(gc_alloc_context* context, size_t size, uint32_t flags REQD_ALIGN_
 #ifdef ARENA_SCOPES
         // Finalizable objects are never allocated in an arena.
         arena_state* diverted_arena = nullptr;
+        uint8_t* divert_ptr = nullptr;
+        uint8_t* divert_limit = nullptr;
         if ((flags & GC_ALLOC_FINALIZE) && (gc_heap::arena_of (acontext) != nullptr))
         {
             diverted_arena = gc_heap::arena_begin_divert (acontext);
+            divert_ptr = acontext->alloc_ptr;
+            divert_limit = acontext->alloc_limit;
         }
 #endif //ARENA_SCOPES
 
@@ -1537,6 +1541,19 @@ GCHeap::Alloc(gc_alloc_context* context, size_t size, uint32_t flags REQD_ALIGN_
 #ifdef ARENA_SCOPES
         if (diverted_arena != nullptr)
         {
+            // Diagnostic (review D1): a diverted object that did not fit in the parked
+            // quantum but was placed at its pointer went through the slow path's
+            // contiguous extension (counter 207); the room left in the gen0 context
+            // afterwards (largest, gauge 208).
+            if ((newAlloc != nullptr) && ((uint8_t*)newAlloc == divert_ptr) && ((divert_ptr + size) > divert_limit))
+            {
+                gc_heap::arena_count (arena_cnt_divert_extensions, 1);
+            }
+            int64_t room = (int64_t)(acontext->alloc_limit - acontext->alloc_ptr);
+            if (room > gc_heap::arena_counters[arena_cnt_divert_room_max])
+            {
+                gc_heap::arena_counters[arena_cnt_divert_room_max] = room;
+            }
             gc_heap::arena_end_divert (acontext, diverted_arena);
         }
 #endif //ARENA_SCOPES

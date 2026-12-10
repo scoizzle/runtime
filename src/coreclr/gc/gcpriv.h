@@ -1995,7 +1995,14 @@ enum arena_counter_id
     arena_cnt_rep_flows = 204,
     arena_cnt_rep_retired = 205,
     arena_cnt_rep_shared = 206,
-    arena_cnt_total = 208
+    // Diagnostic (review D1): diverted allocations that extended the parked gen0
+    // quantum contiguously, and the largest room left in the gen0 context after
+    // a diverted allocation (gauge).
+    arena_cnt_divert_extensions = 207,
+    arena_cnt_divert_room_max = 208,
+    // Of counter 200, the bytes of large regions.
+    arena_cnt_mem_returned_free_large = 209,
+    arena_cnt_total = 210
 };
 
 // Flow arenas (GCArenaFlow): one arena per logical operation, shared by every

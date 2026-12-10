@@ -299,11 +299,18 @@ static class Heavy
 
     // /heavy-work: the order is a local used after the await, so it is held by the state machine
     // across the suspension.
+    // HEAVY_SLOW_EVERY=n, HEAVY_SLOW_MS=ms: one request in n waits ms instead of 5 ms (a slow
+    // flow among fast ones: its arena stays open that long).
+    static readonly int SlowEvery = int.TryParse(Environment.GetEnvironmentVariable("HEAVY_SLOW_EVERY"), out int e) ? e : 0;
+    static readonly int SlowMs = int.TryParse(Environment.GetEnvironmentVariable("HEAVY_SLOW_MS"), out int m) ? m : 2000;
+    static long s_requests;
+
     public static async Task Work(HttpContext ctx, ILogger<OrderService> log)
     {
         var order = Build(customerId: 42);
         LogBuilt(log, order);
-        await Task.Delay(5);
+        bool slow = SlowEvery > 0 && (Interlocked.Increment(ref s_requests) % SlowEvery) == 0;
+        await Task.Delay(slow ? SlowMs : 5);
         long checksum = Touch(order);
         LogReserved(log, order);
         byte[] buf = ArrayPool<byte>.Shared.Rent(SummaryBufferSize);
@@ -506,7 +513,7 @@ static class ArenaApi
     public static Func<bool> Enter = static () => false;
     public static Action Exit = static () => { };
     public static Func<int, long> Counter = static _ => 0;
-    public const int CounterCount = 208; // arena_cnt_total in src/coreclr/gc/gcpriv.h
+    public const int CounterCount = 210; // arena_cnt_total in src/coreclr/gc/gcpriv.h
 
     public static void Bind()
     {

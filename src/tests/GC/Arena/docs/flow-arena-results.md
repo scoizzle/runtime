@@ -968,8 +968,9 @@ over heaps. DATAS's own gen0 sizing (`dd_desired_allocation`) is untouched; a fl
 added bool test, and the budget is read only on a flow's close.
 
 **Cost (memory bound).** The retired bytes waiting for a collection are at most
-B = max(sum over heaps of min(max(f x survivors_h, gen0min_h), gen0max_h), 2 x bytes in place), at
-most a quarter of the room under a hard limit, and the heaps' gen0 minimums at high memory load. With
+B = max(sum over heaps of min(max(f x survivors_h, gen0min_h), gen0max_h), 2 x bytes in place, the
+heaps' gen0 minimums); then, as final caps, the heaps' gen0 minimums at high memory load and at most a
+quarter of the room under a hard limit; never less than one allocation quantum (review D2). With
 DATAS at 8 heaps gen0max is 25 MB per heap: B <= 200 MB plus twice the bytes in place (measured maximum
 200 MB). On `/heavy-work` that is about 300 MB more committed than the switches-off runtime (498 against
 189 MB) for 0.8 GCs per 1,000 requests instead of 5.4 and a 6 percent pause share instead of 39 percent.
@@ -1052,7 +1053,7 @@ build without the fix (Release and Checked, both GC modes) and passes with it.
 | `arena_flow_try_allocate` success (a shared block, or a private block) | a fresh block, handed out by `adjust_limit_clr` | the lock is released by the hand-out; no gen0 path |
 | `arena_flow_try_allocate` failure: flow not open, `pause_no_gc`, commit failure, or no free region | the parked quantum (the entry trimmed the exhausted block first) | the fix: returns `a_state_can_allocate` |
 | `arena_flow_shared_allocate` false: over the shared limit, list full, commit failure, no shared region | empty, both locks held, `private_mode` set | not an exit: it continues to the private path above |
-| a finalizable allocation (divert) | the parked quantum, swapped in by `GCHeap::Alloc` | `allocate()`'s bump runs before any slow path |
+| a finalizable allocation (divert) | the parked quantum, swapped in by `GCHeap::Alloc` | `allocate()`'s bump runs before any slow path, and the slow path is entered only when the parked quantum cannot serve; its contiguous extension then leaves less than one quantum of room (stock arithmetic, review D1 below) |
 | attach | the travelling block or empty | not an allocation path |
 
 **Why the shared-region builds did not hit it in 17 runs.** The path is unchanged (same failure code
@@ -1299,9 +1300,11 @@ back to the switches-off level.
 
   Free lists, the decommit list and idle cached scope regions stay out, as stock leaves free regions
   out (`arena_committed_bytes`).
-- `HeapSizeBytes` (as of the last GC) and `GC.GetTotalMemory(false)` (now) add the bytes allocated in
-  open arenas (as before) and in retired regions waiting for a GC, the analogue of gen0 objects before
-  a GC.
+- `HeapSizeBytes` (as of the last GC) adds the bytes allocated in open arenas (as before). At the end
+  of a GC no retired region is waiting: they were all decided, so a retired term there is always 0 and
+  was dropped (review).
+- `GC.GetTotalMemory(false)` (now) also adds the bytes allocated in retired regions waiting for a GC,
+  the analogue of gen0 objects before a GC.
 - Case `memory-info-counts-arenas` (a flow holding 6 MB, second in the suite after an aggressive GC):
 
   | | committed | heap size | GetTotalMemory |
@@ -1315,3 +1318,72 @@ back to the switches-off level.
   committed (6 MB remains): stock gen0 accounting.
 - Without the change the case fails: committed does not count the flow in place, and GetTotalMemory
   does not count a closed flow waiting for a GC.
+
+## Review of `ceb36570767..ca40de37c06` (another model family, reading only): findings and answers
+
+Sound as written: size hint, counters and diagnostics, the parked close. Also found sound:
+- the fallback releases the lock exactly once;
+- there is no unbounded retry (the fallback clears `arena->flow`);
+- the restored context cannot be one a GC retired;
+- the two new asserts cannot fire with flows off;
+- a hint cannot skip a retire or a seal;
+- the budget books nothing twice;
+- the surplus return runs single-threaded after the join, so the gradual decommit step cannot run
+  beside it;
+- the accounting walks are safe under their locks;
+- a late `Dispose` or resume after the parked close is harmless.
+
+**D1 (divert enters the gen0 slow path with a partly used quantum): refuted, no fix.**
+- `allocate()` bumps first, so the slow path is entered only when the context's room r is smaller
+  than the object s (asserted for arena threads at the end of the arena hooks).
+- The contiguous case adds `limit_from_size`, max(padded s, q), and the bump takes s, so the room left
+  is r + q - s (below q) when s <= q, or about r when s > q. It stays below one quantum however often
+  it repeats; parking does not change that.
+- The flow-fallback defect differed by entering with r >= s.
+- Synchronous scopes divert the same way (also in the candidate), with the same bound: stock
+  behaviour.
+- Cases `divert-context-bounded-flow` and `-scope`: 64 finalizable objects of 9,000 bytes in a flow
+  or scope, all diverted (counter 11). The largest room left after a diverted allocation must be at
+  most one stock quantum (`CLR_SIZE`, 8,224 bytes; measured 7,544 and 8,112). A 100,000-byte array
+  in gen0 afterwards must be in the LOH.
+- The contiguous extension itself (counter 207) did not occur in any run: all 64 objects got
+  non-contiguous space. Neither a compacting GC, tiered compilation off nor a large gen0 budget
+  changed that, so managed code cannot force it. The bound rests on the arithmetic; the counter is
+  printed.
+
+**D2 (the caps on the pending budget were not final): fixed.**
+- `return max (budget, floor)` overrode both caps; when the room under the hard limit was under four
+  floors, the budget exceeded a quarter of it.
+- Now the floor applies to the unconstrained budget, the high-load and hard-limit caps are final, and
+  one quantum (`CLR_SIZE`) is the least.
+- Case `pending-budget-bounds`: gauges ordered and at least one quantum; under `GCHeapHardLimit` the
+  largest budget is at most a quarter of the limit (a regression run with a 2 GB limit).
+- The cost-section sentence becomes: "at most a quarter of the room under a hard limit, the heaps'
+  gen0 minimums at high memory load, and never less than one allocation quantum".
+
+**D3 (regions returned to a free list kept their age): fixed differently.**
+- A region that reached the decommit list by ageing (unused for `max(20, heap count)` GCs) was handed
+  back with its age and sent to the list again at the next GC.
+- Stock's workstation path does the same: `transfer_regions` keeps ages; only
+  `add_region_in_descending_order` resets them.
+- Resetting the age would delay the idle shrink by up to 20 more GCs, so the return now leaves aged
+  regions on the list (true surplus) and gives back only surplus over the budget.
+
+**Further correction found while testing D3: no return under memory pressure.**
+- Under high memory load or near the hard limit, the return ran whenever the caller had decided
+  nothing to decommit at once, which could hand back regions the GC meant to give to the system.
+- It now does nothing then.
+- Large regions reach the decommit list only by ageing or under memory pressure
+  (`distribute_surplus_p` keeps large surplus on the free lists otherwise), so none is ever returned.
+  Case `surplus-return` requires that (counter 209 = 0).
+
+**D4 (`BytesAllocated` could report another flow's bytes): fixed.** The close reads `total_bytes`
+after the token check, under the flow's lock, on both paths.
+
+**Tests that could not detect a violation, now `Require`d:**
+- the budget gauges and caps (`pending-budget-bounds`);
+- surplus returned under server GC with the switch on, none with it off (regression run `nrs`), none
+  under workstation GC, no large region (`surplus-return`).
+- The lists' counts and committed sums are checked by the Checked GC itself: `verify_committed_bytes`
+  at compacting GCs recounts the free lists and the decommit list into the free bucket.
+- The `HeapSizeBytes` retired term was unreachable and is dropped, with its claim.

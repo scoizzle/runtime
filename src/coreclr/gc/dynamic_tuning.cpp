@@ -166,7 +166,11 @@ bool gc_heap::distribute_surplus_p(ptrdiff_t balance, int kind, bool aggressive_
 // regions go round-robin to the heaps' free lists (a free region has no heap).
 void gc_heap::arena_flow_return_decommit_surplus()
 {
-    if (!arena_flow_enabled_p || !arena_flow_return_surplus_p)
+    // Not while the GC decommits aggressively (high memory load, near the hard
+    // limit): the surplus is then meant to go back to the system. Large regions
+    // reach the decommit list only that way or by ageing (distribute_surplus_p
+    // keeps their surplus on the free lists otherwise), so none is given back.
+    if (!arena_flow_enabled_p || !arena_flow_return_surplus_p || dt_high_memory_load_p() || near_heap_hard_limit_p())
     {
         return;
     }
@@ -197,6 +201,13 @@ void gc_heap::arena_flow_return_decommit_surplus()
         {
             next_region = heap_segment_next (region);
             size_t committed = get_region_committed_size (region);
+            // A region that reached the list by ageing (unused for that many GCs)
+            // is true surplus and stays; giving it back with its age would only
+            // send it to the list again at the next GC (review D3).
+            if (aged_region_p (region, (free_region_kind)kind))
+            {
+                continue;
+            }
             if ((kept + committed) <= keep)
             {
                 kept += committed;
@@ -206,6 +217,10 @@ void gc_heap::arena_flow_return_decommit_surplus()
             region_free_list::add_region (region, g_heaps[next_heap]->free_regions);
             next_heap = (next_heap + 1) % n_heaps;
             returned += committed;
+            if (kind == large_free_region)
+            {
+                arena_count (arena_cnt_mem_returned_free_large, (int64_t)committed);
+            }
         }
     }
     arena_count (arena_cnt_mem_returned_free, (int64_t)returned);

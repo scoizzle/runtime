@@ -42,6 +42,18 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 
+// A finalizable object larger than any gen0 quantum (review D1).
+internal unsafe struct Fixed9K
+{
+    public fixed byte Bytes[9000];
+}
+
+internal sealed class Finalizable9K
+{
+    public Fixed9K Data;
+    ~Finalizable9K() { }
+}
+
 internal sealed class TestFailure : Exception
 {
     public TestFailure(string message) : base(message) { }
@@ -189,6 +201,7 @@ internal static class Program
 
     // Counter ids (contract with the GC, gc/gcpriv.h).
     private const int BytesAllocated = 4;
+    private const int DivertedCounter = 11;
     private const int RegionsAcquired = 5;
     private const int SafeMisses = 53;
     private const int FlowsBegun = 71;
@@ -1134,6 +1147,68 @@ internal static class Program
             }
         }, ref failures);
 
+        foreach (bool flowCase in new[] { true, false })
+        {
+            bool inFlow = flowCase;
+            Run(inFlow ? "divert-context-bounded-flow" : "divert-context-bounded-scope", only, () =>
+            {
+                // Review D1: a finalizable object is diverted out of the arena and allocated
+                // in the thread's parked gen0 quantum; one larger than the room left there
+                // takes the gen0 slow path, whose contiguous case may extend the quantum.
+                // Entered only with room r below the object s, the extension leaves
+                // r + max(s, q) - s of room (below q), so the context stays bounded however
+                // often it repeats. 64 of them, then (in gen0 again) a 100,000-byte array
+                // must still be in the LOH.
+                GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+                long extensions = C(207);
+                long diverted = C(DivertedCounter);
+                s_sink = new byte[64];
+                if (inFlow)
+                {
+                    using (Begin())
+                    {
+                        for (int i = 0; i < 64; i++)
+                        {
+                            s_sink = new Finalizable9K();
+                        }
+                    }
+                }
+                else
+                {
+                    bool entered = s_enterSync();
+                    try
+                    {
+                        for (int i = 0; i < 64; i++)
+                        {
+                            s_sink = new Finalizable9K();
+                        }
+                    }
+                    finally
+                    {
+                        if (entered)
+                        {
+                            s_exitSync();
+                        }
+                    }
+                }
+                s_sink = null;
+                byte[] big = new byte[100_000];
+                Console.WriteLine("  divert-context-bounded-" + (inFlow ? "flow" : "scope") + ": a 100,000-byte array is in generation " + GC.GetGeneration(big) +
+                    ", diverted " + (C(DivertedCounter) - diverted) + ", contiguous extensions " + (C(207) - extensions) + ", largest room after a diverted allocation " + C(208) + " bytes");
+                Require(GC.GetGeneration(big) == GC.MaxGeneration, "divert-context-bounded: a large array was allocated in a small-object region");
+                if (s_enabled)
+                {
+                    // Every one of the 64 was diverted, and no diverted allocation left more
+                    // room than one stock gen0 quantum (CLR_SIZE, 8 KB + 32). Whether the
+                    // slow path's contiguous extension ran (counter 207) depends on what else
+                    // took space at the region's end meanwhile, which managed code cannot
+                    // control: it is printed, not required (the bound is stock arithmetic).
+                    Require(C(DivertedCounter) - diverted >= 64, "divert-context-bounded: the finalizable objects were not diverted (counter 11)");
+                    Require(C(208) <= 8 * 1024 + 32, "divert-context-bounded: a diverted allocation left more than one gen0 quantum of room (gauge 208)");
+                }
+            }, ref failures);
+        }
+
         Run("hop-yield", only, () =>
         {
             Payload p = HopYield().GetAwaiter().GetResult();
@@ -1605,6 +1680,78 @@ internal static class Program
                 Require(C(91) == folded, "outer-context-released: the flow's region was folded (something outside refers into it)");
                 Require(C(90) > released, "outer-context-released: the flow's region was not decided within 8 collections");
             }
+        }, ref failures);
+
+        Run("pending-budget-bounds", only, () =>
+        {
+            // Review D2: the pending budget (gauges 181-183: last, smallest, largest at a
+            // GC start) is at least one allocation quantum, ordered, and under a heap hard
+            // limit never above a quarter of the limit (a quarter of the room left).
+            long last = C(181), least = C(182), most = C(183);
+            Console.WriteLine("  pending-budget-bounds: last " + (last >> 10) + " KB, smallest " + (least >> 10) + " KB, largest " + (most >> 10) + " KB");
+            if (s_enabled && most != 0)
+            {
+                Require(least >= 8 * 1024 && least <= last && last <= most, "pending-budget-bounds: the budget gauges are out of order or below one quantum");
+                string? limit = Environment.GetEnvironmentVariable("DOTNET_GCHeapHardLimit");
+                if (limit != null)
+                {
+                    long hard = Convert.ToInt64(limit, 16);
+                    Require(most <= hard / 4 + 64 * 1024, "pending-budget-bounds: the budget exceeded a quarter of the hard limit (" + (most >> 20) + " MB of " + (hard >> 20) + " MB)");
+                }
+            }
+        }, ref failures);
+
+        Run("surplus-return", only, () =>
+        {
+            // Server GC: while flows take regions, the decommit surplus beyond one gradual
+            // step goes back to the free lists (counter 200; large regions 209), unless
+            // GCArenaFlowReturnSurplus=0. Rounds of 64 flows of 1 MB each (a private region
+            // each), with large arrays dropped so that large regions are freed too.
+            long returned = C(200), large = C(209);
+            for (int round = 0; round < 12; round++)
+            {
+                var tasks = new Task[64];
+                for (int i = 0; i < tasks.Length; i++)
+                {
+                    tasks[i] = Task.Run(() =>
+                    {
+                        using (Begin())
+                        {
+                            for (int b = 0; b < 32; b++)
+                            {
+                                s_sink = new byte[32_000];
+                            }
+                        }
+                    });
+                }
+                Task.WaitAll(tasks);
+                for (int i = 0; i < 4; i++)
+                {
+                    s_sink = new byte[3 * 1024 * 1024];
+                }
+                s_sink = null;
+                // The large object heap is collected only by gen2 GCs (its empty regions
+                // then become free large regions).
+                GC.Collect((round % 3) == 2 ? 2 : 0);
+            }
+            GC.Collect(1);
+            long got = C(200) - returned, gotLarge = C(209) - large;
+            bool off = Environment.GetEnvironmentVariable("DOTNET_GCArenaFlowReturnSurplus") == "0";
+            Console.WriteLine("  surplus-return: returned to free lists " + (got >> 20) + " MB (large regions " + (gotLarge >> 20) + " MB), server GC " + System.Runtime.GCSettings.IsServerGC + ", switch " + (off ? "off" : "on"));
+            // GCArenaPoisonReset quarantines released regions instead of freeing them: no
+            // surplus forms, so nothing need be returned (only "none when off" is checked).
+            bool poison = Environment.GetEnvironmentVariable("DOTNET_GCArenaPoisonReset") is string pr && pr != "0";
+            if (s_enabled && System.Runtime.GCSettings.IsServerGC && !(poison && !off))
+            {
+                Require(off ? (got == 0) : (got > 0), off ? "surplus-return: regions were returned with GCArenaFlowReturnSurplus=0" : "surplus-return: no region was returned from the decommit list (counter 200)");
+            }
+            if (!System.Runtime.GCSettings.IsServerGC)
+            {
+                Require(got == 0, "surplus-return: workstation GC returned regions (server GC only)");
+            }
+            // Large regions reach the decommit list only by ageing or under memory pressure,
+            // and neither is given back.
+            Require(gotLarge == 0, "surplus-return: a large region was given back from the decommit list");
         }, ref failures);
 
         Run("shared-escape-old", only, () =>

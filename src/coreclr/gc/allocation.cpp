@@ -10497,12 +10497,6 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
     {
         return 0;
     }
-    if (bytes != nullptr)
-    {
-        // A hint for the caller: read without the flow's lock.
-        *bytes = VolatileLoadWithoutBarrier (&flow->total_bytes);
-    }
-
     arena_state* arena = arena_of (acontext);
     bool attached_here_p = ((arena != nullptr) && (arena->flow == flow));
     // Under the oracle every flow region is released at a GC, where the oracle
@@ -10541,6 +10535,11 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
         fast_p = (arena->flow == flow) && (flow->token == token) && (flow->fstate == arena_flow_open) &&
                  flow->single_thread && (flow->attached == 1) && (flow->block_ptr == nullptr) &&
                  (flow->nshared == 0);
+        if (fast_p && (bytes != nullptr))
+        {
+            // This flow's bytes, read after the token check (review D4).
+            *bytes = flow->total_bytes;
+        }
         if (fast_p)
         {
             for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
@@ -10598,6 +10597,11 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
     {
         arena_flow_unlock (flow);
         return 0;
+    }
+    if (bytes != nullptr)
+    {
+        // This flow's bytes, read after the token check (review D4).
+        *bytes = flow->total_bytes;
     }
     flow->fstate = arena_flow_closed;
     if (flow->block_ptr != nullptr)
@@ -10669,7 +10673,9 @@ size_t gc_heap::arena_flow_pending_budget()
     // would use here; at least twice the bytes left in place at the last GC
     // (the walk then costs under about half a byte per byte reclaimed). Capped: by
     // the gen0 minimum when memory load is high, and by a quarter of the room
-    // left under the heap hard limit.
+    // left under the heap hard limit. The floor (the heaps' gen0 minimums)
+    // applies to the unconstrained budget; the two caps are final, with one
+    // allocation quantum as the least (review D2).
     budget = max (budget, 2 * arena_flow_last_in_place);
     size_t floor = 0;
 #ifdef MULTIPLE_HEAPS
@@ -10680,6 +10686,7 @@ size_t gc_heap::arena_flow_pending_budget()
 #else
     floor = dd_min_size (dynamic_data_of (0));
 #endif //MULTIPLE_HEAPS
+    budget = max (budget, floor);
     if (settings.entry_memory_load >= high_memory_load_th)
     {
         budget = floor;
@@ -10690,7 +10697,7 @@ size_t gc_heap::arena_flow_pending_budget()
         size_t room = (heap_hard_limit > committed) ? (heap_hard_limit - committed) : 0;
         budget = min (budget, room / 4);
     }
-    return max (budget, floor);
+    return max (budget, (size_t)CLR_SIZE);
 }
 
 gc_heap* gc_heap::arena_heap_of_region (heap_segment* region)

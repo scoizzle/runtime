@@ -1669,7 +1669,7 @@ void gc_heap::do_post_gc()
     // itself also feeds tuning and stays generation-based. EE still suspended.
     if (arena_any_busy_p())
     {
-        last_gc_info->heap_size += arena_open_used_bytes() + arena_retired_used_bytes();
+        last_gc_info->heap_size += arena_open_used_bytes();
     }
 #endif //ARENA_SCOPES
     last_gc_info->fragmentation = get_total_fragmentation();

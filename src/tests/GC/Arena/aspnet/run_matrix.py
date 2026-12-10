@@ -147,6 +147,29 @@ FLOW_CONFIGS["FW4s1"] = ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCArenaFlowSha
 FLOW_CONFIGS["FW4h0"] = ("arena", dict(WKS, **UXS, **FLOW, FLOW_HINT="0"), FLOW_EPS, [64, 256], {"isServerGC": False, "concurrent": False})
 FLOW_CONFIGS["FW5h0"] = ("arena", dict(SVR, **UXS, **FLOW, FLOW_HINT="0"), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
 FLOW_CONFIGS["FW5q"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCArenaQuantum="0x2000"), FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False})
+# Memory-parity sweep (hints withheld): shared limit 256 KB or 1 MB (l256, l1m) x pending budget the
+# rule's own (r) or fixed 128/64/32 MB, workstation (w) and server GC (s); FX = /heavy-work-flow at
+# 64 and 256, FY = /work-flow at 64. FXsd/FYsd: server GC with DATAS off. FW6d: its switches-off row.
+for _mode, _base, _srv in (("w", WKS, False), ("s", SVR, True)):
+    for _ln, _lim in (("l256", "0x40000"), ("l1m", "0x100000")):
+        for _bn, _bud in (("r", None), ("128", 128), ("64", 64), ("32", 32)):
+            _env = dict(_base, **UXS, **FLOW, FLOW_HINT="0", DOTNET_GCArenaFlowSharedLimit=_lim)
+            if _bud is not None:
+                _env.update({"DOTNET_GCArenaFlowPendingBudget": hex(_bud << 20), "DOTNET_GCArenaFlowPendingRegions": "0x2000"})
+            _exp = {"isServerGC": _srv, "concurrent": False}
+            FLOW_CONFIGS["FX%s%s%s" % (_mode, _ln, _bn)] = ("arena", _env, ["/heavy-work-flow"], [64, 256], _exp)
+            FLOW_CONFIGS["FY%s%s%s" % (_mode, _ln, _bn)] = ("arena", _env, ["/work-flow"], [64], _exp)
+_dd = {"DOTNET_GCDynamicAdaptationMode": "0"}
+FLOW_CONFIGS["FXsd"] = ("arena", dict(SVR, **UXS, **FLOW, **_dd, FLOW_HINT="0", DOTNET_GCArenaFlowSharedLimit="0x100000"), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
+FLOW_CONFIGS["FYsd"] = ("arena", dict(SVR, **UXS, **FLOW, **_dd, FLOW_HINT="0", DOTNET_GCArenaFlowSharedLimit="0x100000"), ["/work-flow"], [64], {"isServerGC": True, "concurrent": False})
+FLOW_CONFIGS["FW6d"] = ("arena", dict(SVR, **_dd), FLOW_PLAIN, [64], {"isServerGC": True, "concurrent": False})
+# Limit runs: one request in 100 held 2 s (HEAVY_SLOW_EVERY), shared limit 1 MB, hints withheld,
+# with the switches-off rows; order size through --heavy-lines.
+_slow = {"HEAVY_SLOW_EVERY": "100", "HEAVY_SLOW_MS": "2000"}
+FLOW_CONFIGS["FZw"] = ("arena", dict(WKS, **UXS, **FLOW, FLOW_HINT="0", DOTNET_GCArenaFlowSharedLimit="0x100000", **_slow), ["/heavy-work-flow"], [64], {"isServerGC": False, "concurrent": False})
+FLOW_CONFIGS["FZs"] = ("arena", dict(SVR, **UXS, **FLOW, FLOW_HINT="0", DOTNET_GCArenaFlowSharedLimit="0x100000", **_slow), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
+FLOW_CONFIGS["FZw0"] = ("arena", dict(WKS, **_slow), ["/heavy-work"], [64], {"isServerGC": False, "concurrent": False})
+FLOW_CONFIGS["FZs0"] = ("arena", dict(SVR, **_slow), ["/heavy-work"], [64], {"isServerGC": True, "concurrent": False})
 FLOW_DEFAULT = "FW1,FW2,FW3,FW4"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]
 
