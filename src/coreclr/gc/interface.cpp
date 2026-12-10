@@ -2047,7 +2047,7 @@ size_t GCHeap::GetTotalBytesInUse ()
 #ifdef ARENA_SCOPES
     if (arena_locked_p)
     {
-        tot_size += gc_heap::arena_open_used_bytes();
+        tot_size += gc_heap::arena_open_used_bytes() + gc_heap::arena_retired_used_bytes();
     }
 #endif //ARENA_SCOPES
     leave_spin_lock (&pGenGCHeap->gc_lock);

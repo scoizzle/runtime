@@ -5994,6 +5994,7 @@ void gc_heap::arena_initialize()
     arena_flow_force_release_p = arena_flow_enabled_p && GCConfig::GetGCArenaFlowForceRelease();
 #endif //_DEBUG
     arena_flow_fold_diag_p = (GCConfig::GetGCArenaFlowFoldDiag() != 0);
+    arena_flow_return_surplus_p = (GCConfig::GetGCArenaFlowReturnSurplus() != 0);
 #ifdef _DEBUG
     arena_flow_fold_diag_print_p = (GCConfig::GetGCArenaFlowFoldDiag() == 1);
     int64_t shared_hook = GCConfig::GetGCArenaSharedHook();
@@ -12211,6 +12212,86 @@ void gc_heap::arena_fold_diag_tally (size_t mt)
         }
     }
     arena_counters[arena_cnt_fold_mt_other]++;
+}
+
+// Committed bytes of the regions arenas hold (active scopes, flows in place,
+// retired regions waiting or being decided, shared regions, quarantined
+// regions), all heaps: what GCMemoryInfo.TotalCommittedBytes adds to the regions
+// on generation lists. Free and decommit lists and idle cached regions are not
+// included, as stock leaves free regions out. EE suspended.
+size_t gc_heap::arena_committed_bytes()
+{
+    // Not arena_accumulate_committed_bytes (the committed-bytes verification):
+    // that also walks idle cached regions, which are free regions held for the
+    // next scope and stay out of the count like the free lists.
+    size_t committed = 0;
+    auto add_chain = [&committed](heap_segment* region)
+    {
+        for (; region != nullptr; region = heap_segment_next (region))
+        {
+            committed += heap_segment_committed (region) - get_region_start (region);
+        }
+    };
+    size_t mark = 0;
+    auto part = [&committed, &mark](int id)
+    {
+        arena_counters[id] = (int64_t)(committed - mark);
+        mark = committed;
+    };
+    for (size_t i = 0; i < arena_quarantine_count; i++)
+    {
+        add_chain (arena_quarantine[(arena_quarantine_first + i) % arena_quarantine_capacity].region);
+    }
+    part (arena_cnt_rep_quarantine);
+    if (!arena_any_busy_p())
+    {
+        return committed;
+    }
+    for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
+    {
+        if (arena->state == arena_active)
+        {
+            add_chain (arena->head);
+        }
+    }
+    part (arena_cnt_rep_scopes);
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        add_chain (flow->head);
+    }
+    part (arena_cnt_rep_flows);
+    for (arena_retired* r = arena_pending_list; r != nullptr; r = r->next)
+    {
+        add_chain (r->head);
+    }
+    for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
+    {
+        add_chain (r->head);
+    }
+    part (arena_cnt_rep_retired);
+    for (arena_shared* sh = arena_shared_list; sh != nullptr; sh = sh->next)
+    {
+        committed += heap_segment_committed (sh->region) - get_region_start (sh->region);
+    }
+    part (arena_cnt_rep_shared);
+    return committed;
+}
+
+// Bytes allocated in retired arenas waiting for a GC to decide them (dead or
+// not: like gen0 objects before a GC): what heap size and GetTotalBytesInUse add
+// to the open arenas' bytes. Approximate outside a GC (records are freed only
+// by a GC, which the caller's gc lock excludes).
+size_t gc_heap::arena_retired_used_bytes()
+{
+    size_t bytes = 0;
+    for (arena_retired* r = VolatileLoadWithoutBarrier (&arena_pending_list); r != nullptr; r = r->next)
+    {
+        for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
+        {
+            bytes += heap_segment_allocated (region) - heap_segment_mem (region);
+        }
+    }
+    return bytes;
 }
 
 // Bytes in open arenas left in place (reporting).

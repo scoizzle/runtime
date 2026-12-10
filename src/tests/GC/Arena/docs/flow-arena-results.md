@@ -1227,3 +1227,91 @@ generation lists. It leaves out arena regions in place (open flows, shared regio
 waiting for a collection, the heaps' free lists and the global decommit list, so it understates the
 memory of flow arenas. Resident memory (peak RSS) is the memory column from here on; GC-committed is
 kept only as a diagnostic.
+
+## Server GC: the free-region pool (decommit surplus given back while flows take regions)
+
+**Cause** (counters 196-199, server GC, `/heavy-work-flow` at 64, DATAS off): a GC found about 9,700
+free basic regions against a budget of about 1,800 (25 for the generations plus the flow demand, which
+matched the flow regions released, 1,792 against 1,787). It sent about 7,900 of them to the global
+decommit list as surplus; ageing sent none. The gradual step (`DECOMMIT_SIZE_PER_MILLISECOND`, 160 KB
+per ms, on the GC thread between GCs) decommits only a slice before the next GC, which takes the list
+back as surplus and sends it again: about 2.4 to 2.8 GB stayed committed on the list. The pool grew
+because, under server GC, regions on the decommit list cannot be handed out until the next GC: flows
+that found the free lists empty mid-interval committed fresh regions. Workstation GC does not have
+this: after its step it gives what remains back to the free lists.
+
+**Change** (`arena_flow_return_decommit_surplus`, server GC, flows only, `GCArenaFlowReturnSurplus`,
+default on): at the end of `decide_on_decommit_strategy`, unless memory is low or the heap is near
+its hard limit (when the caller decommits at once), and only while flows took regions in the last
+interval, the decommit list keeps what the gradual step can decommit before the next GC and gives the
+rest back to the heaps' free lists, round-robin (a free region has no heap).
+- **The interval:** the last GC interval (`dd_time_clock - dd_previous_time_clock` of gen0), clamped
+  to [100 ms, 10 s]. A very short interval keeps at least one step's worth (16 MB) on the list. A very
+  long one keeps at most 10 s of decommit (1.6 GB), the stock cap of one step.
+- **The bound on the free pool:** flows take free regions before committing fresh ones, so the pool
+  stops growing at about the largest number of regions taken in one interval, plus at most the kept
+  slice. The excess the step does not reach is decommitted at later GCs.
+- **Idle:** with no flow regions taken in an interval the change does nothing, and the stock gradual
+  decommit (DATAS off) or the ageing of free regions (DATAS on: `max(20, heap count)` GCs) gives the
+  memory back.
+
+The first version handed each region to `heap_segment_heap (region)`, which is null for a free region:
+every server run with it crashed in the GC thread. Fixed before the results below.
+
+**Results** (untimed counts, server GC, `/heavy-work-flow` at 64; same build, the change switched off
+for the "without" rows):
+
+| run | req/s | peak RSS | free regions per GC | surplus per GC | decommit list at the last GC |
+|---|---|---|---|---|---|
+| flows, DATAS off, with | 7,328 | **655 MB** | 2,529 | 526 | 0 |
+| flows, DATAS off, without | 6,991 | 2,661 MB | 8,273 | 6,459 | 2,599 MB |
+| flows, DATAS on, with | 7,341 | **513 MB** | 1,398 | 161 | 0 |
+| flows, DATAS on, without | 7,097 | 621 MB | 1,651 | 371 | 8 MB |
+| switches off, DATAS off | 7,465 | 484 MB | 65 | 9 | 0 |
+| switches off, DATAS on | 5,999 | 213 MB | 8 | 8 | 0 |
+
+DATAS off now peaks at 655 MB against 2,661 MB without the change, but stays above DATAS on with it
+(513 MB). Against the switches-off runtime, flows still cost 171 MB (DATAS off) and 300 MB (DATAS on)
+of peak resident memory on this workload: that is the pending budget and a region per heavy flow (the
+memory-parity sweep is the next timed step).
+
+**Idle** (20 s of load, then 60 s idle with a gen0 GC every 5 s, resident memory):
+
+| run | end of load | +10 s | +30 s | +60 s |
+|---|---|---|---|---|
+| flows, DATAS off, with | 604 | 268 | 266 | 266 |
+| switches off, DATAS off | 424 | 367 | 300 | 259 |
+| flows, DATAS on, with | 497 | 342 | 342 | 340 |
+| switches off, DATAS on | 216 | 214 | 213 | 210 |
+
+With a GC every 2 s (30 GCs in the minute), DATAS on: flows with the change 536 / 360 / 359 / **214**
+MB, without it 434 / 312 / 312 / 189, switches off 211 / 207 / 204 / 190. The DATAS-on plateau is the
+stock ageing of free regions (decommitted after 20 GCs), not the change; once aged, the memory goes
+back to the switches-off level.
+
+## GCMemoryInfo and GC.GetTotalMemory count arena memory
+
+- `TotalCommittedBytes` adds the committed bytes of the regions arenas hold:
+  - active scopes' regions;
+  - flows in place;
+  - retired regions waiting or being decided;
+  - shared regions and quarantined regions.
+
+  Free lists, the decommit list and idle cached scope regions stay out, as stock leaves free regions
+  out (`arena_committed_bytes`).
+- `HeapSizeBytes` (as of the last GC) and `GC.GetTotalMemory(false)` (now) add the bytes allocated in
+  open arenas (as before) and in retired regions waiting for a GC, the analogue of gen0 objects before
+  a GC.
+- Case `memory-info-counts-arenas` (a flow holding 6 MB, second in the suite after an aggressive GC):
+
+  | | committed | heap size | GetTotalMemory |
+  |---|---|---|---|
+  | in place, after a GC | +6 MB | +6 MB | +6 MB |
+  | closed, before a GC | +6 MB (the last GC's info) | +6 MB (the last GC's info) | +6 MB (was 0 before the change) |
+  | after the GC that releases it | | back to baseline | back to baseline |
+
+- Committed after the release is reported, not checked. Under server GC the region goes to the free
+  list (4 MB remains). Under workstation GC gen0 takes it as its allocation region with its pages
+  committed (6 MB remains): stock gen0 accounting.
+- Without the change the case fails: committed does not count the flow in place, and GetTotalMemory
+  does not count a closed flow waiting for a GC.

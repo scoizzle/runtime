@@ -150,6 +150,69 @@ bool gc_heap::distribute_surplus_p(ptrdiff_t balance, int kind, bool aggressive_
     return !aggressive_decommit_large_p;
 }
 
+#ifdef ARENA_SCOPES
+#ifdef MULTIPLE_HEAPS
+// Flow arenas, server GC: while flows take regions, the regions a GC finds
+// surplus would sit on the global decommit list until the next GC, which the
+// gradual step (DECOMMIT_SIZE_PER_MILLISECOND on the GC thread between GCs)
+// drains only in part; flows that find the free lists empty meanwhile commit
+// fresh regions, and the free pool grows until it settles where its growth
+// equals the decommit rate. Keep on the list what the step can decommit before
+// the next GC (the rate x the last GC interval, clamped to [100 ms, 10 s]) and
+// give the rest back to the free lists of the heaps that own them, as
+// workstation GC does after its step. Only while flows took regions in the last
+// interval: an idle process keeps the stock gradual decommit and shrinks. Not
+// under low memory or near the hard limit (the caller decommits then). The
+// regions go round-robin to the heaps' free lists (a free region has no heap).
+void gc_heap::arena_flow_return_decommit_surplus()
+{
+    if (!arena_flow_enabled_p || !arena_flow_return_surplus_p)
+    {
+        return;
+    }
+    size_t taken = 0;
+    for (int i = 0; i < n_heaps; i++)
+    {
+        taken += g_heaps[i]->arena_flow_regions_demand;
+    }
+    if (taken == 0)
+    {
+        return;
+    }
+
+    dynamic_data* dd0 = g_heaps[0]->dynamic_data_of (0);
+    uint64_t interval_us = dd_time_clock (dd0) - dd_previous_time_clock (dd0);
+    size_t interval_ms = (size_t)min (max (interval_us / 1000, (uint64_t)DECOMMIT_TIME_STEP_MILLISECONDS), (uint64_t)(10 * 1000));
+    size_t keep = DECOMMIT_SIZE_PER_MILLISECOND * interval_ms;
+
+    size_t kept = 0;
+    size_t returned = 0;
+    // Regions on free lists belong to no heap (the heap that takes one sets it):
+    // the rest is spread over the heaps' free lists.
+    int next_heap = 0;
+    for (int kind = basic_free_region; kind < count_distributed_free_region_kinds; kind++)
+    {
+        heap_segment* next_region = nullptr;
+        for (heap_segment* region = global_regions_to_decommit[kind].get_first_free_region(); region != nullptr; region = next_region)
+        {
+            next_region = heap_segment_next (region);
+            size_t committed = get_region_committed_size (region);
+            if ((kept + committed) <= keep)
+            {
+                kept += committed;
+                continue;
+            }
+            region_free_list::unlink_region (region);
+            region_free_list::add_region (region, g_heaps[next_heap]->free_regions);
+            next_heap = (next_heap + 1) % n_heaps;
+            returned += committed;
+        }
+    }
+    arena_count (arena_cnt_mem_returned_free, (int64_t)returned);
+}
+#endif //MULTIPLE_HEAPS
+#endif //ARENA_SCOPES
+
 void gc_heap::decide_on_decommit_strategy(bool joined_last_gc_before_oom)
 {
 #ifdef MULTIPLE_HEAPS
@@ -190,6 +253,12 @@ void gc_heap::decide_on_decommit_strategy(bool joined_last_gc_before_oom)
 
         decommit_step(size_to_decommit / DECOMMIT_SIZE_PER_MILLISECOND);
     }
+#ifdef ARENA_SCOPES
+    else
+    {
+        arena_flow_return_decommit_surplus();
+    }
+#endif //ARENA_SCOPES
 
     for (int kind = basic_free_region; kind < count_free_region_kinds; kind++)
     {

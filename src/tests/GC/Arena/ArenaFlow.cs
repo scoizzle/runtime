@@ -218,7 +218,7 @@ internal static class Program
     private const int VerifyChecks = 97;
     private const int FlowEnabledId = -6;
 
-    private static readonly int[] s_reportIds = { 4, 5, 53, 100, 102, 103, 108, 109, 110, 111, 150, 151, 152, 181, 182, 183, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98 };
+    private static readonly int[] s_reportIds = { 4, 5, 53, 100, 102, 103, 108, 109, 110, 111, 150, 151, 152, 181, 182, 183, 188, 196, 199, 200, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98 };
 
     private static bool s_enabled;
     private static bool s_countMode;
@@ -1071,6 +1071,67 @@ internal static class Program
                 Require(C(188) - fallbacks >= flows, "fallback-context-bounded: a flow allocation in a no-GC region was not counted as a fallback (188)");
             }
             Require(GC.GetGeneration(big) == GC.MaxGeneration, "fallback-context-bounded: a large array was allocated in a small-object region");
+        }, ref failures);
+
+        Run("memory-info-counts-arenas", only, () =>
+        {
+            // GCMemoryInfo (as of the last GC) and GC.GetTotalMemory(false) count arena
+            // memory: a flow holding 6 MB (below GCArenaFlowMaxSize, so one arena), in
+            // place across a GC; then closed and waiting for a GC; then released by it.
+            // After the release the regions are free (not counted, as stock) or taken
+            // by gen0 as its allocation region with their pages committed (counted as
+            // gen0, as stock: workstation GC does this), so committed is reported, not
+            // checked, after the release; heap size and GetTotalMemory drop back.
+            // Second in the suite, after an aggressive collection (which decommits
+            // what the GC holds, such as the 64 MB no-GC region of the case before):
+            // later, gen0 GCs move several MB of generation regions to the free
+            // lists between the readings (noise as large as the flow).
+            const long held = 6L * 1024 * 1024;
+            GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+            GC.Collect(0);
+            GCMemoryInfo baseline = GC.GetGCMemoryInfo();
+            long baseTotal = GC.GetTotalMemory(false);
+            long releasedRegions = C(90);
+            IDisposable scope = Begin();
+            for (long bytes = 0; bytes < held; bytes += 32_000)
+            {
+                s_sink = new byte[32_000 - 24];
+            }
+            s_sink = null;
+            GC.Collect(0);
+            GCMemoryInfo inPlace = GC.GetGCMemoryInfo();
+            Console.WriteLine("  memory-info-counts-arenas: gauge 189 total committed MB " + (C(189) / (1024 * 1024)) + ", in place MB (83) " + (C(83) / (1024 * 1024)) + ", free lists MB (190) " + (C(190) / (1024 * 1024)) +
+                ", reported parts MB quarantine/scopes/flows/retired/shared " + (C(202) >> 20) + "/" + (C(203) >> 20) + "/" + (C(204) >> 20) + "/" + (C(205) >> 20) + "/" + (C(206) >> 20));
+            long inPlaceTotal = GC.GetTotalMemory(false);
+            int gcs = GC.CollectionCount(0);
+            scope.Dispose();
+            bool noGcSinceClose = GC.CollectionCount(0) == gcs;
+            long retiredTotal = GC.GetTotalMemory(false);
+            GCMemoryInfo retired = GC.GetGCMemoryInfo();
+            GC.Collect(0);
+            GCMemoryInfo released = GC.GetGCMemoryInfo();
+            long releasedTotal = GC.GetTotalMemory(false);
+            const long MB = 1024 * 1024;
+            Console.WriteLine("  memory-info-counts-arenas: committed MB " + (baseline.TotalCommittedBytes / MB) + " / " + (inPlace.TotalCommittedBytes / MB) + " / " + (retired.TotalCommittedBytes / MB) + " / " + (released.TotalCommittedBytes / MB) +
+                ", heap size MB " + (baseline.HeapSizeBytes / MB) + " / " + (inPlace.HeapSizeBytes / MB) + " / " + (retired.HeapSizeBytes / MB) + " / " + (released.HeapSizeBytes / MB) +
+                ", GetTotalMemory MB " + (baseTotal / MB) + " / " + (inPlaceTotal / MB) + " / " + (retiredTotal / MB) + " / " + (releasedTotal / MB) +
+                " (baseline / in place / closed, before a GC" + (noGcSinceClose ? "" : " [a GC ran at close]") + " / released); GC index " +
+                baseline.Index + "/" + inPlace.Index + "/" + retired.Index + "/" + released.Index + " gen " + baseline.Generation + "/" + inPlace.Generation + "/" + released.Generation);
+            if (s_enabled)
+            {
+                long need = held * 9 / 10;
+                Require(inPlace.TotalCommittedBytes - baseline.TotalCommittedBytes >= need, "memory-info-counts-arenas: committed does not count a flow in place");
+                Require(inPlace.HeapSizeBytes - baseline.HeapSizeBytes >= need, "memory-info-counts-arenas: heap size does not count a flow in place");
+                Require(inPlaceTotal - baseTotal >= need, "memory-info-counts-arenas: GetTotalMemory does not count a flow in place");
+                if (noGcSinceClose)
+                {
+                    Require(retiredTotal - baseTotal >= need, "memory-info-counts-arenas: GetTotalMemory does not count a closed flow waiting for a GC");
+                    Require(retired.TotalCommittedBytes == inPlace.TotalCommittedBytes, "memory-info-counts-arenas: the GC info changed without a GC");
+                }
+                Require(C(90) > releasedRegions, "memory-info-counts-arenas: the flow's regions were not released (counter 90)");
+                Require(released.HeapSizeBytes - baseline.HeapSizeBytes < held / 2, "memory-info-counts-arenas: heap size still counts a released flow");
+                Require(releasedTotal - baseTotal < held / 2, "memory-info-counts-arenas: GetTotalMemory still counts a released flow");
+            }
         }, ref failures);
 
         Run("hop-yield", only, () =>

@@ -1619,6 +1619,14 @@ void gc_heap::do_post_gc()
         last_gc_info->index = settings.gc_index;
     }
     size_t total_heap_committed = get_total_committed_size();
+#ifdef ARENA_SCOPES
+    // Arena regions are on no generation list: count what they hold (in place,
+    // retired, shared), as the managed heap's committed memory. EE suspended.
+    if (arena_enabled_p)
+    {
+        total_heap_committed += arena_committed_bytes();
+    }
+#endif //ARENA_SCOPES
     last_gc_info->total_committed = total_heap_committed;
     last_gc_info->promoted = get_total_promoted();
 #ifdef ARENA_SCOPES
@@ -1661,7 +1669,7 @@ void gc_heap::do_post_gc()
     // itself also feeds tuning and stays generation-based. EE still suspended.
     if (arena_any_busy_p())
     {
-        last_gc_info->heap_size += arena_open_used_bytes();
+        last_gc_info->heap_size += arena_open_used_bytes() + arena_retired_used_bytes();
     }
 #endif //ARENA_SCOPES
     last_gc_info->fragmentation = get_total_fragmentation();

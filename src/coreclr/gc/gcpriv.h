@@ -1986,7 +1986,16 @@ enum arena_counter_id
     arena_cnt_dist_budget_gens = 197,
     arena_cnt_dist_budget_flow = 198,
     arena_cnt_dist_surplus = 199,
-    arena_cnt_total = 200
+    // Committed bytes given back from the decommit list to the free lists
+    // (arena_flow_return_decommit_surplus, server GC, cumulative).
+    arena_cnt_mem_returned_free = 200,
+    // Gauges (diagnostic): the parts of arena_committed_bytes at its last call.
+    arena_cnt_rep_quarantine = 202,
+    arena_cnt_rep_scopes = 203,
+    arena_cnt_rep_flows = 204,
+    arena_cnt_rep_retired = 205,
+    arena_cnt_rep_shared = 206,
+    arena_cnt_total = 208
 };
 
 // Flow arenas (GCArenaFlow): one arena per logical operation, shared by every
@@ -3125,6 +3134,11 @@ private:
     PER_HEAP_ISOLATED_METHOD bool arena_shared_unused_p (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD void arena_diag_object (uint8_t* o);
     PER_HEAP_ISOLATED_METHOD void arena_fold_diag_tally (size_t mt);
+#ifdef MULTIPLE_HEAPS
+    PER_HEAP_ISOLATED_METHOD void arena_flow_return_decommit_surplus();
+#endif //MULTIPLE_HEAPS
+    PER_HEAP_ISOLATED_METHOD size_t arena_committed_bytes();
+    PER_HEAP_ISOLATED_METHOD size_t arena_retired_used_bytes();
     PER_HEAP_ISOLATED_METHOD gc_heap* arena_heap_of_region (heap_segment* region);
     PER_HEAP_METHOD void arena_flow_keep_rescued ();
     PER_HEAP_ISOLATED_METHOD size_t arena_flow_marked_bytes (heap_segment* region, int align_const);
@@ -3371,6 +3385,8 @@ private:
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_card_census_p;
     // GCArenaFlowFoldDiag (1 = also print in Checked builds).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_fold_diag_p;
+    // GCArenaFlowReturnSurplus (arena_flow_return_decommit_surplus).
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_return_surplus_p;
     // GCArenaFlowTiming (diagnostic, see arena_flow_timer).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_timing_p;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_card_census_lock;
