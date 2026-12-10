@@ -131,7 +131,7 @@ For synchronous scopes nothing changed: an escaped open scope is still folded at
 | F3 existing suites and red teams (flows off), Release and Checked, W and SV | identical to a base build of `364d1c21604`, program by program: all pass except `ArenaRegex` (exit 1 on base and here: `interpreter: only 0 of 600 closes reset`); red team 72 held and the same 6 known unsafe-code breaks; red team 2: no break. One full W run showed `gc-other-thread-during-exits` HELD instead of RESETOK; alone, three runs each, RESETOK on base and here |
 | F4 disassembly, flows off, tier 1 (driver `ArenaFlowDisasm`, base `364d1c21604` against this build) | `TieredPGO=1` (default): the methods that differ between this build and base are exactly the ones that differ between two runs of base (profile-driven layout: `Dispatch`, `RunFromThreadPoolDispatchLoop`, `RunInternal`, `RestoreChangedContextToThread`, `RuntimeAsyncTaskContinuation.Execute`, `RestoreExecutionContext`, `DispatchContinuations`); every other changed method identical. `TieredPGO=0`: `ShallowClone`, `SuppressFlow`, `RestoreFlow`, `SetLocalValue`, `RunFromThreadPoolDispatchLoop`, `RunForThreadPoolUnsafe`, `Dispatch`, `HandleSuspended`, `FinishSuspensionNoContinuationContext`, `QueueUserWorkItemCallback*.Execute` identical; **different**: `RunInternal`, `RestoreInternal`, `AsyncHelpers.RestoreContexts`, `RestoreExecutionContext`, `IndentedTextWriter.WriteAsync`/`OutputTabsAsync`: the JIT no longer inlines `RestoreChangedContextToThread` into them ("unprofitable": the folded branch still counts as IL). Forcing the inline (`AggressiveInlining`) makes them identical with `TieredPGO=0` but changes `DispatchContinuations` (2 more inlined sites) and, with PGO, async method stubs; not kept |
 | F4 instructions (`ArenaFlowBench`, user-mode instructions per await resume on one pinned core, 3 interleaved rounds) | base 346, this build flows off 346 (every round); flows on, no flow open, 456; inside a flow (attach + detach per resume) 834. Time: 29.1–29.4 ns, 28.9–29.4, 37.3–37.5, 84.5–85.0 |
-| F5 ASP.NET safety, 64 in flight, 20 s per endpoint | oracle counting (`GCArenaVerifyClose=2`): `/heavy-work-flow` 117,511 requests, `/work-flow` 284,551; counters 52 and 53 0, no `ARENA SAFE RESET MISS`, all 200; 1,001 and 273 oracle checks of released regions. Poison mode 2: 87,771 and 178,753 requests, no `ARENA USE AFTER RESET`, no crash, all 200 |
+| F5 ASP.NET safety, 64 in flight, 20 s per endpoint (stage A runtime; stage B rows below) | oracle counting (`GCArenaVerifyClose=2`): `/heavy-work-flow` 117,511 requests, `/work-flow` 284,551; counters 52 and 53 0, no `ARENA SAFE RESET MISS`, all 200; 1,001 and 273 oracle checks of released regions. Poison mode 2: 87,771 and 178,753 requests, no `ARENA USE AFTER RESET`, no crash, all 200 |
 
 Attach and detach cost about 244 instructions and 27 ns each (the study estimated 10–20 ns).
 
@@ -230,7 +230,34 @@ that does not walk whole regions.
 
 A second Checked-only assert, in the flow oracle under server GC (`is_in_heap_range` on an
 interior stack root that points outside the heap), was a diagnostic bug: the oracle now uses a plain
-range check, as the scope oracle does (`arena_flow_condemned_p`).
+range check, as the scope oracle does (`arena_flow_condemned_p`, `278c0c75a79`). It also aborts under
+workstation GC with `GCArenaVerifyClose=1`. **It reproduces with the old test program on the old
+runtime:** `ArenaFlow` compiled from the `bc96afca88e` source on a Checked `bc96afca88e` runtime
+aborts 5 of 12 runs (an independent verifier: 5 of 9 in another series); the fixed runtime 0 of 20.
+With `ArenaFlow` compiled from the `d24b4ef834e` source the old runtime aborted 0 of 6 (and 0 of 8
+here, with only the old range check restored): the newer program's cases change which roots are
+live when a flow region is released.
+
+### Independent verification of `d24b4ef834e` (clean checkout, Release and Checked)
+
+Whole suite 33 passed, 1 skipped (`large-objects`), Release and Checked, workstation GC, server GC
+and Checked server GC with 2 heaps (5 of 5 exit 100). `mark-list-wide` (server GC,
+`GCgen0size=0x8000000`): old Release segfault 3 of 3, old Checked assert 3 of 3, new 6 of 6 pass.
+`stale-token`: old 4 of 20,000 matched (first at 4,095) in 2 of 2 runs, new 0. `--violate
+old-nobarrier`: old fails as in the table, new FOLDED 4 of 4. `collectible-open-flow`: old fails
+with `GCArenaCardScan=1` only, new passes both. `mark-overflow-retired` (Checked,
+`GCArenaMarkStackLimit=10`): new 6 of 6, 240,034 or 240,035 objects rescanned.
+
+### F5 on `d24b4ef834e` (ASP.NET, 64 in flight, 20 s per endpoint)
+
+| run | endpoint | requests | non-200 | misses (53) | use after reset | released whole | oracle checks |
+|---|---|--:|--:|--:|--:|--:|--:|
+| server GC, `GCArenaVerifyClose=2` | `/heavy-work-flow` | 78,817 | 0 | 0 | 0 | 74,519 | 550 |
+| | `/work-flow` | 184,636 | 0 | 0 | 0 | 178,330 | 175 |
+| server GC, `GCArenaPoisonReset=2` | `/heavy-work-flow` | 76,551 | 0 | 0 | 0 | 73,240 | |
+| | `/work-flow` | 172,464 | 0 | 0 | 0 | 168,767 | |
+| workstation GC, `GCArenaVerifyClose=2` | `/heavy-work-flow` | 116,911 | 0 | 0 | 0 | 113,175 | 996 |
+| | `/work-flow` | 282,096 | 0 | 0 | 0 | 277,207 | 271 |
 
 ### Large objects and the oracle
 
@@ -263,10 +290,10 @@ of the ASP.NET cases, so this costs nothing there). The case passes with the car
 
 | # | claim | verdict | evidence | fix |
 |---|---|---|---|---|
-| 1 | a mark stack overflow never rescans retired regions | **confirmed** | case `mark-overflow-retired` (20,000 nodes, each with 24 references, in a flow, rooted from a static) with the Checked-only `GCArenaMarkStackLimit=10`: unfixed, 6 of 6 runs corrupt the heap (W and SV; plain, oracle, poison); without the hook the stack grows and nothing overflows | `process_mark_overflow_internal` also walks `arena_deciding_list` (`08436440ea2`); 6 of 6 pass, 240,034 objects rescanned |
+| 1 | a mark stack overflow never rescans retired regions | **confirmed** | case `mark-overflow-retired` (20,000 nodes, each with 24 references, in a flow, rooted from a static) with the Checked-only `GCArenaMarkStackLimit=10`: unfixed, 6 of 6 runs corrupt the heap (W and SV; plain, oracle, poison); without the hook the stack grows and nothing overflows. The old runtime has no such setting, so the 'before' is this recipe: on `08436440ea2` or later, change the condition of the `ARENA_SCOPES` block at the end of `process_mark_overflow_internal` (`mark_phase.cpp`) to `if (false && ...)` in both its `MULTIPLE_HEAPS` and workstation forms, build Checked, run with `GCArenaMarkStackLimit=10` | `process_mark_overflow_internal` also walks `arena_deciding_list` (`08436440ea2`); 6 of 6 pass, 240,034 objects rescanned |
 | 2 | `sort_mark_list` range excludes retired regions; Release exposed above 8,192 items | **confirmed, Release shown** | see above | `1455a97d43f` |
 | 3 | a retire that finds no record leaves the regions on a closed flow | **confirmed** by reading, out of memory only | | a reserve record allocated at init, never pooled: a retire always finds a pending record, a pooled one or the reserve (`FATAL_GC_ERROR` if not) |
 | 4 | tokens repeat (12-bit generation, last-in first-out reuse) | **confirmed** | case `stale-token`: a context captured in a closed flow, run inside 20,000 later flows: 4 matches, the first at flow 4,095 | 18 slot bits and 14 generation bits, oldest free slot first and only once 1,024 are free: 0 of 20,000; a slot wraps after about 16.8 million flows. Not eliminated; harm is performance only (a stale context's allocations go to an unrelated flow) |
-| 5 | the counting oracle folds a rescued region with nothing marked, and the plan phase frees it anyway | **confirmed**, and the card was missing too | `--violate old-nobarrier` (a store without the write barrier into an older array, no forced release): old build counts the miss, then segfaults (Release) or asserts `RawGetMethodTable()` (Checked) | counting mode marks every object of a rescued region and what it reaches (`arena_flow_keep_rescued`; mark list off for that GC, survival recounted from the mark bits), and sets the slot's card; FOLDED, exit 100, W and SV, Release and Checked |
+| 5 | the counting oracle folds a rescued region with nothing marked, and the plan phase frees it anyway | **confirmed**, and the card was missing too | `--violate old-nobarrier` (a store without the write barrier into an older array, no forced release): old build counts the miss, then segfaults (Release, W and SV) or asserts in Checked (W: `RawGetMethodTable()` in `SetMarked`; SV on `bc96afca88e`: the `sort_mark_list` range assert, defect 2) | counting mode marks every object of a rescued region and what it reaches (`arena_flow_keep_rescued`; mark list off for that GC, survival recounted from the mark bits), and sets the slot's card; FOLDED, exit 100, W and SV, Release and Checked |
 | 6 / D4 | cost with flows off before tier 1 or without PGO | **confirmed** (see below) | | not changed |
 | D3 | card scan misses collectible loaders | **confirmed** | above | above |
