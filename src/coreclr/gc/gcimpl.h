@@ -209,6 +209,7 @@ public:
     uint32_t ArenaFlowBegin(gc_alloc_context* acontext);
     int ArenaFlowSwitch(gc_alloc_context* acontext, uint32_t token, bool mayCreate);
     size_t ArenaFlowCloseRanges(gc_alloc_context* acontext, uint32_t token, uint8_t** ranges, size_t maxRanges);
+    void ArenaDiagObject(Object* obj);
     int ArenaFlowClose(gc_alloc_context* acontext, uint32_t token, uint32_t flags);
     enable_no_gc_region_callback_status EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callback_threshold);
     FinalizerWorkItem* GetExtraWorkForFinalization();

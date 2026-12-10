@@ -501,6 +501,12 @@ VOID Object::ValidateInner(BOOL bDeep, BOOL bVerifyNextHeader, BOOL bVerifySyncB
         // we skip checking noRangeChecks since if skipping
         // is enabled bSmallObjectHeapPtr will always be false.
         if (bSmallObjectHeapPtr) {
+            if (GCHeapUtilities::GetGCHeap()->IsLargeObject(this))
+            {
+                // Flow arena prototype: where the object lies, before tearing down
+                // (an intermittent failure here may be a stale reference).
+                GCHeapUtilities::GetGCHeap()->ArenaDiagObject(this);
+            }
             CHECK_AND_TEAR_DOWN(!GCHeapUtilities::GetGCHeap()->IsLargeObject(this));
         }
 

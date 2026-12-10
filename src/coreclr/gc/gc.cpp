@@ -1473,6 +1473,8 @@ size_t       gc_heap::arena_flow_last_in_place = 0;
 #ifdef _DEBUG
 bool         gc_heap::arena_flow_force_release_p = false;
 size_t       gc_heap::arena_mark_stack_limit = 0;
+uint32_t     gc_heap::arena_shared_hook = 0;
+bool         gc_heap::arena_flow_fold_diag_p = false;
 #endif //_DEBUG
 bool         gc_heap::arena_left_in_place_p = false;
 #ifdef MULTIPLE_HEAPS

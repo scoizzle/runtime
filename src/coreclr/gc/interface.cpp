@@ -2972,6 +2972,15 @@ size_t GCHeap::ArenaFlowCloseRanges(gc_alloc_context* acontext, uint32_t token, 
 #endif //ARENA_SCOPES
 }
 
+void GCHeap::ArenaDiagObject(Object* obj)
+{
+#ifdef ARENA_SCOPES
+    gc_heap::arena_diag_object ((uint8_t*)obj);
+#else
+    (void)obj;
+#endif //ARENA_SCOPES
+}
+
 int GCHeap::ArenaFlowClose(gc_alloc_context* acontext, uint32_t token, uint32_t flags)
 {
 #ifdef ARENA_SCOPES

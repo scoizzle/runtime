@@ -1170,6 +1170,10 @@ public:
     // as a synchronous scope is). Returns 1 if the flow was open, 0 if it was
     // already closed or unknown.
     virtual int ArenaFlowClose(gc_alloc_context* acontext, uint32_t token, uint32_t flags) PURE_VIRTUAL
+    // Diagnostic: prints to stderr where obj lies (region, generation, arena
+    // state, free object or not). Called by the EE before it tears down on an
+    // object validation failure.
+    virtual void ArenaDiagObject(Object* obj) PURE_VIRTUAL
 };
 
 // GetArenaCounter id (not a counter): 1 if flow arenas are in effect.

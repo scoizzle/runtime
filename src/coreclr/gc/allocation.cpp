@@ -5968,6 +5968,9 @@ void gc_heap::arena_initialize()
     arena_pending_regions = 0;
 #ifdef _DEBUG
     arena_flow_force_release_p = arena_flow_enabled_p && GCConfig::GetGCArenaFlowForceRelease();
+    arena_flow_fold_diag_p = (GCConfig::GetGCArenaFlowFoldDiag() != 0);
+    int64_t shared_hook = GCConfig::GetGCArenaSharedHook();
+    arena_shared_hook = (shared_hook > 0) ? (uint32_t)shared_hook : 0;
     int64_t stack_limit = GCConfig::GetGCArenaMarkStackLimit();
     arena_mark_stack_limit = (stack_limit > 0) ? (size_t)stack_limit : 0;
 #endif //_DEBUG
@@ -6544,8 +6547,9 @@ void gc_heap::arena_rehome (int new_n_heaps)
         }
     }
     // Shared regions in place (R1): a removed heap's current one is sealed
-    // (GC start has sealed them all already), and its regions move to the
-    // surviving heap.
+    // (arena_rehome runs in its own suspension, after the removed heaps'
+    // contexts were retired, so no block is in it), and its regions move to
+    // the surviving heap.
     for (int i = new_n_heaps; i < n_heaps; i++)
     {
         if (g_heaps[i]->arena_shared_current != nullptr)
@@ -7786,7 +7790,13 @@ void gc_heap::arena_fix_context (arena_state* arena, alloc_context* acontext, BO
         return;
     }
 
-    if (!for_gc_p)
+    bool keep_p = !for_gc_p;
+#ifdef _DEBUG
+    // GCArenaSharedHook bit 1 (Checked only): a block in a shared region
+    // survives the GC start (R0 broken on purpose; R6 must stop the process).
+    keep_p = keep_p || ((arena_shared_hook & 1) && ((region_of (point)->flags & heap_segment_flags_arena_shared) != 0));
+#endif //_DEBUG
+    if (keep_p)
     {
         // The context stays in use (heap walks, verification); only make the
         // hole parseable.
@@ -8027,7 +8037,11 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
                     }
 
                     // No context may hold a large object (see arena_context_cap).
-                    assert ((limit - pad) < loh_size_threshold);
+                    // No context may hold a large object (see arena_context_cap), except
+                    // the exact-fit context of a small object whose aligned size is
+                    // loh_size_threshold (the stock gen0 path gives it the same).
+                    assert (((limit - pad) < loh_size_threshold) ||
+                            ((limit == padded_size) && (size <= loh_size_threshold)));
                     heap_segment_allocated (region) = allocated + limit;
                     arena->bytes += limit;
                     arena->hint_left = (arena->hint_left > limit) ? (arena->hint_left - limit) : 0;
@@ -10245,7 +10259,8 @@ void gc_heap::arena_flow_detach (arena_state* arena, alloc_context* acontext)
 // may_create that returns -1.
 int gc_heap::arena_flow_switch (alloc_context* acontext, uint32_t token, bool may_create)
 {
-    arena_flow_timer timer (arena_cnt_timing_switch);
+    // Not timed (GCArenaFlowTiming): the check alone costs about 8 instructions
+    // per switch, two switches per resume inside a flow.
     if (acontext == nullptr)
     {
         return 0;
@@ -10726,14 +10741,10 @@ bool gc_heap::arena_flow_shared_allocate (arena_flow* flow, alloc_context* acont
                 {
                     i++;
                 }
-                if (i == flow->nshared)
+                if ((i == flow->nshared) && (flow->nshared == arena_flow_max_shared))
                 {
-                    if (flow->nshared == arena_flow_max_shared)
-                    {
-                        flow->private_mode = true;
-                        return false;
-                    }
-                    flow->shared[flow->nshared++] = s;
+                    flow->private_mode = true;
+                    return false;
                 }
 
                 size_t desired = (flags & GC_ALLOC_ZEROING_OPTIONAL) ? padded_size : max (padded_size, block);
@@ -10743,7 +10754,15 @@ bool gc_heap::arena_flow_shared_allocate (arena_flow* flow, alloc_context* acont
                     flow->private_mode = true;
                     return false;
                 }
-                assert ((limit - pad) < loh_size_threshold);
+                if (i == flow->nshared)
+                {
+                    flow->shared[flow->nshared++] = s;
+                }
+                // No context may hold a large object (see arena_context_cap), except
+                    // the exact-fit context of a small object whose aligned size is
+                    // loh_size_threshold (the stock gen0 path gives it the same).
+                    assert (((limit - pad) < loh_size_threshold) ||
+                            ((limit == padded_size) && (size <= loh_size_threshold)));
                 heap_segment_allocated (region) = allocated + limit;
                 flow->shared_bytes += limit;
                 arena_flow_unlock (flow);
@@ -10841,8 +10860,12 @@ static void arena_shared_check_context (gc_alloc_context* acontext, void* param)
     }
 }
 
-// R6: no allocation context, no travelling block and no open flow's list
-// refers to region (EE suspended, contexts retired).
+// R6: no block holder refers into region (EE suspended): no allocation
+// context, no travelling block, and no context saved by an arena state (a
+// flow thread's block during a diverted finalizable allocation). Its open-flow
+// half is not checked here: use is computed from the same lists in the same
+// suspension (arena_shared_on_gc_start), so it would be a tautology. A hit is a
+// block that survived a GC start, which R0 rules out.
 bool gc_heap::arena_shared_unused_p (heap_segment* region)
 {
     uint8_t* low = get_region_start (region);
@@ -10853,15 +10876,12 @@ bool gc_heap::arena_shared_unused_p (heap_segment* region)
         {
             return false;
         }
-        if (flow->fstate == arena_flow_open)
+    }
+    for (arena_state* arena = arena_open_list; arena != nullptr; arena = arena->next_open)
+    {
+        if ((arena->saved_alloc_ptr != nullptr) && (arena->saved_alloc_ptr >= low) && (arena->saved_alloc_ptr < high))
         {
-            for (int i = 0; i < flow->nshared; i++)
-            {
-                if (flow->shared[i]->region == region)
-                {
-                    return false;
-                }
-            }
+            return false;
         }
     }
     arena_shared_ctx_check c = { low, high, false };
@@ -10890,6 +10910,29 @@ void gc_heap::arena_shared_on_gc_start (bool full_gc_p)
             hp->arena_shared_current = nullptr;
         }
     }
+
+#ifdef _DEBUG
+    // Every list entry of a flow is a shared region in place (R4): a fold or
+    // retire that left an entry would make the loop below write a freed node.
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        for (int i = 0; (flow->fstate == arena_flow_open) && (i < flow->nshared); i++)
+        {
+            arena_shared* s = arena_shared_list;
+            while ((s != nullptr) && (s != flow->shared[i]))
+            {
+                s = s->next;
+            }
+            if (s == nullptr)
+            {
+                fprintf (stderr, "ARENA SHARED LIST DANGLING: flow token 0x%x lists %p, which is no shared region in place\n",
+                    flow->token, (void*)flow->shared[i]);
+                fflush (stderr);
+                FATAL_GC_ERROR();
+            }
+        }
+    }
+#endif //_DEBUG
 
     for (arena_shared* s = arena_shared_list; s != nullptr; s = s->next)
     {
@@ -10929,13 +10972,17 @@ void gc_heap::arena_shared_on_gc_start (bool full_gc_p)
             }
         }
 
-        if (retire_p && !arena_shared_unused_p (region))
+        if ((retire_p || fold_p) && !arena_shared_unused_p (region))
         {
-            // R6: a membership was wrong. Never condemn a region in use.
-            assert (!"ARENA shared region condemned while in use");
+            // R6: a block survived a GC start (R0 broken). Neither condemning
+            // nor folding the region is safe with a live block in it (the
+            // thread would bump-allocate into space the plan phase reclaims or
+            // moves), so this is fatal in every build.
             arena_count (arena_cnt_shared_check_folds, 1);
-            retire_p = false;
-            fold_p = true;
+            fprintf (stderr, "ARENA SHARED REGION IN USE: region [%p, %p) still holds an allocation block at GC %zu\n",
+                (void*)get_region_start (region), (void*)heap_segment_reserved (region), (size_t)settings.gc_index);
+            fflush (stderr);
+            FATAL_GC_ERROR();
         }
 
         arena_retired* r = nullptr;
@@ -10957,7 +11004,15 @@ void gc_heap::arena_shared_on_gc_start (bool full_gc_p)
         }
 
         *link = s->next;
-        arena_shared_unlist (s);
+#ifdef _DEBUG
+        // GCArenaSharedHook bit 2 (Checked only): a fold leaves the region on
+        // the flows' lists (R4 broken on purpose; the check above must stop
+        // the process at the next GC).
+        if (!((arena_shared_hook & 2) && fold_p))
+#endif //_DEBUG
+        {
+            arena_shared_unlist (s);
+        }
         heap_segment_next (region) = nullptr;
         if (retire_p)
         {
@@ -10978,6 +11033,9 @@ void gc_heap::arena_shared_on_gc_start (bool full_gc_p)
             arena_count (arena_cnt_shared_folded, 1);
             arena_count (arena_cnt_regions_folded_gc, 1);
         }
+#ifdef _DEBUG
+        memset ((void*)s, 0xdd, sizeof (arena_shared));
+#endif //_DEBUG
         delete s;
     }
 }
@@ -11039,7 +11097,11 @@ bool gc_heap::arena_flow_try_allocate (arena_state* arena, alloc_context* aconte
                         break;
                     }
                     // No context may hold a large object (see arena_context_cap).
-                    assert ((limit - pad) < loh_size_threshold);
+                    // No context may hold a large object (see arena_context_cap), except
+                    // the exact-fit context of a small object whose aligned size is
+                    // loh_size_threshold (the stock gen0 path gives it the same).
+                    assert (((limit - pad) < loh_size_threshold) ||
+                            ((limit == padded_size) && (size <= loh_size_threshold)));
                     heap_segment_allocated (region) = allocated + limit;
                     flow->bytes += limit;
                     arena_flow_unlock (flow);
@@ -11529,6 +11591,27 @@ void gc_heap::arena_flow_decide_pending()
             {
                 whole_p = false;
                 arena_count (arena_cnt_flow_regions_folded, 1);
+#ifdef _DEBUG
+                // GCArenaFlowFoldDiag (Checked only): what keeps a retired region.
+                if (arena_flow_fold_diag_p)
+                {
+                    int shown = 0;
+                    for (uint8_t* o = heap_segment_mem (region); (o < heap_segment_allocated (region)) && (shown < 16); o += Align (size (o)))
+                    {
+                        if (marked (o))
+                        {
+                            fprintf (stderr, "ARENA FOLD DIAG GC %zu region %p: marked object %p method table %p size %zu\n",
+                                (size_t)settings.gc_index, (void*)heap_segment_mem (region), (void*)o, (void*)method_table (o), (size_t)size (o));
+                            if (shown == 0)
+                            {
+                                arena_counters[arena_cnt_fold_diag_mt] = (int64_t)(size_t)method_table (o);
+                            }
+                            shown++;
+                        }
+                    }
+                    fflush (stderr);
+                }
+#endif //_DEBUG
                 arena_flow_fold_region_after_mark (region, heap_segment_survived (region));
             }
             region = next_region;
@@ -11604,7 +11687,8 @@ bool gc_heap::arena_flow_verify_objects (heap_segment* region, bool marked_only,
                     fprintf (stderr,
                         "ARENA SAFE RESET MISS flow heap: object %p (method table %p, gen %d%s) slot %p refers to %p in a flow region with nothing marked that is being released\n",
                         (void*)o, (void*)method_table (o), heap_segment_gen_num (region),
-                        (((region->flags & heap_segment_flags_arena) != 0) ? ", arena" : ""), (void*)poo, (void*)child);
+                        (((region->flags & heap_segment_flags_arena_shared) != 0) ? ", arena, shared" :
+                         (((region->flags & heap_segment_flags_arena) != 0) ? ", arena" : "")), (void*)poo, (void*)child);
                     fflush (stderr);
                     found_p = true;
                     region_of (child)->flags &= ~heap_segment_flags_arena_release;
@@ -11904,6 +11988,46 @@ size_t gc_heap::arena_flow_marked_bytes (heap_segment* region, int align_const)
         o += Align (s, align_const);
     }
     return bytes;
+}
+
+// Diagnostic for an EE object validation failure (GCHeap::ArenaDiagObject):
+// where o lies and in what state, so that a stale reference can be told from
+// a bad object. Reads only; no lock (the caller is tearing down).
+void gc_heap::arena_diag_object (uint8_t* o)
+{
+    fprintf (stderr, "ARENA DIAG object %p\n", (void*)o);
+    if ((o == nullptr) || (o < g_gc_lowest_address) || (o >= g_gc_highest_address))
+    {
+        fprintf (stderr, "ARENA DIAG   outside the GC range [%p, %p)\n", (void*)g_gc_lowest_address, (void*)g_gc_highest_address);
+        fflush (stderr);
+        return;
+    }
+    heap_segment* region = region_of (o);
+    size_t flags = (size_t)region->flags;
+    uint8_t* mt = (uint8_t*)(((CObjectHeader*)o)->GetMethodTable());
+    bool free_p = (mt == (uint8_t*)g_gc_pFreeObjectMethodTable);
+    fprintf (stderr, "ARENA DIAG   region [%p, %p) mem %p allocated %p committed %p gen %d plan gen %d flags 0x%zx%s%s%s%s%s\n",
+        (void*)get_region_start (region), (void*)heap_segment_reserved (region), (void*)heap_segment_mem (region),
+        (void*)heap_segment_allocated (region), (void*)heap_segment_committed (region),
+        (int)heap_segment_gen_num (region), (int)heap_segment_plan_gen_num (region), flags,
+        ((flags & heap_segment_flags_arena) ? " arena" : ""),
+        ((flags & heap_segment_flags_arena_shared) ? " shared" : ""),
+        ((flags & heap_segment_flags_arena_pending) ? " retired" : ""),
+        ((flags & heap_segment_flags_arena_release) ? " releasing" : ""),
+        ((flags & heap_segment_flags_loh) ? " loh" : ""));
+    fprintf (stderr, "ARENA DIAG   method table %p%s, size %zu, %s\n",
+        (void*)mt, (free_p ? " (free object)" : ""), (size_t)(free_p || (mt != nullptr) ? size (o) : 0),
+        ((o >= heap_segment_allocated (region)) ? "beyond allocated (a released or free region, or a stale pointer)" : "below allocated"));
+    for (size_t i = 0; i < arena_quarantine_count; i++)
+    {
+        if (arena_quarantine[(arena_quarantine_first + i) % arena_quarantine_capacity].region == region)
+        {
+            fprintf (stderr, "ARENA DIAG   the region is quarantined (released by a flow or scope reset)\n");
+        }
+    }
+    fprintf (stderr, "ARENA DIAG   GC index %zu, condemned gen %d, gc_heap::gc_started %d\n",
+        (size_t)settings.gc_index, (int)settings.condemned_generation, (int)gc_started);
+    fflush (stderr);
 }
 
 // Bytes in open arenas left in place (reporting).

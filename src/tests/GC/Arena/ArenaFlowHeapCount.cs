@@ -240,6 +240,8 @@ internal static class Program
         {
             s_failures++;
         }
+        Console.WriteLine("shared regions created " + s_counter(110) + ", condemned " + s_counter(108) + ", folded " + s_counter(109) +
+            ", blocks " + s_counter(111) + ", R6 hits " + s_counter(103) + ", rehomed " + s_counter(15));
         Console.WriteLine(s_failures == 0 ? "PASSED" : "FAILED " + s_failures);
         return s_failures == 0 ? 100 : 1;
     }

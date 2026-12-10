@@ -1926,6 +1926,9 @@ enum arena_counter_id
     arena_cnt_timing_release_region = 144,
     arena_cnt_timing_retire = 146,
     arena_cnt_timing_frequency = 148,
+    // GCArenaFlowFoldDiag (Checked only): the method table of the first marked
+    // object of the last retired region folded.
+    arena_cnt_fold_diag_mt = 149,
     arena_cnt_total = 150
 };
 
@@ -3055,6 +3058,7 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_shared_on_gc_start (bool full_gc_p);
     PER_HEAP_ISOLATED_METHOD void arena_shared_unlist (arena_shared* s);
     PER_HEAP_ISOLATED_METHOD bool arena_shared_unused_p (heap_segment* region);
+    PER_HEAP_ISOLATED_METHOD void arena_diag_object (uint8_t* o);
     PER_HEAP_ISOLATED_METHOD gc_heap* arena_heap_of_region (heap_segment* region);
     PER_HEAP_METHOD void arena_flow_keep_rescued ();
     PER_HEAP_ISOLATED_METHOD size_t arena_flow_marked_bytes (heap_segment* region, int align_const);
@@ -3254,6 +3258,12 @@ private:
     // GCArenaMarkStackLimit (Checked only): entries of the mark stack
     // mark_object_simple1 may use (0 = all), to force mark stack overflows.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_mark_stack_limit;
+    // GCArenaSharedHook (Checked only): 1 = blocks in shared regions are not
+    // retired at GC start (R0), 2 = folds leave shared regions on flows' lists (R4).
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY uint32_t arena_shared_hook;
+    // GCArenaFlowFoldDiag (Checked only): print the marked objects of a
+    // retired flow region that is folded.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_fold_diag_p;
 #endif //_DEBUG
     // GCArenaCardScan: ephemeral GCs find the references of arenas left in
     // place through cards (arena_card_scan) instead of the full walk.

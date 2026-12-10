@@ -849,6 +849,53 @@ internal static class Program
         }
     }
 
+    // An object in a shared region (allocated in the flow) whose only referrer
+    // is... nothing but its child: the holder is the only referrer of a gen0
+    // object created before the flow began.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Leaf HolderInFlow(out IDisposable scope)
+    {
+        var child = new Leaf { Value = 4242, Ref = new long[] { 4243, 4244 } };
+        scope = Begin();
+        return new Leaf { Value = 4241, Ref = child };
+    }
+
+    private static void CheckHolder(Leaf h, string where)
+    {
+        if (h.Value != 4241 || !(h.Ref is Leaf c) || c.Value != 4242 || !(c.Ref is long[] a) || a.Length != 2 || a[0] != 4243 || a[1] != 4244)
+        {
+            throw new TestFailure(where + ": the gen0 child of a shared-region object is corrupted or missing");
+        }
+    }
+
+    // Violation kinds for the shared-region hooks (GCArenaSharedHook, Checked
+    // only): a flow stays attached across GCs while holding a block in a
+    // shared region.
+    private static void SharedHookBody()
+    {
+        using var ready = new ManualResetEventSlim();
+        using var go = new ManualResetEventSlim();
+        var t = new Thread(() =>
+        {
+            using (Begin())
+            {
+                s_sink = Payload.Make(5150, 4);
+                ready.Set();
+                go.Wait();
+            }
+        });
+        t.UnsafeStart();
+        ready.Wait();
+        for (int i = 0; i < 8; i++)
+        {
+            GC.Collect(0);
+        }
+        go.Set();
+        t.Join();
+    }
+
+    private static Leaf s_sharedHolder;
+
     private static object s_leaked;
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1464,6 +1511,37 @@ internal static class Program
             s_sharedOld[0] = null;
         }, ref failures);
 
+        Run("shared-walk-gen0-child", only, () =>
+        {
+            // R1 (mark and relocate walks over shared regions): an object in a shared
+            // region is the only referrer of a gen0 object across a gen0 GC and a
+            // compacting gen0 GC, with the flow open; then after it closed.
+            GC.Collect();
+            long blocks = C(SharedBlocks);
+            Leaf h = HolderInFlow(out IDisposable scope);
+            try
+            {
+                if (s_enabled)
+                {
+                    Require(C(SharedBlocks) > blocks, "shared-walk-gen0-child: the flow took no shared block");
+                }
+                GC.Collect(0);
+                Churn(1);
+                CheckHolder(h, "shared-walk-gen0-child (gen0 GC)");
+                GC.Collect(0, GCCollectionMode.Forced, blocking: true, compacting: true);
+                Churn(1);
+                CheckHolder(h, "shared-walk-gen0-child (compacting GC)");
+            }
+            finally
+            {
+                scope.Dispose();
+            }
+            GC.Collect(0);
+            Churn();
+            GC.Collect(1);
+            CheckHolder(h, "shared-walk-gen0-child (closed)");
+        }, ref failures);
+
         Run("shared-many-flows", only, () =>
         {
             // R2/R6: many flows on many threads share regions across GCs; no
@@ -1539,6 +1617,7 @@ internal static class Program
             // stays bounded.
             GC.Collect();
             long maxInPlace = 0;
+            long foldedBefore = C(SharedFolded);
             var kept = new List<Payload>();
             using (Begin())
             {
@@ -1556,7 +1635,10 @@ internal static class Program
             Console.WriteLine("  shared-attached-bounded: most shared regions in place " + maxInPlace);
             if (s_enabled)
             {
-                Require(maxInPlace <= 8 * Environment.ProcessorCount, "shared-attached-bounded: shared regions in place grew to " + maxInPlace);
+                // The park limit (4 GCs) folds the regions the attached flow holds:
+                // at most park limit + 2 in place, and at least one such fold.
+                Require(C(SharedFolded) > foldedBefore, "shared-attached-bounded: no shared region held by the attached flow was folded");
+                Require(maxInPlace <= 6, "shared-attached-bounded: shared regions in place grew to " + maxInPlace);
             }
         }, ref failures);
 
@@ -1744,6 +1826,53 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void RunViolateBody(string kind)
     {
+        if (kind == "shared-referrer")
+        {
+            // The oracle's walk of shared regions as referrers (R1): flow B stays
+            // attached with a holder in a shared block; flow A, past the shared
+            // limit, has its payload in a private region and stores it into B's
+            // holder; the forced release of A's region must be reported with a
+            // shared-region referrer (counting mode: FOLDED, exit 100).
+            using var ready = new ManualResetEventSlim();
+            using var go = new ManualResetEventSlim();
+            var t = new Thread(() =>
+            {
+                using (Begin())
+                {
+                    s_sharedHolder = new Leaf { Value = 1 };
+                    ready.Set();
+                    go.Wait();
+                }
+            });
+            t.UnsafeStart();
+            ready.Wait();
+            using (Begin())
+            {
+                for (int i = 0; i < 100; i++)
+                {
+                    s_sink = new byte[1000];
+                }
+                s_sink = null;
+                s_sharedHolder.Ref = Payload.Make(777, 8);
+            }
+            long misses = C(SafeMisses);
+            GC.Collect(0);
+            Churn();
+            Payload.Check((Payload)s_sharedHolder.Ref, 777, 8, "violate shared-referrer");
+            go.Set();
+            t.Join();
+            bool counted = C(SafeMisses) > misses;
+            Console.WriteLine(counted ? "FOLDED: the oracle counted the reachable object and folded its region" : "INTACT: nothing was counted");
+            Environment.Exit(counted ? 100 : 1);
+        }
+        if (kind == "shared-keep-block" || kind == "shared-unlist")
+        {
+            // Run with DOTNET_GCArenaSharedHook=1 or 2 (Checked): the process must
+            // stop with ARENA SHARED REGION IN USE or ARENA SHARED LIST DANGLING.
+            SharedHookBody();
+            Console.WriteLine("NOT CAUGHT: the broken shared-region rule went unnoticed");
+            Environment.Exit(1);
+        }
         if (kind == "old-nobarrier")
         {
             // A missed card, made by hand, in a flow with no await (nothing
@@ -1761,14 +1890,46 @@ internal static class Program
         ViolateBody(kind, null).GetAwaiter().GetResult();
     }
 
+    // A flow begun and closed before the violation: statics created lazily on
+    // first use inside a flow (Checked CoreLib's Debug.Assert in
+    // ExecutionContext.SetLocalValue creates EqualityComparer<IAsyncLocal>.Default)
+    // land in this flow's region, which they keep, and not in the violation's.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void WarmFlow()
+    {
+        using (Begin())
+        {
+            s_sink = Payload.Make(1, 1);
+        }
+        s_sink = null;
+    }
+
     private static int Violate(string kind)
     {
+        WarmFlow();
         GC.Collect();
         long misses = C(SafeMisses);
+        if (Environment.GetEnvironmentVariable("DOTNET_GCArenaFlowFoldDiag") == "1")
+        {
+            foreach (Type t in new[] { typeof(Payload), typeof(long[]), typeof(string), typeof(Leaf), typeof(ExecutionContext),
+                typeof(object).Assembly.GetType("System.Runtime.ArenaFlowScope")!, typeof(object).Assembly.GetType("System.Threading.IAsyncLocal")!.MakeArrayType(),
+                typeof(object).Assembly.GetType("System.Threading.AsyncLocalValueMap+OneElementAsyncLocalValueMap")!,
+                typeof(object).Assembly.GetType("System.Threading.AsyncLocalValueMap+TwoElementAsyncLocalValueMap")!,
+                typeof(object).Assembly.GetType("System.Threading.AsyncLocalValueMap+ThreeElementAsyncLocalValueMap")!,
+                typeof(object).Assembly.GetType("System.Threading.AsyncLocalValueMap+FourElementAsyncLocalValueMap")! })
+            {
+                Console.Error.WriteLine("MT " + t.TypeHandle.Value.ToString("x") + " " + t.FullName);
+            }
+        }
         RunViolateBody(kind);
         // The GC that decides the retired arena: with the forced release it
         // releases the region although the object is reachable.
         GC.Collect(0);
+        if (Environment.GetEnvironmentVariable("DOTNET_GCArenaFlowFoldDiag") == "1" && C(149) != 0)
+        {
+            Type kept = Type.GetTypeFromHandle(RuntimeTypeHandle.FromIntPtr((IntPtr)C(149)));
+            Console.WriteLine("  violate: the folded region was kept by a " + kept);
+        }
         Console.WriteLine("  violate: regions released " + C(90) + ", folded " + C(91) + ", oracle checks " + C(97) + ", misses " + (C(SafeMisses) - misses));
         Churn();
         Payload p = kind switch
