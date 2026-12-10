@@ -113,6 +113,18 @@ FLOW_CONFIGS = {
     "FW4v": ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCRetainVM="1"), FLOW_EPS, [64, 256], {"isServerGC": False, "concurrent": False}),
     "FW4q": ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCArenaQuantum="0x2000"), FLOW_EPS, [64, 256], {"isServerGC": False, "concurrent": False}),
 }
+# Review experiments (no build): pacing of retired flow regions. Heavy-work with a larger pending
+# budget (bytes; regions raised so the byte budget decides), /work with fewer or more retired
+# regions per GC, and the 8 KB quantum under server GC.
+for _mb in (32, 64, 96, 128):
+    _b = {"DOTNET_GCArenaFlowPendingBudget": hex(_mb << 20), "DOTNET_GCArenaFlowPendingRegions": "0x2000"}
+    FLOW_CONFIGS["FW4b%d" % _mb] = ("arena", dict(WKS, **UXS, **FLOW, **_b), ["/heavy-work-flow"], [64, 256], {"isServerGC": False, "concurrent": False})
+    FLOW_CONFIGS["FW5b%d" % _mb] = ("arena", dict(SVR, **UXS, **FLOW, **_b), ["/heavy-work-flow"], [64, 256], {"isServerGC": True, "concurrent": False})
+for _n in (256, 4096):
+    _r = {"DOTNET_GCArenaFlowPendingRegions": hex(_n)}
+    FLOW_CONFIGS["FW4n%d" % _n] = ("arena", dict(WKS, **UXS, **FLOW, **_r), ["/work-flow"], [64, 256], {"isServerGC": False, "concurrent": False})
+    FLOW_CONFIGS["FW5n%d" % _n] = ("arena", dict(SVR, **UXS, **FLOW, **_r), ["/work-flow"], [64, 256], {"isServerGC": True, "concurrent": False})
+FLOW_CONFIGS["FW5q"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCArenaQuantum="0x2000"), FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False})
 FLOW_DEFAULT = "FW1,FW2,FW3,FW4"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]
 

@@ -1893,7 +1893,19 @@ enum arena_counter_id
     // Marked objects of retired flow regions rescanned after a mark stack
     // overflow (process_mark_overflow_internal).
     arena_cnt_flow_overflow_objects = 100,
-    arena_cnt_total = 104
+    // GCs where the flow oracle's counting mode kept a region it rescued
+    // (arena_flow_keep_rescued).
+    arena_cnt_flow_verify_rescued = 101,
+    // GCArenaCardCensus (arena_card_census_object): slots under a set card,
+    // slots whose child is condemned under a set card and under a clear card,
+    // slots of pairs beyond the table; then 8 entries of (referrer method
+    // table, child method table, slots whose child is condemned).
+    arena_cnt_census_slots_carded = 104,
+    arena_cnt_census_need_carded = 105,
+    arena_cnt_census_need_uncarded = 106,
+    arena_cnt_census_other = 107,
+    arena_cnt_census_first = 112,
+    arena_cnt_total = 136
 };
 
 // Flow arenas (GCArenaFlow): one arena per logical operation, shared by every
@@ -1920,6 +1932,8 @@ enum arena_flow_state : uint8_t
     arena_flow_closed = 2
 };
 
+static const int arena_census_entries = 8;
+
 // Why an arena was retired (arena_retired::reason).
 enum arena_retire_reason : uint8_t
 {
@@ -1945,8 +1959,8 @@ struct arena_flow
     // count change, see arena_rehome) or at begin.
     gc_heap* heap;
 #endif //MULTIPLE_HEAPS
-    // Slot index + 1 in the low 20 bits, a reuse generation in the high 12
-    // (arena_flow_token_of). 0 is never a token.
+    // Slot index + 1 in the low 18 bits, a reuse generation in the high 14
+    // (arena_flow_slot_bits). 0 is never a token.
     uint32_t token;
     uint8_t fstate;
     // Only the opening thread was ever attached (the synchronous fast path at
@@ -2986,6 +3000,10 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_flow_fold_region_after_mark (heap_segment* region, size_t survived);
     PER_HEAP_ISOLATED_METHOD void arena_flow_release_region (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD void arena_flow_verify_release ();
+    PER_HEAP_METHOD void arena_flow_keep_rescued ();
+    PER_HEAP_ISOLATED_METHOD size_t arena_flow_marked_bytes (heap_segment* region, int align_const);
+    PER_HEAP_METHOD void arena_card_census_object (uint8_t* o, size_t s);
+    PER_HEAP_ISOLATED_METHOD void arena_card_census_tally (MethodTable* referrer, MethodTable* child);
     PER_HEAP_ISOLATED_METHOD bool arena_flow_verify_objects (heap_segment* region, bool marked_only, int align_const);
     static void arena_flow_verify_root (Object** ppObject, ScanContext* sc, uint32_t flags);
     static void arena_flow_verify_handle (Object** pRef, Object* pSec, uint32_t flags, ScanContext* sc, bool isDependent);
@@ -3190,11 +3208,20 @@ private:
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_flow** arena_flow_table;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED uint32_t arena_flow_slots_used;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_flow* arena_flow_free_list;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_flow* arena_flow_free_tail;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED uint32_t arena_flow_free_count;
     // Open flows (and closed ones still attached), linked through next/prev.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_flow* arena_flow_list;
     // Retired arenas waiting for the next GC, and the record pool.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_retired* arena_pending_list;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_retired* arena_retired_pool;
+    // Used only when no other record is available (out of memory); never
+    // pooled, idle when on no list.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_retired* arena_retired_reserve;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED bool arena_retired_reserve_idle_p;
+    // GCArenaCardCensus (diagnostic, see arena_card_census_object).
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_card_census_p;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_card_census_lock;
     // Bytes on arena_pending_list (the counter the pending budget reads).
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_pending_bytes;
     // Spin lock (cooperative mode only) for the table, the lists and the pool.

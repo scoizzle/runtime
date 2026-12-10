@@ -5907,7 +5907,7 @@ CObjectHeader* gc_heap::allocate_uoh_object (size_t jsize, uint32_t flags, int g
 // locking rules. Everything here is workstation GC with regions only.
 
 // Flow arenas: flows open at once (see arena_flow_table).
-static const uint32_t arena_flow_max_slots = (1u << 18);
+static const uint32_t arena_flow_max_slots = (1u << 18) - 1u;
 
 void gc_heap::arena_initialize()
 {
@@ -5973,9 +5973,15 @@ void gc_heap::arena_initialize()
 #endif //_DEBUG
     arena_flow_slots_used = 0;
     arena_flow_free_list = nullptr;
+    arena_flow_free_tail = nullptr;
+    arena_flow_free_count = 0;
     arena_flow_list = nullptr;
     arena_pending_list = nullptr;
     arena_retired_pool = nullptr;
+    arena_retired_reserve = nullptr;
+    arena_retired_reserve_idle_p = false;
+    arena_card_census_p = arena_enabled_p && (GCConfig::GetGCArenaCardCensus() != 0);
+    arena_card_census_lock = 0;
     arena_pending_bytes = 0;
     arena_flow_global_lock_word = 0;
     arena_flow_busy = 0;
@@ -5993,6 +5999,22 @@ void gc_heap::arena_initialize()
         else
         {
             memset (arena_flow_table, 0, sizeof (arena_flow*) * arena_flow_max_slots);
+        }
+    }
+    if (arena_flow_enabled_p)
+    {
+        // The reserve record: with it a retire always finds a record
+        // (arena_flow_retire_arena).
+        arena_retired_reserve = new (nothrow) arena_retired();
+        if (arena_retired_reserve == nullptr)
+        {
+            arena_flow_enabled_p = false;
+        }
+        else
+        {
+            arena_retired_reserve->head = nullptr;
+            arena_retired_reserve->next = nullptr;
+            arena_retired_reserve_idle_p = true;
         }
     }
 }
@@ -8446,6 +8468,10 @@ size_t gc_heap::arena_walk_region (heap_segment* region, card_fn fn, bool reloca
 
                 if (contain_pointers (o))
                 {
+                    if (arena_card_census_p && !relocating)
+                    {
+                        arena_card_census_object (o, s);
+                    }
                     go_through_object_nostart (method_table (o), o, s, poo,
                     {
                         mark_through_cards_helper (poo, n_gen, cg_pointers_found, fn,
@@ -8473,6 +8499,90 @@ size_t gc_heap::arena_walk_region (heap_segment* region, card_fn fn, bool reloca
     }
 
     return walked;
+}
+
+// GCArenaCardCensus (diagnostic): for each object of an arena left in place,
+// before the walk marks through it, classifies its slots by card (set or
+// clear) and by child (in a condemned generation or not). A slot whose child
+// is condemned under a clear card is what a card scan would miss. The
+// referrer and child types of slots that need their card are tallied in a
+// small table (counters 112-135).
+void gc_heap::arena_card_census_object (uint8_t* o, size_t s)
+{
+    int condemned_gen = settings.condemned_generation;
+    int64_t under_set = 0, need_set = 0, need_clear = 0;
+    go_through_object_nostart (method_table (o), o, s, poo,
+    {
+        bool card_p = card_set_p (card_of ((uint8_t*)poo));
+        uint8_t* child = *poo;
+        bool need_p = (child != nullptr) && is_in_heap_range (child) &&
+                      (get_region_gen_num (child) <= condemned_gen) &&
+                      ((region_of (child)->flags & (heap_segment_flags_arena | heap_segment_flags_arena_pending)) != heap_segment_flags_arena);
+        under_set += card_p ? 1 : 0;
+        if (need_p)
+        {
+            if (card_p)
+            {
+                need_set++;
+            }
+            else
+            {
+                need_clear++;
+            }
+            arena_card_census_tally (method_table (o), method_table (child));
+        }
+    });
+    if (under_set != 0)
+    {
+        arena_count (arena_cnt_census_slots_carded, under_set);
+    }
+    if (need_set != 0)
+    {
+        arena_count (arena_cnt_census_need_carded, need_set);
+    }
+    if (need_clear != 0)
+    {
+        arena_count (arena_cnt_census_need_uncarded, need_clear);
+    }
+}
+
+void gc_heap::arena_card_census_tally (MethodTable* referrer, MethodTable* child)
+{
+    while (Interlocked::CompareExchange (&arena_card_census_lock, 1, 0) != 0)
+    {
+        YieldProcessor();
+    }
+    int free_entry = -1;
+    int found = -1;
+    for (int i = 0; i < arena_census_entries; i++)
+    {
+        int64_t r = arena_counters[arena_cnt_census_first + 3 * i];
+        int64_t c = arena_counters[arena_cnt_census_first + 3 * i + 1];
+        if ((r == (int64_t)(size_t)referrer) && (c == (int64_t)(size_t)child))
+        {
+            found = i;
+            break;
+        }
+        if ((r == 0) && (free_entry < 0))
+        {
+            free_entry = i;
+        }
+    }
+    if ((found < 0) && (free_entry >= 0))
+    {
+        found = free_entry;
+        arena_counters[arena_cnt_census_first + 3 * found] = (int64_t)(size_t)referrer;
+        arena_counters[arena_cnt_census_first + 3 * found + 1] = (int64_t)(size_t)child;
+    }
+    if (found >= 0)
+    {
+        arena_counters[arena_cnt_census_first + 3 * found + 2]++;
+    }
+    else
+    {
+        arena_counters[arena_cnt_census_other]++;
+    }
+    VolatileStore (&arena_card_census_lock, (int32_t)0);
 }
 
 // Contract oracle (GCArenaVerifyClose).
@@ -9342,7 +9452,10 @@ size_t gc_heap::arena_card_scan_region (heap_segment* region, card_fn fn, bool r
         uint8_t* next_o = o + Align (s);
 
 #ifdef COLLECTIBLE_CLASS
-        if (!relocating && header(o)->Collectible() && card_set_p (card_of (o)))
+        // Every object, card or not: no store sets a card for an object's
+        // type, and an arena object is never promoted (where the stock GC sets
+        // the card of an object whose loader is younger, check_class_object_demotion).
+        if (!relocating && header(o)->Collectible())
         {
             uint8_t* class_obj = get_class_object (o);
             mark_through_cards_helper (&class_obj, n_gen, cg_pointers_found, fn,
@@ -9409,13 +9522,27 @@ void gc_heap::arena_card_scan (card_fn fn, bool relocating)
                 }
 #endif //MULTIPLE_HEAPS
                 in_place += heap_segment_allocated (region) - heap_segment_mem (region);
-                if (!arena_region_has_card_p (region))
+                bool card_p = arena_region_has_card_p (region);
+#ifdef COLLECTIBLE_CLASS
+                // The mark phase walks a region with no card all the same:
+                // no card records a collectible object's loader, which
+                // arena_card_scan_region reports for every object.
+                bool scan_p = card_p || !relocating;
+#else
+                bool scan_p = card_p;
+#endif //COLLECTIBLE_CLASS
+                if (card_p)
+                {
+                    scanned++;
+                }
+                else
                 {
                     skipped++;
-                    continue;
                 }
-                scanned++;
-                walked += arena_card_scan_region (region, fn, relocating);
+                if (scan_p)
+                {
+                    walked += arena_card_scan_region (region, fn, relocating);
+                }
             }
 
             if (arena != nullptr)
@@ -9491,9 +9618,15 @@ void gc_heap::arena_extend_gc_range (uint8_t*& low, uint8_t*& high, bool pending
 // ---------------------------------------------------------------------------
 // Flow arenas (GCArenaFlow). See arena_flow in gcpriv.h.
 
-static const uint32_t arena_flow_slot_bits = 20;
+// A token is the slot index + 1 (18 bits, the table's size) and the slot's
+// reuse generation (14 bits). Free slots are reused oldest first, so a slot
+// comes back after every other free slot, and its generation wraps only after
+// 16,384 such turns.
+static const uint32_t arena_flow_slot_bits = 18;
 static const uint32_t arena_flow_slot_mask = (1u << arena_flow_slot_bits) - 1u;
-static const uint32_t arena_flow_gen_mask = 0xFFFu;
+static const uint32_t arena_flow_gen_mask = (1u << (32 - arena_flow_slot_bits)) - 1u;
+static_assert (arena_flow_max_slots <= arena_flow_slot_mask, "a slot index + 1 must fit in the token's slot bits");
+static const uint32_t arena_flow_min_free = 1024;
 
 // Spin locks held only in cooperative mode for a bounded time, never across
 // anything that waits or can start a GC (see arena_enter_quarantine_lock): a
@@ -9649,10 +9782,24 @@ uint32_t gc_heap::arena_flow_begin (alloc_context* acontext)
     }
 
     arena_flow_global_lock();
-    arena_flow* flow = arena_flow_free_list;
+    // A free slot is reused only when 1,024 are free (or the table is full):
+    // with the oldest taken first, a slot then comes back after at least
+    // 1,024 other flows began, so its 14-bit generation wraps after about
+    // 16.8 million flows instead of 4,096 (stale tokens held by long-lived
+    // contexts match an unrelated flow that much less often).
+    arena_flow* flow = nullptr;
+    if ((arena_flow_free_count >= arena_flow_min_free) || (arena_flow_slots_used >= arena_flow_max_slots))
+    {
+        flow = arena_flow_free_list;
+    }
     if (flow != nullptr)
     {
         arena_flow_free_list = flow->next_free;
+        arena_flow_free_count--;
+        if (arena_flow_free_list == nullptr)
+        {
+            arena_flow_free_tail = nullptr;
+        }
     }
     bool need_record_p = (arena_retired_pool == nullptr);
     arena_flow_global_unlock();
@@ -9754,8 +9901,19 @@ void gc_heap::arena_flow_recycle (arena_flow* flow)
     uint32_t gen = ((flow->token >> arena_flow_slot_bits) + 1) & arena_flow_gen_mask;
     VolatileStore (&flow->token, (gen << arena_flow_slot_bits) | (flow->token & arena_flow_slot_mask));
     flow->fstate = arena_flow_free;
-    flow->next_free = arena_flow_free_list;
-    arena_flow_free_list = flow;
+    // Oldest first (arena_flow_begin takes the head): a slot is reused only
+    // after every other free slot.
+    flow->next_free = nullptr;
+    if (arena_flow_free_tail != nullptr)
+    {
+        arena_flow_free_tail->next_free = flow;
+    }
+    else
+    {
+        arena_flow_free_list = flow;
+    }
+    arena_flow_free_tail = flow;
+    arena_flow_free_count++;
     arena_flow_global_unlock();
     Interlocked::Decrement (&arena_flow_busy);
 }
@@ -9805,28 +9963,30 @@ void gc_heap::arena_flow_retire_arena (arena_flow* flow, uint8_t reason)
     arena_flow_global_lock();
     if (r == nullptr)
     {
-        // Out of memory for a record: the regions join an existing one (only
-        // the per-arena counts lose precision). There always is one, because
-        // the GC returns records to the pool and begin keeps a spare.
+        // Out of memory for a record: the regions join a pending one (only the
+        // per-arena counts lose precision), or take one from the pool, or the
+        // reserve record. Outside a GC (retires run in cooperative mode) a
+        // record is in the pool, on the pending list or in a retiring
+        // thread's hands, and the reserve is idle or pending, so one of the
+        // three always exists.
         r = arena_pending_list;
         if (r == nullptr)
         {
             r = arena_retired_pool;
-            if (r == nullptr)
+            if (r != nullptr)
             {
-                arena_flow_global_unlock();
-                // No record anywhere: the arena stays the flow's (it is
-                // walked as an open arena and decided when the flow closes).
-                for (heap_segment* region = head; region != nullptr; region = heap_segment_next (region))
-                {
-                    region->flags &= ~heap_segment_flags_arena_pending;
-                }
-                flow->head = head;
-                flow->tail = last;
-                flow->bytes = bytes;
-                return;
+                arena_retired_pool = r->next;
             }
-            arena_retired_pool = r->next;
+            else
+            {
+                if (!arena_retired_reserve_idle_p)
+                {
+                    // The reserve is pending only while the list is non-empty.
+                    FATAL_GC_ERROR();
+                }
+                r = arena_retired_reserve;
+                arena_retired_reserve_idle_p = false;
+            }
             r->head = nullptr;
             r->bytes = 0;
             r->reason = reason;
@@ -10771,6 +10931,14 @@ void gc_heap::arena_flow_decide_pending()
     if (any_release_p && arena_verify_close_p)
     {
         arena_flow_verify_release();
+        if (arena_verify_count_p)
+        {
+#ifdef MULTIPLE_HEAPS
+            g_heaps[0]->arena_flow_keep_rescued();
+#else
+            arena_flow_keep_rescued();
+#endif //MULTIPLE_HEAPS
+        }
     }
 
     arena_retired* r = arena_deciding_list;
@@ -10811,8 +10979,17 @@ void gc_heap::arena_flow_decide_pending()
         }
 
         r->head = nullptr;
-        r->next = arena_retired_pool;
-        arena_retired_pool = r;
+        if (r == arena_retired_reserve)
+        {
+            // Never pooled: idle again for the next retire that finds no record.
+            r->next = nullptr;
+            arena_retired_reserve_idle_p = true;
+        }
+        else
+        {
+            r->next = arena_retired_pool;
+            arena_retired_pool = r;
+        }
         Interlocked::Decrement (&arena_flow_busy);
         r = next_r;
     }
@@ -10862,6 +11039,16 @@ bool gc_heap::arena_flow_verify_objects (heap_segment* region, bool marked_only,
                     fflush (stderr);
                     found_p = true;
                     region_of (child)->flags &= ~heap_segment_flags_arena_release;
+                    // Counting mode: the region folds into gen0, so this older
+                    // slot needs the card the write barrier did not set.
+#ifdef MULTIPLE_HEAPS
+                    {
+                        gc_heap* hp = heap_segment_heap (region);
+                        hp->set_card (hp->card_of ((uint8_t*)poo));
+                    }
+#else
+                    set_card (card_of ((uint8_t*)poo));
+#endif //MULTIPLE_HEAPS
                 }
             });
         }
@@ -11013,6 +11200,133 @@ void gc_heap::arena_flow_verify_release()
         // (they fold); counted as missed escapes.
         arena_count (arena_cnt_safe_misses, 1);
     }
+}
+
+// Counting mode of the flow oracle (GCArenaVerifyClose=2), after
+// arena_flow_verify_release, on one thread with the others waiting at the
+// join: a region the oracle took off the release list with nothing marked
+// would fold, and the plan phase would free its objects all the same. Every
+// object in such a region is marked, and what it refers to; a release
+// candidate that marking now reaches folds too. The mark list was sorted
+// before these marks, so this GC does not use it.
+void gc_heap::arena_flow_keep_rescued()
+{
+#ifdef MULTIPLE_HEAPS
+    int thread = heap_number;
+#endif //MULTIPLE_HEAPS
+    bool rescued_p = false;
+    for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
+    {
+        for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
+        {
+            if (((region->flags & heap_segment_flags_arena_release) != 0) || (heap_segment_survived (region) != 0))
+            {
+                continue;
+            }
+            rescued_p = true;
+            uint8_t* o = heap_segment_mem (region);
+            uint8_t* end = heap_segment_allocated (region);
+            while (o < end)
+            {
+                size_t s = Align (size (o));
+                if (!marked (o) && (method_table (o) != g_gc_pFreeObjectMethodTable))
+                {
+                    uint8_t* p = o;
+                    mark_object_simple (&p THREAD_NUMBER_ARG);
+                }
+                o += s;
+            }
+        }
+    }
+    if (!rescued_p)
+    {
+        return;
+    }
+    // Overflow without process_mark_overflow: it reads the promoted bytes,
+    // whose per-region records sort_mark_list has reused by now.
+    while (true)
+    {
+        drain_mark_queue();
+        if ((max_overflow_address == 0) && (min_overflow_address == MAX_PTR))
+        {
+            break;
+        }
+        uint8_t* min_add = min_overflow_address;
+        uint8_t* max_add = max_overflow_address;
+        max_overflow_address = 0;
+        min_overflow_address = MAX_PTR;
+        process_mark_overflow_internal (settings.condemned_generation, min_add, max_add);
+    }
+
+    for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
+    {
+        for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
+        {
+            if ((region->flags & heap_segment_flags_arena_release) == 0)
+            {
+                continue;
+            }
+            for (uint8_t* o = heap_segment_mem (region); o < heap_segment_allocated (region); o += Align (size (o)))
+            {
+                if (marked (o))
+                {
+                    region->flags &= ~heap_segment_flags_arena_release;
+                    break;
+                }
+            }
+        }
+    }
+
+    // The survival the plan phase reads (sync_promoted_bytes ran before these
+    // marks): recounted from the mark bits, over the regions it covers and
+    // the retired ones.
+    int condemned_gen_number = settings.condemned_generation;
+    int highest_gen_number = ((condemned_gen_number == max_generation) ?
+                              (total_generation_count - 1) : condemned_gen_number);
+    int stop_gen_idx = get_stop_generation_index (condemned_gen_number);
+#ifdef MULTIPLE_HEAPS
+    for (int i = 0; i < n_heaps; i++)
+    {
+        gc_heap* hp = g_heaps[i];
+        hp->mark_list_index = hp->mark_list_end + 1;
+#else
+    {
+        gc_heap* hp = pGenGCHeap;
+        mark_list_index = mark_list_end + 1;
+#endif //MULTIPLE_HEAPS
+        for (int gen_idx = highest_gen_number; gen_idx >= stop_gen_idx; gen_idx--)
+        {
+            int align_const = get_alignment_constant (gen_idx < uoh_start_generation);
+            for (heap_segment* region = heap_segment_rw (generation_start_segment (hp->generation_of (gen_idx)));
+                 region != nullptr; region = heap_segment_next (region))
+            {
+                heap_segment_survived (region) = arena_flow_marked_bytes (region, align_const);
+            }
+        }
+    }
+    for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
+    {
+        for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
+        {
+            heap_segment_survived (region) = arena_flow_marked_bytes (region, get_alignment_constant (TRUE));
+        }
+    }
+    arena_count (arena_cnt_flow_verify_rescued, 1);
+}
+
+size_t gc_heap::arena_flow_marked_bytes (heap_segment* region, int align_const)
+{
+    size_t bytes = 0;
+    for (uint8_t* o = heap_segment_mem (region); o < heap_segment_allocated (region); )
+    {
+        size_t s = size (o);
+        if (marked (o))
+        {
+            bytes += s;
+        }
+        o += Align (s, align_const);
+    }
+    return bytes;
 }
 
 // Bytes in open arenas left in place (reporting).

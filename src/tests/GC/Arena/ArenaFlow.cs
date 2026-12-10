@@ -27,13 +27,16 @@
 // the way <kind> says. The oracle must report ARENA SAFE RESET MISS (mode 1
 // aborts; mode 2 counts it in counter 53, folds the region and the case
 // prints FOLDED and exits 100) and poison mode must report ARENA USE AFTER
-// RESET.
+// RESET. Kind old-nobarrier needs no forced release (any runtime): the store
+// skips the write barrier, so the region has nothing marked, and in counting
+// mode the oracle must keep the region and its objects (FOLDED, exit 100).
 
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -733,6 +736,7 @@ internal static class Program
     }
 
     private static Comb s_comb;
+    private static object s_sink;
 
     // A chain of `count` nodes built in a flow (several arenas, retired at the
     // size cap) and kept from a static; the flow closes and the deciding GC
@@ -779,6 +783,30 @@ internal static class Program
             c = c.Next;
         }
         Require(c == null, where + ": comb too long");
+    }
+
+    private static object s_collectible;
+
+    // A collectible type whose loader object is young and reachable only
+    // through the type of one instance, allocated in an open flow. Returns a
+    // short weak reference to the loader object (RuntimeType.m_keepalive).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static WeakReference MakeCollectible(out IDisposable scope)
+    {
+        var ab = AssemblyBuilder.DefineDynamicAssembly(new AssemblyName("ArenaFlowCollectible"), AssemblyBuilderAccess.RunAndCollect);
+        TypeBuilder tb = ab.DefineDynamicModule("m").DefineType("Coll", TypeAttributes.Public | TypeAttributes.Class);
+        tb.DefineField("V", typeof(long), FieldAttributes.Public);
+        tb.DefineField("R", typeof(object), FieldAttributes.Public);
+        tb.DefineDefaultConstructor(MethodAttributes.Public);
+        Type t = tb.CreateType();
+        Activator.CreateInstance(t);
+        object loader = typeof(Type).Assembly.GetType("System.RuntimeType")
+            .GetField("m_keepalive", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(t);
+        Require(loader != null, "collectible: no loader object on the type");
+        var weak = new WeakReference(loader);
+        scope = Begin();
+        s_collectible = Activator.CreateInstance(t);
+        return weak;
     }
 
     // --- lifetime --------------------------------------------------------------
@@ -1206,6 +1234,118 @@ internal static class Program
             s_comb = null;
         }, ref failures);
 
+        Run("collectible-open-flow", only, () =>
+        {
+            WeakReference loader = MakeCollectible(out IDisposable scope);
+            try
+            {
+                GC.Collect(0);
+                GC.Collect(0);
+                Require(loader.IsAlive, "collectible-open-flow: the loader of a live instance in an open flow was collected");
+                Require(s_collectible.GetType().Name == "Coll", "collectible-open-flow: instance type");
+            }
+            finally
+            {
+                scope.Dispose();
+            }
+            s_collectible = null;
+        }, ref failures);
+
+        Run("stale-token", only, () =>
+        {
+            // A context captured in a closed flow must not attach to the flows
+            // that reuse its slot: run on it inside each of 20,000 later flows
+            // (one at a time, so the free list is as short as it gets) and
+            // count the runs that attached differently from the first.
+            ExecutionContext stale;
+            using (Begin())
+            {
+                stale = ExecutionContext.Capture();
+            }
+            const int flows = 20_000;
+            long baseline = -1;
+            int matched = 0;
+            int firstMatch = -1;
+            for (int i = 0; i < flows; i++)
+            {
+                using (Begin())
+                {
+                    long before = C(79);
+                    ExecutionContext.Run(stale, static _ => { }, null);
+                    long delta = C(79) - before;
+                    if (baseline < 0)
+                    {
+                        baseline = delta;
+                    }
+                    else if (delta != baseline)
+                    {
+                        matched++;
+                        if (firstMatch < 0)
+                        {
+                            firstMatch = i;
+                        }
+                    }
+                }
+            }
+            Console.WriteLine("  stale-token: " + matched + " of " + flows + " flows matched the stale context's token (first at " + firstMatch + ")");
+            Require(matched == 0, "stale-token: a stale context attached to a later flow");
+        }, ref failures);
+
+        Run("mark-list-wide", only, () =>
+        {
+            // Server GC: the mark list holds the objects marked in retired flow
+            // regions next to ordinary gen0 ones; sort_mark_list must sort all
+            // of them (above 8,192 items per heap, AVX2 vxsort packs addresses
+            // relative to the range it is given). Rounds of plain survivors
+            // first let the mark list grow past 8,192 entries per heap. With
+            // DATAS at one heap and DOTNET_GCgen0size=0x8000000 the GC keeps
+            // the mark list and reaches the AVX2 sort (a Release runtime
+            // without the fix in sort_mark_list crashes here).
+            const int n = 12_000;
+            for (int round = 0; round < 4; round++)
+            {
+                var warm = new Leaf[n * 2];
+                for (int i = 0; i < warm.Length; i++)
+                {
+                    warm[i] = new Leaf { Value = i };
+                }
+                GC.Collect(0);
+                GC.KeepAlive(warm);
+            }
+            for (int round = 0; round < 8; round++)
+            {
+                var inFlow = new Leaf[n];
+                var outside = new Leaf[n];
+                for (int i = 0; i < n; i++)
+                {
+                    outside[i] = new Leaf { Value = -i - 1 };
+                }
+                using (Begin())
+                {
+                    for (int i = 0; i < n; i++)
+                    {
+                        inFlow[i] = new Leaf { Value = i + 1 };
+                    }
+                }
+                // Dead gen0 bytes, so that the GC keeps the mark list (it
+                // gives up when the list exceeds 1/256 of the ephemeral bytes).
+                for (int i = 0; i < 48_000; i++)
+                {
+                    s_sink = new byte[1000];
+                }
+                GC.Collect(0);
+                Churn();
+                GC.Collect(0);
+                for (int i = 0; i < n; i++)
+                {
+                    if (inFlow[i] == null || inFlow[i].Value != i + 1 || outside[i] == null || outside[i].Value != -i - 1)
+                    {
+                        throw new TestFailure("mark-list-wide: round " + round + " object " + i + " corrupted or missing");
+                    }
+                }
+            }
+        }, ref failures);
+
         Run("large-objects", only, () =>
         {
             Payload p = LargeObjects().GetAwaiter().GetResult();
@@ -1364,19 +1504,42 @@ internal static class Program
         }
     }
 
+    // In its own frame, so that no stack slot of Violate (tier 0 keeps
+    // temporaries) holds the flow's task across the deciding GC.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void RunViolateBody(string kind)
+    {
+        if (kind == "old-nobarrier")
+        {
+            // A missed card, made by hand, in a flow with no await (nothing
+            // else of the flow stays reachable): the store into the gen2
+            // array skips the write barrier, so marking does not see it and
+            // the region has nothing marked; only the oracle (which reads
+            // every older object) finds the reference.
+            using (Begin())
+            {
+                Payload p = Payload.Make(777, 8);
+                Unsafe.As<Payload[], IntPtr[]>(ref Unsafe.AsRef(in s_violateOld))[0] = Unsafe.As<Payload, IntPtr>(ref p);
+            }
+            return;
+        }
+        ViolateBody(kind, null).GetAwaiter().GetResult();
+    }
+
     private static int Violate(string kind)
     {
         GC.Collect();
         long misses = C(SafeMisses);
-        ViolateBody(kind, null).GetAwaiter().GetResult();
+        RunViolateBody(kind);
         // The GC that decides the retired arena: with the forced release it
         // releases the region although the object is reachable.
         GC.Collect(0);
+        Console.WriteLine("  violate: regions released " + C(90) + ", folded " + C(91) + ", oracle checks " + C(97) + ", misses " + (C(SafeMisses) - misses));
         Churn();
         Payload p = kind switch
         {
             "heap" => s_violateStatic,
-            "old" => s_violateOld[0],
+            "old" or "old-nobarrier" => s_violateOld[0],
             "handle" => (Payload)s_violateHandle.Target,
             _ => s_violateOtherFlow,
         };
