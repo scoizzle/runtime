@@ -42,12 +42,6 @@ namespace System.Runtime
         // change notifications outside any arena (Begin).
         private static readonly ArenaFlowScope s_none = new ArenaFlowScope(0);
 
-        // GCArenaFlowScopeOutside (default on): the scope object is allocated before
-        // the thread attaches, so a caller that still holds it after Dispose (an
-        // async state machine that has not completed yet) keeps a small gen0
-        // object alive, not the flow's region.
-        private static readonly bool s_scopeOutside = GC._GetArenaCounter(-7) != 0;
-
         // The token of the flow this thread is attached to as far as it asked the
         // runtime (the runtime may have detached it since: a closed flow).
         [ThreadStatic]
@@ -113,21 +107,13 @@ namespace System.Runtime
                 outer = s_none;
             }
 
-            // Attach, so that the context the AsyncLocal creates for the scope is one
-            // of the flow's objects (allocated in its arena), not a gen0 object every
-            // state machine of the flow would refer to. The scope object itself is
-            // allocated before attaching unless GCArenaFlowScopeOutside is off.
-            ArenaFlowScope scope;
-            if (s_scopeOutside)
-            {
-                scope = new ArenaFlowScope(token);
-                Switch(token);
-            }
-            else
-            {
-                Switch(token);
-                scope = new ArenaFlowScope(token);
-            }
+            // Attach, so that the scope object and the context the AsyncLocal creates
+            // for it are the flow's objects (allocated in its arena), not gen0 objects
+            // every state machine of the flow would refer to. (Allocating the scope
+            // outside the arena was measured: a caller holding it after Dispose then
+            // keeps the flow's context map instead, at the same fold rate.)
+            Switch(token);
+            var scope = new ArenaFlowScope(token);
             scope._outer = outer;
             s_flow.Value = scope;
             return scope;

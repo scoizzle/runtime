@@ -951,3 +951,43 @@ misprediction: hints withheld on `/heavy-work` gives 7,053 and 11,837 req/s with
 RSS, against 7,604 and 19,441 with 586 and 661 MB. **Server GC folds 8.8% of private regions per
 request without any sharing**; that is the server GC behaviour of stage C, and sharing does not
 change it.
+
+## Server GC: the pending budget under DATAS (`7bb64b059a3`)
+
+**Cause of the server GC gap** (counters, untimed): DATAS sized the flow pending budget. The stock
+rule's gen0 budget was blended with the previous desired allocation (`linear_allocation_model`), which
+DATAS bounds by the gen2 size that flows keep small, so the budget fell to about 11 MB per GC: 1,188
+gen0 GCs in 25 s and 27 percent pause on `/heavy-work` at 64. Locks (5 refills per request, global flow
+lock contended 1 to 3 percent) and the single-threaded decision sections (0.4 to 1.2 percent of the run)
+were not the gap.
+
+**Change** (flows only, `arena_flow_enabled_p`): each heap's flow rule budget is the stock rule
+f(survival) x survivors from that heap's own begin size and survivors (both count flow bytes), within
+the gen0 minimum and maximum, not blended and not bounded by DATAS. `arena_flow_pending_budget` sums it
+over heaps. DATAS's own gen0 sizing (`dd_desired_allocation`) is untouched; a flows-off process runs one
+added bool test, and the budget is read only on a flow's close.
+
+**Cost (memory bound).** The retired bytes waiting for a collection are at most
+B = max(sum over heaps of min(max(f x survivors_h, gen0min_h), gen0max_h), 2 x bytes in place), at
+most a quarter of the room under a hard limit, and the heaps' gen0 minimums at high memory load. With
+DATAS at 8 heaps gen0max is 25 MB per heap: B <= 200 MB plus twice the bytes in place (measured maximum
+200 MB). On `/heavy-work` that is about 300 MB more committed than the switches-off runtime (498 against
+189 MB) for 0.8 GCs per 1,000 requests instead of 5.4 and a 6 percent pause share instead of 39 percent.
+A small process stays small: at one request in flight the budget stays at 4.4 to 25 MB (its floor is
+the heaps' gen0 minimums, 4.4 MB in total at 8 heaps), peak RSS 179 MB against 160 MB off.
+
+| run (server GC, `/heavy-work` 64, hints) | GCs per 1k req | pause | budget min/last/max MB | peak RSS / committed MB | folds per req |
+|---|---|---|---|---|---|
+| before the change | ~8 | 27% | ~11 per GC | 320 / 191 | 0.051 |
+| after | 0.8 | 6.0% | 12 / 200 / 200 | 708 / 498 | 0.0042 |
+| after, DATAS off | 0.6 | 7.0% | 40 / 338 / 357 | 2,574 / 643 | 0.0032 |
+| switches off | 5.4 | 39% | | 209 / 189 | |
+
+Open: DATAS off shows 2.6 GB resident against 643 MB committed, the shape of the decommit-list problem
+fixed in C1.
+
+**The scope's reach after Dispose.** Allocating the scope object outside the arena moved the keeper of
+folded regions from `ArenaFlowScope` to the flow's `AsyncLocalValueMap` (the context map that
+continuations captured in the flow still hold) at the same fold rate (0.0034 to 0.0045 per request,
+within noise); it was dropped. The benchmark's middleware drops its reference to the scope after
+reading the flow's bytes.

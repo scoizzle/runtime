@@ -6765,10 +6765,6 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
         return (arena_flow_enabled_p && arena_safe_reset_covered_p) ? 1 : 0;
     }
 
-    if (id == GC_ARENA_FLOW_SCOPE_OUTSIDE)
-    {
-        return GCConfig::GetGCArenaFlowScopeOutside() ? 1 : 0;
-    }
 
     if (id == GC_ARENA_LAST_CLOSE_RESET)
     {
