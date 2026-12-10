@@ -1178,3 +1178,52 @@ quantum): about 4 times the `more_space_lock_soh` acquisitions. This was not vis
 against 7,553 req/s, CPU 313 against 318 us per request, untimed). If lock waits show at more heaps,
 the shared block can grow to the context cap (about 85 KB) with no rule change, which is about 2 refills
 per heavy flow.
+
+## Measurement integrity: test runtimes written into the shared SDK (9-10 December)
+
+**What happened.** This worktree's `.dotnet` is a symbolic link to the main checkout's SDK.
+`verify-flow.sh` made its two dotnet roots with `cp -a "$MAIN/.dotnet" ...`. With `MAIN` pointing at
+this worktree, that copied the link, not the directory, so both roots (and a probe root later copied
+from one of them) were the shared SDK, and every runtime overlay replaced the runtime of the SDK
+that every task on the machine builds with. Running dotnet and MSBuild processes crashed at each
+overwrite (the "build tool segmentation faults" reported on 9 and 10 December).
+
+**The writes into the SDK:**
+
+| when | by | runtime written |
+|---|---|---|
+| 9 Dec 21:51 | smoke test of `verify-flow.sh` after `f8d5b04dd2d` | the build of that evening |
+| 10 Dec 00:36 | `verify-c` (stage C timed) | `Core_Root_ReleaseD` |
+| 10 Dec 06:07 | `verify-s` (shared regions timed) | `Core_Root_ReleaseS` |
+| 10 Dec 07:40 | `verify-h` ((d) timed) | `Core_Root_ReleaseH` |
+| 10 Dec 08:19, ~09:05, 11:54 | the server GC probe root `aspnet-sv` | the builds of `073118f6665`, `7bb64b059a3`, and the tree on `9dbc9cf10ff` |
+
+The SDK was restored at 11:59 on 10 December from this worktree's untouched stock copy, and its
+runtime folder is now read-only. Every copy of the SDK any task made between 9 Dec 21:51 and 10 Dec
+11:59 carried a build of this branch.
+
+**Which reported numbers stand:**
+- **Stage A and stage B** (`f6-stageA`, `f6-stageB` and the other runs with the default roots, all
+  before 21:51 on the 9th) ran from real directories: `aspnet-heavy/dotnet-stock` is genuine stock
+  (12.0.26.55802, `76e3c03e`, untouched since 6 December), and `aspnet-heavy/dotnet-arena` is this
+  branch. The stock rows FW1, FW2, FW7 and "switches off against stock: -1.6 to +3.7 percent" stand
+  as measured.
+- **Stage C, shared regions, (d), hints withheld** (`verify-c`, `verify-s`, `verify-h`, `f6-shared-cmp`,
+  `f6-hints-withheld`) ran from the SDK with the runtime copied in at the start of each window. The
+  only writer into the SDK was this worktree, and no overlay fell inside a window. These cells compare
+  the switches off against flows on one runtime (no stock row), so they stand as like-for-like
+  comparisons on the named build. Independent re-runs from real roots agree.
+- **The untimed probes of 10 December** each ran the build they are labelled with (counts, not timings).
+
+**Guards** (`7ac46a90279`): `verify-flow.sh` creates each root as a new real directory from the
+resolved SDK. `root-guard.sh` and `run_matrix.py` refuse a root, path or `shared` folder that is a link
+or resolves inside the SDK, and refuse to run while the SDK's runtime is a locally built one
+(42.42.42).
+
+## Cost section: the memory column
+
+`GCMemoryInfo.TotalCommittedBytes` ("GC-committed" in the tables above) counts only regions on
+generation lists. It leaves out arena regions in place (open flows, shared regions), retired regions
+waiting for a collection, the heaps' free lists and the global decommit list, so it understates the
+memory of flow arenas. Resident memory (peak RSS) is the memory column from here on; GC-committed is
+kept only as a diagnostic.
