@@ -1978,7 +1978,15 @@ enum arena_counter_id
     arena_cnt_mem_to_decommit_surplus = 192,
     arena_cnt_mem_to_decommit_aged = 193,
     arena_cnt_mem_decommitted_step = 194,
-    arena_cnt_total = 196
+    // distribute_free_regions, basic regions, cumulative over GCs: free regions
+    // available (free lists plus the decommit list taken back), the budget from
+    // the generations' growth, the flow demand added to it, and the regions
+    // sent to the decommit list as surplus.
+    arena_cnt_dist_free = 196,
+    arena_cnt_dist_budget_gens = 197,
+    arena_cnt_dist_budget_flow = 198,
+    arena_cnt_dist_surplus = 199,
+    arena_cnt_total = 200
 };
 
 // Flow arenas (GCArenaFlow): one arena per logical operation, shared by every

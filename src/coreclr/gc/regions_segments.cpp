@@ -1797,6 +1797,9 @@ void gc_heap::distribute_free_regions()
 
     size_t total_basic_free_regions = total_num_free_regions[basic_free_region] + surplus_regions[basic_free_region].get_num_free_regions();
     total_budget_in_region_units[basic_free_region] = compute_basic_region_budgets(heap_budget_in_region_units[basic_free_region], min_heap_budget_in_region_units[basic_free_region], total_basic_free_regions);
+#ifdef ARENA_SCOPES
+    arena_count (arena_cnt_dist_free, (int64_t)total_basic_free_regions);
+#endif //ARENA_SCOPES
 
     bool aggressive_decommit_large_p = joined_last_gc_before_oom || dt_high_memory_load_p() || near_heap_hard_limit_p();
 
@@ -1909,6 +1912,10 @@ void gc_heap::distribute_free_regions()
                 dprintf (REGIONS_LOG, ("Moved %zd %s regions to decommit list",
                          global_regions_to_decommit[kind].get_num_free_regions(), free_region_kind_name[kind]));
 #ifdef ARENA_SCOPES
+                if (kind == basic_free_region)
+                {
+                    arena_count (arena_cnt_dist_surplus, (int64_t)balance_to_decommit);
+                }
                 arena_count (arena_cnt_mem_to_decommit_surplus,
                              (int64_t)(global_regions_to_decommit[kind].get_size_committed_in_free() - committed_before));
 #endif //ARENA_SCOPES
@@ -2116,6 +2123,9 @@ size_t gc_heap::compute_basic_region_budgets(
     }
 
 #ifdef ARENA_SCOPES
+    arena_count (arena_cnt_dist_budget_gens, (int64_t)total_budget_in_region_units);
+#endif //ARENA_SCOPES
+#ifdef ARENA_SCOPES
     // Flow arenas take a region per flow from the free list, outside the gen0
     // budget (flow allocation is not charged to it), and give it back at the
     // next GC. Without this the regions released at a GC are surplus: server
@@ -2137,6 +2147,7 @@ size_t gc_heap::compute_basic_region_budgets(
         size_t flow_regions = hp->arena_flow_regions_demand;
         heap_basic_budget_in_region_units[i] += flow_regions;
         total_budget_in_region_units += flow_regions;
+        arena_count (arena_cnt_dist_budget_flow, (int64_t)flow_regions);
     }
 #endif //ARENA_SCOPES
 

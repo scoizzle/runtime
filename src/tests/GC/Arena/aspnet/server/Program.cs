@@ -505,7 +505,7 @@ static class ArenaApi
     public static Func<bool> Enter = static () => false;
     public static Action Exit = static () => { };
     public static Func<int, long> Counter = static _ => 0;
-    public const int CounterCount = 196; // arena_cnt_total in src/coreclr/gc/gcpriv.h
+    public const int CounterCount = 200; // arena_cnt_total in src/coreclr/gc/gcpriv.h
 
     public static void Bind()
     {
@@ -1097,7 +1097,7 @@ static class Instr
                 ["sharedRegions_110"] = delta[110], ["sharedBlocks_111"] = delta[111],
                 ["hybridFlows_150"] = delta[150], ["hybridRegionsFolded_151"] = delta[151], ["hintedPrivate_152"] = delta[152],
                 ["budgetLast_181"] = now[181], ["budgetMin_182"] = now[182], ["budgetMax_183"] = now[183],
-                ["declinedBarrier_184"] = delta[184], ["declinedNoGc_185"] = delta[185], ["declinedBackground_186"] = delta[186], ["declinedNoState_187"] = delta[187], ["fallbacks_188"] = delta[188], ["committedTotal_189"] = now[189], ["committedFree_190"] = now[190], ["committedDecommit_191"] = now[191], ["toDecommitSurplus_192"] = delta[192], ["toDecommitAged_193"] = delta[193], ["decommittedStep_194"] = delta[194],
+                ["declinedBarrier_184"] = delta[184], ["declinedNoGc_185"] = delta[185], ["declinedBackground_186"] = delta[186], ["declinedNoState_187"] = delta[187], ["fallbacks_188"] = delta[188], ["committedTotal_189"] = now[189], ["committedFree_190"] = now[190], ["committedDecommit_191"] = now[191], ["toDecommitSurplus_192"] = delta[192], ["toDecommitAged_193"] = delta[193], ["decommittedStep_194"] = delta[194], ["distFree_196"] = delta[196], ["distBudgetGens_197"] = delta[197], ["distBudgetFlow_198"] = delta[198], ["distSurplus_199"] = delta[199],
             },
             // GCArenaFlowTiming=1: calls and nanoseconds per call of the flow entry points.
             ["flowTiming"] = now[148] == 0 ? null : new Dictionary<string, object?>
