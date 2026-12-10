@@ -127,6 +127,11 @@ for _n in (256, 4096):
 # Card census (GCArenaCardCensus, diagnostic; run with --roots on a runtime that has it).
 FLOW_CONFIGS["FW4c"] = ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCArenaCardCensus="1"), FLOW_EPS, [64], {"isServerGC": False, "concurrent": False})
 FLOW_CONFIGS["FW5c"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCArenaCardCensus="1"), FLOW_EPS, [64], {"isServerGC": True, "concurrent": False})
+# Isolation: the -flow endpoints (flow middleware) with flows off; server GC flows with free
+# regions kept committed (GCRetainVM).
+FLOW_CONFIGS["FW3f"] = ("arena", WKS, FLOW_EPS, [64, 256], {"isServerGC": False, "concurrent": False})
+FLOW_CONFIGS["FW6f"] = ("arena", SVR, FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False})
+FLOW_CONFIGS["FW5v"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCRetainVM="1"), FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False})
 FLOW_CONFIGS["FW5q"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCArenaQuantum="0x2000"), FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False})
 FLOW_DEFAULT = "FW1,FW2,FW3,FW4"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]

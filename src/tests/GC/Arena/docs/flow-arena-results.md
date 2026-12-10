@@ -297,3 +297,125 @@ of the ASP.NET cases, so this costs nothing there). The case passes with the car
 | 5 | the counting oracle folds a rescued region with nothing marked, and the plan phase frees it anyway | **confirmed**, and the card was missing too | `--violate old-nobarrier` (a store without the write barrier into an older array, no forced release): old build counts the miss, then segfaults (Release, W and SV) or asserts in Checked (W: `RawGetMethodTable()` in `SetMarked`; SV on `bc96afca88e`: the `sort_mark_list` range assert, defect 2) | counting mode marks every object of a rescued region and what it reaches (`arena_flow_keep_rescued`; mark list off for that GC, survival recounted from the mark bits), and sets the slot's card; FOLDED, exit 100, W and SV, Release and Checked |
 | 6 / D4 | cost with flows off before tier 1 or without PGO | **confirmed** (see below) | | not changed |
 | D3 | card scan misses collectible loaders | **confirmed** | above | above |
+
+### Stage B results: ASP.NET under server GC (`run_matrix.py --flow`, 10 s warm-up, 20 s, 3 reps, median; 8 heaps, DATAS)
+
+`artifacts/arena/aspnet-heavy/f6-stageB/results.md` in the worker checkout has min–max. FW2 stock
+server GC (background GC on), FW7 stock with background GC off, FW6 this runtime with the switches
+off, FW5 flows (U X S + `GCArenaFlow`, `-flow` endpoints). Runtime: `7241d5fbc6f` (the stage B fixes
+since change no pacing).
+
+| endpoint | in flight | config | req/s | p50 ms | p99 ms | pause % | gen0/gen1/gen2 | peak RSS MB | CPU µs/req | reclaimed whole | walk thread-ms / pause ms |
+|---|--:|---|--:|--:|--:|--:|---|--:|--:|--:|--:|
+| heavy-work | 64 | FW2 | 7,564 | 8.12 | 15.89 | 20.4 | 24/790/0 | 207 | 391 | | |
+| | | FW7 | 7,463 | 8.15 | 16.45 | 22.9 | 41/769/0 | 210 | 381 | | |
+| | | FW6 | 7,345 | 8.21 | 16.39 | 23.0 | 34/757/0 | 208 | 384 | | |
+| | | FW5 | 4,310 | 12.35 | 32.62 | 20.9 | 585/18/3 | 3,034 | 774 | 97.4% | 1,502 / 4,186 |
+| heavy-work | 256 | FW2 | 10,950 | 23.34 | 45.28 | 53.4 | 1/835/60 | 366 | 576 | | |
+| | | FW7 | 11,522 | 22.43 | 44.00 | 53.4 | 0/804/42 | 336 | 531 | | |
+| | | FW6 | 11,811 | 22.20 | 39.57 | 52.8 | 0/836/37 | 328 | 545 | | |
+| | | FW5 | 5,116 | 41.40 | 198.98 | 28.2 | 376/39/1 | 2,903 | 741 | 99.0% | 3,425 / 5,653 |
+| work | 64 | FW2 | 15,670 | 3.84 | 6.97 | 1.9 | 172/113/0 | 176 | 107 | | |
+| | | FW7 | 15,824 | 3.93 | 6.59 | 1.9 | 185/116/0 | 171 | 102 | | |
+| | | FW6 | 15,070 | 4.36 | 8.06 | 1.7 | 157/116/0 | 167 | 104 | | |
+| | | FW5 | 9,142 | 5.02 | 20.62 | 15.6 | 165/2/7 | 427 | 279 | 99.6% | 35 / 3,135 |
+| work | 256 | FW2 | 48,510 | 5.12 | 10.24 | 3.0 | 38/190/1 | 203 | 94 | | |
+| | | FW7 | 46,717 | 5.29 | 10.68 | 2.5 | 110/131/0 | 208 | 95 | | |
+| | | FW6 | 48,449 | 5.12 | 10.38 | 2.8 | 63/189/1 | 204 | 94 | | |
+| | | FW5 | 10,565 | 18.30 | 173.56 | 20.3 | 185/19/1 | 480 | 274 | 99.7% | 148 / 4,059 |
+
+**Server GC flows are much worse than workstation flows**, in every cell: throughput −41% and
+−57% (`/heavy-work`), −39% and −78% (`/work`) against the same runtime with the switches off, CPU
+per request 2 to 2.9 times, and peak RSS about 3 GB on `/heavy-work` while the GC's own peak
+committed bytes stay at 167 MB (FW5 `/heavy-work` 64; FW6: 207 RSS, 193 committed). The resident
+memory the GC no longer counts as committed is the first thing to explain (below). The switches-off
+runtime matches stock server GC (FW6 against FW7: −1.6% to +3.7%).
+
+**(a) The walk's share of the pause (server GC).** Counter 93 is thread time summed over the
+heaps' GC threads, so against the wall pause it is an upper bound: `/heavy-work` 36% at 64 and
+61% at 256, `/work` 1.1% and 3.6%. (The walk times include the per-object card check that counter
+99 adds.)
+
+### Pacing (workstation and server GC, `--reps 1`, `GCArenaFlowPendingRegions=0x2000`)
+
+| endpoint | in flight | budget | W req/s | W gen0/gen1 | W pause % | W RSS MB | S req/s | S pause % | S RSS MB |
+|---|--:|--:|--:|---|--:|--:|--:|--:|--:|
+| heavy-work | 64 | 16 MB floor (FW4/FW5) | 6,327 | 1,091/0 | 22.4 | 195 | 4,310 | 20.9 | 3,034 |
+| | | 32 MB | 6,832 | 600/0 | 14.2 | 250 | 4,522 | 23.3 | 3,035 |
+| | | 64 MB | 7,185 | 316/0 | 10.3 | 293 | 4,827 | 24.7 | 2,998 |
+| | | 96 MB | 7,300 | 214/0 | 8.4 | 360 | 4,945 | 25.0 | 2,996 |
+| | | 128 MB | **7,372** | 162/0 | 7.7 | 338 | 5,041 | 21.5 | 2,970 |
+| | | switches off (FW3 / FW6) | 6,630 | 3/199 | 16.5 | 355 | 7,345 | 23.0 | 208 |
+| heavy-work | 256 | 16 MB floor | 12,541 | 518/273 | 42.8 | 356 | 5,116 | 28.2 | 2,903 |
+| | | 32 MB | 10,641 | 553/384 | 52.7 | 308 | 5,003 | 28.6 | 2,930 |
+| | | 64 MB | 14,130 | 416/206 | 38.7 | 448 | 5,629 | 29.5 | 2,983 |
+| | | 96 MB | 16,119 | 348/125 | 31.1 | 601 | 5,671 | 29.4 | 2,995 |
+| | | 128 MB | **18,110** | 262/137 | 26.0 | 604 | 5,997 | 27.8 | 2,880 |
+| | | switches off | 14,179 | 0/214 | 44.4 | 394 | 11,811 | 52.8 | 328 |
+
+Workstation: the review's account holds. With a budget near what stock gen0 uses, flows pass the
+switches-off runtime on `/heavy-work` (+11% at 64, +28% at 256, p99 19.3 against 35.6 ms and 31.4
+against 59.0) at the cost of more RSS at 256 (604 against 394 MB). The fixed 16 MB floor was the
+cause of the GC count. Server GC: the budget moves throughput by 15% at most and RSS not at all;
+pacing is not the server GC problem.
+
+`/work`, retired regions per GC (`GCArenaFlowPendingRegions`; default 1,024):
+
+| in flight | regions | W req/s | W gen0/gen1 | W pause % | W pause ms per GC | W RSS MB | W CPU µs/req | S req/s | S RSS MB |
+|--:|--:|--:|---|--:|--:|--:|--:|--:|--:|
+| 64 | 256 | 13,024 | 1,014/0 | 14.5 | 2.9 | 187 | 174 | 8,048 | 757 |
+| | 1,024 (FW4/FW5) | 13,885 | 271/0 | 8.3 | 6.3 (FW4v) | 334 | 160 | 9,142 | 427 |
+| | 4,096 | 14,798 | 113/0 | 5.9 | 10.4 | 307 | 147 | 9,289 | 412 |
+| | switches off | 15,820 | 247/217 | 2.8 | | 172 | 102 | 15,070 | 167 |
+| 256 | 256 | 25,369 | 1,204/768 | 36.4 | 3.7 | 230 | 151 | 7,475 | 630 |
+| | 1,024 | 34,832 | 449/229 | 18.5 | 5.5 (FW4v) | 607 | 129 | 10,565 | 480 |
+| | 4,096 | 37,165 | 225/57 | 13.1 | 9.3 | 553 | 127 | 11,466 | 437 |
+| | switches off | 44,812 | 39/428 | 8.2 | | 214 | 95 | 48,449 | 204 |
+
+Pause per GC grows with the regions released per GC, but by about 1.5 µs per region ((9.3 − 3.7)
+ms / 3,840 regions at 256): at 1,024 regions that is 1.5 ms of a 5.5 ms GC. Fewer GCs pay more than
+cheaper GCs here. RSS at 256 regions is lower (187 against 334 MB at 64), as the RSS-per-region
+reading predicts, but throughput drops.
+
+### (b) Where the CPU per request goes (workstation `/work`, 64 in flight)
+
+FW4 160 µs per request against 102 with the switches off: +58 µs.
+
+| part | evidence | µs/req |
+|---|---|--:|
+| first touch of each flow's block (32 KB quantum against 8 KB) | FW4q 152 | about 8 |
+| decommit and recommit of free regions | FW4v (`GCRetainVM=1`) 159 | about 1 |
+| GCs: pause | 8.3% of 20 s over 277,700 requests; 4,096 regions per GC: 147 µs | about 6 (13 with the GC count) |
+| the walk | counter 93 | 0.1 |
+| attach and detach | 4 to 8 per request at about 27 ns | 0.2 |
+| not explained | | about 35 to 40 |
+
+The first review's account (region release and per-flow acquisition) explains part of the pause
+but not the CPU; first touch and decommit are small. What is left is per-flow work outside the GC:
+`ArenaFlowScope.Begin`/`Dispose` (two QCalls, the global flow lock taken five to six times per
+flow, a fresh region from the free list per flow), and the flow middleware itself (one more
+async state machine, a `TaskCompletionSource` and the finalizable scope object per request), which
+the switches-off rows do not run. `perf` is not installed here; the isolating runs are below.
+
+### (c) Card census (`GCArenaCardCensus=1`, `/heavy-work-flow` and `/work-flow`, 64 in flight)
+
+| run | walked regions with a card | slots under set cards | slots whose child is condemned: carded / uncarded | walked KB per region | carded-object KB per carded region |
+|---|---|--:|--:|--:|--:|
+| W `/heavy-work-flow` | 41,344 of 41,344 | 3,528,146 | 207,394 / **0** | 139 | 2.2 |
+| W `/work-flow` | 7,529 of 7,529 | 1,431,499 | 46,970 / **0** | 5.3 | 5.4 |
+| S `/heavy-work-flow` | 24,707 of 26,395 | 1,534,861 | 123,503 / **0** | 140 | 2.2 |
+| S `/work-flow` | 5,322 of 5,395 | 1,004,775 | 33,024 / **0** | 5.3 | 5.4 |
+
+(The last two columns are from the stage B FW4/FW5 rows.) No slot that needed a card lacked one: the
+card requirement held on every walked slot. **Which stores set the cards:** in every run one pair
+appears once per region: an async state machine box in the arena referring to the flow's
+`ExecutionContext`, which `ArenaFlowScope.Begin` allocates in gen0 before the thread attaches
+(41,215 slots for 41,344 regions on W `/heavy-work-flow`). Where the table filled inside the window
+(S `/work-flow`) the flow middleware's box also refers to its `TaskCompletionSource` and to the
+`ArenaFlowScope` object (finalizable, so diverted to gen0), each once per region. Both reviews'
+accounts are right; the `ExecutionContext` is the one in every region. (The table has 8 entries and
+filled during warm-up on the other runs: their later pairs are counted only in the overflow
+counter.)
+
+On `/heavy-work` a scan that starts at carded objects would visit 2.2 KB of a 139 KB region (1.6%);
+on `/work` the region holds 5.3 KB and the carded objects 5.4 KB (everything; the region is tiny).
