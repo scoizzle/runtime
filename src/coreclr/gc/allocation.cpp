@@ -10411,15 +10411,61 @@ size_t gc_heap::arena_flow_pending_budget()
 #ifdef MULTIPLE_HEAPS
     for (int i = 0; i < n_heaps; i++)
     {
-        budget += dd_desired_allocation (g_heaps[i]->dynamic_data_of (0));
+        gc_heap* hp = g_heaps[i];
+        budget += max (hp->arena_flow_gen0_rule_budget, (size_t)dd_desired_allocation (hp->dynamic_data_of (0)));
     }
 #else
-    budget = dd_desired_allocation (dynamic_data_of (0));
+    budget = max (arena_flow_gen0_rule_budget, (size_t)dd_desired_allocation (dynamic_data_of (0)));
 #endif //MULTIPLE_HEAPS
+    // The gen0 budget is computed as without flows (the GC counts retired
+    // flow bytes as gen0 allocation and bytes left in place as gen0 survival,
+    // arena_flow_on_gc_start), so the stock rule's result (taken before
+    // DATAS bounds it by the gen2 size, which flows keep small) is what gen0
+    // would use here; at least twice the bytes left in place at the last GC
+    // (the walk then costs under about half a byte per byte reclaimed). Capped: by
+    // the gen0 minimum when memory load is high, and by a quarter of the room
+    // left under the heap hard limit.
     budget = max (budget, 2 * arena_flow_last_in_place);
-    // About what gen0 holds between GCs on the same requests without flows
-    // (14 MB measured on the heavy awaiting endpoint, workstation GC).
-    return max (budget, (size_t)(16 * 1024 * 1024));
+    size_t floor = 0;
+#ifdef MULTIPLE_HEAPS
+    for (int i = 0; i < n_heaps; i++)
+    {
+        floor += dd_min_size (g_heaps[i]->dynamic_data_of (0));
+    }
+#else
+    floor = dd_min_size (dynamic_data_of (0));
+#endif //MULTIPLE_HEAPS
+    if (settings.entry_memory_load >= high_memory_load_th)
+    {
+        budget = floor;
+    }
+    if (heap_hard_limit != 0)
+    {
+        size_t committed = current_total_committed;
+        size_t room = (heap_hard_limit > committed) ? (heap_hard_limit - committed) : 0;
+        budget = min (budget, room / 4);
+    }
+    return max (budget, floor);
+}
+
+gc_heap* gc_heap::arena_heap_of_region (heap_segment* region)
+{
+#ifdef MULTIPLE_HEAPS
+    gc_heap* hp = heap_segment_heap (region);
+    return (hp != nullptr) ? hp : g_heaps[0];
+#else
+    UNREFERENCED_PARAMETER (region);
+    return pGenGCHeap;
+#endif //MULTIPLE_HEAPS
+}
+
+// Retired regions that start a GC: the configured count, raised so that the
+// byte budget decides for flows of at least a quantum (a small flow still
+// takes a whole region, so many small flows are paced by their regions).
+int64_t gc_heap::arena_flow_pending_regions_trigger (size_t budget)
+{
+    size_t quantum = max (arena_quantum, (size_t)(32 * 1024));
+    return max (arena_flow_pending_regions_budget, (int64_t)(budget / quantum));
 }
 
 // After a close, in cooperative mode, holding no lock: starts a gen0 GC when
@@ -10431,8 +10477,9 @@ void gc_heap::arena_flow_pace_pending()
         return;
     }
     size_t budget = arena_flow_pending_budget();
+    int64_t regions_trigger = arena_flow_pending_regions_trigger (budget);
     if ((VolatileLoadWithoutBarrier (&arena_pending_bytes) < (int64_t)budget) &&
-        (VolatileLoadWithoutBarrier (&arena_pending_regions) < arena_flow_pending_regions_budget))
+        (VolatileLoadWithoutBarrier (&arena_pending_regions) < regions_trigger))
     {
         return;
     }
@@ -10445,7 +10492,7 @@ void gc_heap::arena_flow_pace_pending()
 #else
     enter_spin_lock_msl (&more_space_lock_soh);
     if (((VolatileLoadWithoutBarrier (&arena_pending_bytes) >= (int64_t)budget) ||
-         (VolatileLoadWithoutBarrier (&arena_pending_regions) >= arena_flow_pending_regions_budget)) && arena_trigger_gen0())
+         (VolatileLoadWithoutBarrier (&arena_pending_regions) >= regions_trigger)) && arena_trigger_gen0())
     {
         arena_count (arena_cnt_flow_gcs_budget, 1);
     }
@@ -10713,6 +10760,19 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
 #endif //MULTIPLE_HEAPS
         hp->arena_flow_regions_demand = hp->arena_flow_regions_taken;
         hp->arena_flow_regions_taken = 0;
+        hp->arena_flow_gen0_begin_extra = 0;
+        hp->arena_flow_gen0_survived_extra = 0;
+    }
+    // What gen0 would have held without flows (arena_flow_pending_budget):
+    // the bytes of arenas retired since the last GC were allocated, and the
+    // bytes of open flows left in place survive, on the heap of their regions.
+    for (arena_retired* r = arena_pending_list; r != nullptr; r = r->next)
+    {
+        for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
+        {
+            arena_heap_of_region (region)->arena_flow_gen0_begin_extra +=
+                heap_segment_allocated (region) - heap_segment_mem (region);
+        }
     }
 
     // Retired arenas: condemned as gen0 for this GC's marking.
@@ -10805,7 +10865,11 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
             in_place_p = true;
             for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
             {
-                in_place += heap_segment_allocated (region) - heap_segment_mem (region);
+                size_t bytes = heap_segment_allocated (region) - heap_segment_mem (region);
+                in_place += bytes;
+                gc_heap* hp = arena_heap_of_region (region);
+                hp->arena_flow_gen0_begin_extra += bytes;
+                hp->arena_flow_gen0_survived_extra += bytes;
             }
         }
     }

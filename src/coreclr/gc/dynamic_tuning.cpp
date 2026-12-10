@@ -2097,6 +2097,14 @@ void gc_heap::compute_new_dynamic_data (int gen_number)
     gc_history_per_heap* current_gc_data_per_heap = get_gc_data_per_heap();
 
     size_t out = dd_survived_size (dd);
+#ifdef ARENA_SCOPES
+    // Flow bytes left in place survive this GC as they would have in gen0
+    // (arena_flow_on_gc_start): the gen0 budget follows the stock rule.
+    if (gen_number == 0)
+    {
+        out += arena_flow_gen0_survived_extra;
+    }
+#endif //ARENA_SCOPES
 
     gc_generation_data* gen_data = &(current_gc_data_per_heap->gen_data[gen_number]);
     gen_data->size_after = total_gen_size;
@@ -2159,6 +2167,15 @@ void gc_heap::compute_new_dynamic_data (int gen_number)
         {
             dd_desired_allocation (dd) = desired_new_allocation (dd, out, gen_number, 0);
         }
+#ifdef ARENA_SCOPES
+        if (gen_number == 0)
+        {
+            // The stock rule's gen0 budget for this heap, before server GC
+            // combines the heaps' budgets and DATAS bounds them by the gen2
+            // size (arena_flow_pending_budget).
+            arena_flow_gen0_rule_budget = dd_desired_allocation (dd);
+        }
+#endif //ARENA_SCOPES
         dd_gc_new_allocation (dd) = dd_desired_allocation (dd);
 
 #ifdef USE_REGIONS

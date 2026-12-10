@@ -2861,6 +2861,12 @@ void gc_heap::mark_phase (int condemned_gen_number)
 #else
                                    get_generation_start_size (gen_idx);
 #endif //USE_REGIONS
+#ifdef ARENA_SCOPES
+        if (gen_idx == 0)
+        {
+            dd_begin_data_size (dd) += arena_flow_gen0_begin_extra;
+        }
+#endif //ARENA_SCOPES
         dprintf (2, ("begin data size for gen%d is %zd", gen_idx, dd_begin_data_size (dd)));
         dd_survived_size (dd) = 0;
         dd_pinned_survived_size (dd) = 0;

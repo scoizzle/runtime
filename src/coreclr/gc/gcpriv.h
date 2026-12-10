@@ -3000,6 +3000,8 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_flow_fold_region_after_mark (heap_segment* region, size_t survived);
     PER_HEAP_ISOLATED_METHOD void arena_flow_release_region (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD void arena_flow_verify_release ();
+    PER_HEAP_ISOLATED_METHOD int64_t arena_flow_pending_regions_trigger (size_t budget);
+    PER_HEAP_ISOLATED_METHOD gc_heap* arena_heap_of_region (heap_segment* region);
     PER_HEAP_METHOD void arena_flow_keep_rescued ();
     PER_HEAP_ISOLATED_METHOD size_t arena_flow_marked_bytes (heap_segment* region, int align_const);
     PER_HEAP_METHOD void arena_card_census_object (uint8_t* o, size_t s);
@@ -3213,6 +3215,12 @@ private:
     // and the count of the interval before (the free-region budget's share).
     PER_HEAP_FIELD_MAINTAINED size_t arena_flow_regions_taken;
     PER_HEAP_FIELD_MAINTAINED size_t arena_flow_regions_demand;
+    // This GC: flow bytes retired since the last GC and left in place (gen0
+    // begin size), and left in place (gen0 survival), by region heap.
+    PER_HEAP_FIELD_SINGLE_GC size_t arena_flow_gen0_begin_extra;
+    PER_HEAP_FIELD_SINGLE_GC size_t arena_flow_gen0_survived_extra;
+    // The stock rule's gen0 budget at the last GC (compute_new_dynamic_data).
+    PER_HEAP_FIELD_MAINTAINED size_t arena_flow_gen0_rule_budget;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED uint32_t arena_flow_free_count;
     // Open flows (and closed ones still attached), linked through next/prev.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_flow* arena_flow_list;

@@ -1179,6 +1179,9 @@ uint8_t*    gc_heap::max_overflow_address = 0;
 #ifdef ARENA_SCOPES
 size_t      gc_heap::arena_flow_regions_taken = 0;
 size_t      gc_heap::arena_flow_regions_demand = 0;
+size_t      gc_heap::arena_flow_gen0_begin_extra = 0;
+size_t      gc_heap::arena_flow_gen0_survived_extra = 0;
+size_t      gc_heap::arena_flow_gen0_rule_budget = 0;
 #endif //ARENA_SCOPES
 
 #ifndef USE_REGIONS
@@ -3451,6 +3454,9 @@ gc_heap::init_gc_heap (int h_number)
 #ifdef ARENA_SCOPES
     arena_flow_regions_taken = 0;
     arena_flow_regions_demand = 0;
+    arena_flow_gen0_begin_extra = 0;
+    arena_flow_gen0_survived_extra = 0;
+    arena_flow_gen0_rule_budget = 0;
 #endif //ARENA_SCOPES
 
     gen0_bricks_cleared = FALSE;
