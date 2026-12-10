@@ -735,3 +735,47 @@ Checked server GC oracle-2 run, which asserted in `Object::ValidateInner` (`obje
 not reproduced in 3 runs of that case and 11 further full runs (9 under lldb). Open. Forced
 violations: oracle mode 2 counts and folds (exit 100), poison aborts with `ARENA USE AFTER RESET`,
 `old-nobarrier` FOLDED, on both GC modes.
+
+## Shared regions: the rules the code follows (review corrections 1 to 4)
+
+These replace the proposal above where they differ.
+
+- **R0. What the safety rests on.** A shared region is sealed at every GC start, after every
+  context and travelling block was retired (`fix_allocation_contexts`, `arena_flow_fix_blocks`), and
+  a flow never hands out a block from a sealed region (blocks come only from the heap's current
+  shared region). So no thread allocates in a region once it is sealed, and condemning a sealed
+  region is the same act as condemning a retired private region: what is reachable is marked
+  (roots, cards of older referrers, the walk of every arena in place), nothing marked means nothing
+  reachable. Membership decides only *when* a sealed region is condemned (after the flows that
+  used it closed, so that it is released whole rather than folded), not whether condemning it is
+  safe.
+- **R1 (correction 1). A shared region in place is seen by everything that sees an open flow's
+  region:** `in_place_p` and so `arena_cards_p` and `arena_left_in_place_p` (handle rejuvenation,
+  `GcDemote`), `arena_extend_gc_range`, `arena_walk_objects` and the card scan (each heap walks its
+  own list), `arena_rehome` (the list of a removed heap moves to the surviving heap), the oracle's
+  walk of arenas in place (`arena_flow_verify_release`), the pacing's bytes in place, and the
+  synchronous fast path's exclusion (R5).
+- **R2 (correction 2). Membership is one entry per (flow, region)**, added at hand-out under the
+  heap's `more_space_lock_soh` and then the flow lock, in the flow's own list (at most 4; a flow
+  whose list is full, or which reached `GCArenaFlowSharedLimit` bytes in shared blocks, takes
+  private regions from then on). **There is no shared counter**: at GC start, with the EE suspended,
+  the GC marks every region listed by an open flow as in use, so no two threads ever update a count
+  and there is no lost update. A closed flow's entries stop counting when it closes; the size-cap
+  retire concerns private regions only and leaves the list alone.
+- **R3. Sealing and the bound** (as stated earlier): every GC start seals the current shared region
+  of every heap; a sealed region not in use joins the deciding list of that GC; one still in use
+  after `GCArenaFlowParkGCs` GCs is folded, **attached flows included** (nobody allocates in it, R0),
+  and dropped from every flow's list. Every shared region is decided or folded within
+  `GCArenaFlowParkGCs` + 1 GCs of its creation. A full GC folds every shared region.
+- **R4 (correction 3). A fold updates every flow that lists the region** (the GC scans all flows'
+  lists with the EE suspended); since a flow's tail and travelling block are never in a sealed
+  region's future (R0: hand-out only from the current region, travelling blocks retired at GC
+  start), no slow path can hand out from a folded region. Trimming a block in a shared region never
+  gives space back to the region (another flow may be handing out from it under the heap lock): the
+  unused tail becomes a free object.
+- **R5. The synchronous fast path** requires an empty shared list (checked again under the flow
+  lock).
+- **R6 (the check the review asked for).** When a sealed shared region is condemned, the GC checks
+  that no allocation context and no travelling block points into it and that no open flow lists it;
+  Checked asserts, Release folds the region instead of condemning it and counts it (counter 103), so
+  a wrong membership costs speed, not memory safety.
