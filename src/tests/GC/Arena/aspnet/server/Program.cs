@@ -498,7 +498,7 @@ static class ArenaApi
     public static Func<bool> Enter = static () => false;
     public static Action Exit = static () => { };
     public static Func<int, long> Counter = static _ => 0;
-    public const int CounterCount = 154; // arena_cnt_total in src/coreclr/gc/gcpriv.h
+    public const int CounterCount = 184; // arena_cnt_total in src/coreclr/gc/gcpriv.h
 
     public static void Bind()
     {
@@ -1097,6 +1097,20 @@ static class Instr
                 ["switch"] = Timing(delta, 140, now[148]), ["newRegion"] = Timing(delta, 142, now[148]),
                 ["releaseRegion"] = Timing(delta, 144, now[148]), ["retire"] = Timing(delta, 146, now[148]),
             },
+            // GCArenaFlowTiming=1: lock waits and the decision's single-threaded sections;
+            // GCArenaFlowFoldDiag=2: what keeps folded retired regions.
+            ["flowLocks"] = now[148] == 0 ? null : new Dictionary<string, object?>
+            {
+                ["mslFlowRefillWaits"] = delta[154],
+                ["mslFlowRefillWaitNsPerWait"] = delta[154] > 0 ? delta[155] * 1e9 / now[148] / delta[154] : null,
+                ["mslFlowRefillWaitMsTotal"] = delta[155] * 1e3 / now[148],
+                ["globalLockAcquired"] = delta[156], ["globalLockContended"] = delta[157],
+                ["flowLockAcquired"] = delta[158], ["flowLockContended"] = delta[159],
+                ["captureSurvived"] = Timing(delta, 160, now[148]), ["decidePending"] = Timing(delta, 162, now[148]),
+            },
+            ["foldKeptBy"] = Enumerable.Range(0, 8).Where(i => now[164 + 2 * i] != 0)
+                .Select(i => (object)new Dictionary<string, object?> { ["type"] = TypeName(now[164 + 2 * i]), ["regions"] = delta[165 + 2 * i] })
+                .Append(new Dictionary<string, object?> { ["type"] = "(other)", ["regions"] = delta[180] }).ToList(),
             // GCArenaCardCensus=1 (the mark-phase walk of arenas left in place): slots under a set
             // card, slots whose child is condemned under a set card and under a clear card, and the
             // referrer -> child type pairs of the slots that need a card (method tables resolved).

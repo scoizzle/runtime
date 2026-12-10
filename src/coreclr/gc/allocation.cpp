@@ -3955,7 +3955,19 @@ allocation_state gc_heap::try_allocate_more_space (alloc_context* acontext, size
     int64_t msl_acquire_start = minipal_hires_ticks();
 #endif //SYNCHRONIZATION_STATS
 
+#ifdef ARENA_SCOPES
+    // GCArenaFlowTiming: the wait for this heap's lock on a flow block refill.
+    bool flow_refill_p = arena_flow_timing_p && !loh_p && (arena_of (acontext) != nullptr) && (arena_of (acontext)->flow != nullptr);
+    int64_t flow_msl_start = flow_refill_p ? minipal_hires_ticks() : 0;
+#endif //ARENA_SCOPES
     msl_status = enter_spin_lock_msl (msl);
+#ifdef ARENA_SCOPES
+    if (flow_refill_p)
+    {
+        arena_count (arena_cnt_msl_flow_waits, 1);
+        arena_count ((arena_counter_id)(arena_cnt_msl_flow_waits + 1), minipal_hires_ticks() - flow_msl_start);
+    }
+#endif //ARENA_SCOPES
     check_msl_status ("TAMS", size);
     //if (msl_status == msl_retry_different_heap) return a_state_retry_allocate;
     add_saved_spinlock_info (loh_p, me_acquire, mt_try_alloc, msl_status);
@@ -5968,7 +5980,10 @@ void gc_heap::arena_initialize()
     arena_pending_regions = 0;
 #ifdef _DEBUG
     arena_flow_force_release_p = arena_flow_enabled_p && GCConfig::GetGCArenaFlowForceRelease();
+#endif //_DEBUG
     arena_flow_fold_diag_p = (GCConfig::GetGCArenaFlowFoldDiag() != 0);
+#ifdef _DEBUG
+    arena_flow_fold_diag_print_p = (GCConfig::GetGCArenaFlowFoldDiag() == 1);
     int64_t shared_hook = GCConfig::GetGCArenaSharedHook();
     arena_shared_hook = (shared_hook > 0) ? (uint32_t)shared_hook : 0;
     int64_t stack_limit = GCConfig::GetGCArenaMarkStackLimit();
@@ -9753,7 +9768,7 @@ static const uint32_t arena_flow_min_free = 1024;
 // Spin locks held only in cooperative mode for a bounded time, never across
 // anything that waits or can start a GC (see arena_enter_quarantine_lock): a
 // suspension waits for every holder and spinner, so a GC never finds one held.
-static void arena_spin_acquire (volatile int32_t* word)
+static uint32_t arena_spin_acquire (volatile int32_t* word)
 {
     uint32_t spins = 0;
     while (Interlocked::CompareExchange (word, (int32_t)1, (int32_t)0) != 0)
@@ -9767,6 +9782,7 @@ static void arena_spin_acquire (volatile int32_t* word)
             YieldProcessor();
         }
     }
+    return spins;
 }
 
 static void arena_spin_release (volatile int32_t* word)
@@ -9777,7 +9793,15 @@ static void arena_spin_release (volatile int32_t* word)
 
 void gc_heap::arena_flow_lock (arena_flow* flow)
 {
-    arena_spin_acquire (&flow->lock);
+    uint32_t spins = arena_spin_acquire (&flow->lock);
+    if (arena_flow_timing_p)
+    {
+        arena_count (arena_cnt_lock_flow_acquired, 1);
+        if (spins != 0)
+        {
+            arena_count (arena_cnt_lock_flow_contended, 1);
+        }
+    }
 }
 
 void gc_heap::arena_flow_unlock (arena_flow* flow)
@@ -9787,7 +9811,15 @@ void gc_heap::arena_flow_unlock (arena_flow* flow)
 
 void gc_heap::arena_flow_global_lock()
 {
-    arena_spin_acquire ((volatile int32_t*)&arena_flow_global_lock_word);
+    uint32_t spins = arena_spin_acquire ((volatile int32_t*)&arena_flow_global_lock_word);
+    if (arena_flow_timing_p)
+    {
+        arena_count (arena_cnt_lock_global_acquired, 1);
+        if (spins != 0)
+        {
+            arena_count (arena_cnt_lock_global_contended, 1);
+        }
+    }
 }
 
 void gc_heap::arena_flow_global_unlock()
@@ -11511,6 +11543,7 @@ size_t gc_heap::arena_flow_region_survived (heap_segment* region)
 // had marked.
 void gc_heap::arena_flow_capture_survived()
 {
+    arena_flow_timer timer (arena_cnt_timing_capture);
     if (!arena_pending_condemned_p)
     {
         return;
@@ -11570,6 +11603,7 @@ void gc_heap::arena_flow_release_region (heap_segment* region)
 // checked the slow way first (arena_flow_verify_release).
 void gc_heap::arena_flow_decide_pending()
 {
+    arena_flow_timer timer (arena_cnt_timing_decide);
     if (!arena_pending_condemned_p)
     {
         return;
@@ -11631,9 +11665,21 @@ void gc_heap::arena_flow_decide_pending()
                 {
                     arena_count (arena_cnt_flow_hybrid_folded, 1);
                 }
-#ifdef _DEBUG
-                // GCArenaFlowFoldDiag (Checked only): what keeps a retired region.
+                // GCArenaFlowFoldDiag: what keeps a retired region (the method
+                // table of its first marked object, tallied in counters 164-180).
                 if (arena_flow_fold_diag_p)
+                {
+                    for (uint8_t* o = heap_segment_mem (region); o < heap_segment_allocated (region); o += Align (size (o)))
+                    {
+                        if (marked (o))
+                        {
+                            arena_fold_diag_tally ((size_t)method_table (o));
+                            break;
+                        }
+                    }
+                }
+#ifdef _DEBUG
+                if (arena_flow_fold_diag_p && (arena_flow_fold_diag_print_p))
                 {
                     int shown = 0;
                     for (uint8_t* o = heap_segment_mem (region); (o < heap_segment_allocated (region)) && (shown < 16); o += Align (size (o)))
@@ -12068,6 +12114,29 @@ void gc_heap::arena_diag_object (uint8_t* o)
     fprintf (stderr, "ARENA DIAG   GC index %zu, condemned gen %d, gc_heap::gc_started %d\n",
         (size_t)settings.gc_index, (int)settings.condemned_generation, (int)gc_started);
     fflush (stderr);
+}
+
+// GCArenaFlowFoldDiag: tally a method table in the 8-entry table at counters
+// 164-179 (pairs of method table and count), the rest in 180. Called at the
+// decision (one thread, EE suspended).
+void gc_heap::arena_fold_diag_tally (size_t mt)
+{
+    for (int i = 0; i < 8; i++)
+    {
+        int64_t* entry = &arena_counters[arena_cnt_fold_mt_first + 2 * i];
+        if (entry[0] == (int64_t)mt)
+        {
+            entry[1]++;
+            return;
+        }
+        if (entry[0] == 0)
+        {
+            entry[0] = (int64_t)mt;
+            entry[1] = 1;
+            return;
+        }
+    }
+    arena_counters[arena_cnt_fold_mt_other]++;
 }
 
 // Bytes in open arenas left in place (reporting).

@@ -1935,7 +1935,22 @@ enum arena_counter_id
     arena_cnt_flow_hybrid = 150,
     arena_cnt_flow_hybrid_folded = 151,
     arena_cnt_flow_hinted_private = 152,
-    arena_cnt_total = 154
+    // GCArenaFlowTiming: waits for a heap's more_space_lock_soh on a flow
+    // block refill (count, ticks); the global flow lock and the flow locks
+    // (acquisitions, contended acquisitions); the single-threaded sections
+    // of the decision (calls, ticks).
+    arena_cnt_msl_flow_waits = 154,
+    arena_cnt_lock_global_acquired = 156,
+    arena_cnt_lock_global_contended = 157,
+    arena_cnt_lock_flow_acquired = 158,
+    arena_cnt_lock_flow_contended = 159,
+    arena_cnt_timing_capture = 160,
+    arena_cnt_timing_decide = 162,
+    // GCArenaFlowFoldDiag: method tables of the first marked object of folded
+    // retired regions (8 pairs of method table and count), and the rest.
+    arena_cnt_fold_mt_first = 164,
+    arena_cnt_fold_mt_other = 180,
+    arena_cnt_total = 184
 };
 
 // Flow arenas (GCArenaFlow): one arena per logical operation, shared by every
@@ -3073,6 +3088,7 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_flow_set_private (arena_flow* flow);
     PER_HEAP_ISOLATED_METHOD bool arena_shared_unused_p (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD void arena_diag_object (uint8_t* o);
+    PER_HEAP_ISOLATED_METHOD void arena_fold_diag_tally (size_t mt);
     PER_HEAP_ISOLATED_METHOD gc_heap* arena_heap_of_region (heap_segment* region);
     PER_HEAP_METHOD void arena_flow_keep_rescued ();
     PER_HEAP_ISOLATED_METHOD size_t arena_flow_marked_bytes (heap_segment* region, int align_const);
@@ -3277,7 +3293,7 @@ private:
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY uint32_t arena_shared_hook;
     // GCArenaFlowFoldDiag (Checked only): print the marked objects of a
     // retired flow region that is folded.
-    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_fold_diag_p;
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_fold_diag_print_p;
 #endif //_DEBUG
     // GCArenaCardScan: ephemeral GCs find the references of arenas left in
     // place through cards (arena_card_scan) instead of the full walk.
@@ -3317,6 +3333,8 @@ private:
     PER_HEAP_ISOLATED_FIELD_MAINTAINED bool arena_retired_reserve_idle_p;
     // GCArenaCardCensus (diagnostic, see arena_card_census_object).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_card_census_p;
+    // GCArenaFlowFoldDiag (1 = also print in Checked builds).
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_fold_diag_p;
     // GCArenaFlowTiming (diagnostic, see arena_flow_timer).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_timing_p;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_card_census_lock;

@@ -937,6 +937,14 @@ With the 128 MB budget: 7,697 at 64 and 18,369 at 256.
 | S `/heavy-work`, hints withheld | all 123,159 | 83,562 | 0.679 |
 | W `/work`, either | 0 | 0 | 0 (0.002 regions taken per request) |
 
+**Cost of a misprediction, for the cost section.** With the hint withheld, a heavy flow costs 2.2
+to 2.5 GB resident on this workload (against 586 and 661 MB with the hint) and 0 to 14 percent of
+throughput against the switches-off runtime (7,053 against 6,611 req/s at 64, 11,837 against 13,735
+at 256; against the hinted flows, 7 and 39 percent). So for a workload that mixes small and heavy
+flows the hint is not optional: the caller passes it, or the runtime learns it per call site.
+Sharing leaves server GC `/heavy-work` unchanged (5,607 req/s hinted, 5,554 in stage C without
+shared regions); the server GC gap is a separate problem.
+
 In the hinted runs every heavy flow was begun private (counter 152 = flows begun) and took no
 shared block; `/work` flows took only shared blocks. Counter 103 = 0 in every run. The cost of a
 misprediction: hints withheld on `/heavy-work` gives 7,053 and 11,837 req/s with 2.2 to 2.5 GB of
