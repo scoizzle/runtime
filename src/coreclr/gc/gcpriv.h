@@ -3209,6 +3209,10 @@ private:
     PER_HEAP_ISOLATED_FIELD_MAINTAINED uint32_t arena_flow_slots_used;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_flow* arena_flow_free_list;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_flow* arena_flow_free_tail;
+    // Regions arena_flow_new_region took from this heap since the last GC,
+    // and the count of the interval before (the free-region budget's share).
+    PER_HEAP_FIELD_MAINTAINED size_t arena_flow_regions_taken;
+    PER_HEAP_FIELD_MAINTAINED size_t arena_flow_regions_demand;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED uint32_t arena_flow_free_count;
     // Open flows (and closed ones still attached), linked through next/prev.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_flow* arena_flow_list;

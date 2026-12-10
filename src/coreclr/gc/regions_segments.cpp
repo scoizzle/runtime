@@ -2102,6 +2102,31 @@ size_t gc_heap::compute_basic_region_budgets(
         }
     }
 
+#ifdef ARENA_SCOPES
+    // Flow arenas take a region per flow from the free list, outside the gen0
+    // budget (flow allocation is not charged to it), and give it back at the
+    // next GC. Without this the regions released at a GC are surplus: server
+    // GC queues them for gradual decommit (committed, not reusable) and the
+    // next flows take fresh regions from the range. The demand of the last
+    // interval is kept on the heap that had it.
+#ifdef MULTIPLE_HEAPS
+    for (int i = 0; i < n_heaps; i++)
+    {
+        gc_heap* hp = g_heaps[i];
+#else //MULTIPLE_HEAPS
+    {
+        gc_heap* hp = pGenGCHeap;
+        const int i = 0;
+#endif //MULTIPLE_HEAPS
+        // Not added to the minimum: when there are fewer free regions than
+        // the budgets ask for, distribute_free_regions takes the deficit from
+        // the part above the minimum (and loops until it has).
+        size_t flow_regions = hp->arena_flow_regions_demand;
+        heap_basic_budget_in_region_units[i] += flow_regions;
+        total_budget_in_region_units += flow_regions;
+    }
+#endif //ARENA_SCOPES
+
     return total_budget_in_region_units;
 }
 

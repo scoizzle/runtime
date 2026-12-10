@@ -1176,6 +1176,11 @@ uint8_t*    gc_heap::min_overflow_address = MAX_PTR;
 
 uint8_t*    gc_heap::max_overflow_address = 0;
 
+#ifdef ARENA_SCOPES
+size_t      gc_heap::arena_flow_regions_taken = 0;
+size_t      gc_heap::arena_flow_regions_demand = 0;
+#endif //ARENA_SCOPES
+
 #ifndef USE_REGIONS
 heap_segment* gc_heap::new_heap_segment = nullptr;
 #endif //!USE_REGIONS
@@ -3442,6 +3447,11 @@ gc_heap::init_gc_heap (int h_number)
     min_overflow_address = MAX_PTR;
 
     max_overflow_address = 0;
+
+#ifdef ARENA_SCOPES
+    arena_flow_regions_taken = 0;
+    arena_flow_regions_demand = 0;
+#endif //ARENA_SCOPES
 
     gen0_bricks_cleared = FALSE;
 

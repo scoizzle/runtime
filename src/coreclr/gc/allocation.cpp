@@ -10491,6 +10491,8 @@ heap_segment* gc_heap::arena_flow_new_region (arena_flow* flow)
     }
     flow->tail = region;
 
+    // Under more_space_lock_soh of this heap.
+    arena_flow_regions_taken++;
     arena_count (arena_cnt_regions_acquired, 1);
     return region;
 }
@@ -10699,6 +10701,20 @@ size_t gc_heap::arena_flow_fold_open (arena_flow* flow)
 // travelling blocks retired, condemned generation final).
 bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
 {
+    // Regions flows took from each heap's free list since the last GC: the
+    // free-region budget of the next interval (compute_basic_region_budgets).
+#ifdef MULTIPLE_HEAPS
+    for (int i = 0; i < n_heaps; i++)
+    {
+        gc_heap* hp = g_heaps[i];
+#else
+    {
+        gc_heap* hp = pGenGCHeap;
+#endif //MULTIPLE_HEAPS
+        hp->arena_flow_regions_demand = hp->arena_flow_regions_taken;
+        hp->arena_flow_regions_taken = 0;
+    }
+
     // Retired arenas: condemned as gen0 for this GC's marking.
     arena_pending_condemned_p = false;
     arena_deciding_list = arena_pending_list;
