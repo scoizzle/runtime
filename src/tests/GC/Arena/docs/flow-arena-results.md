@@ -532,14 +532,30 @@ it has retired. Until then it stays in place like an open flow's region (encoded
 generation list, walked as roots by the full walk or card scan, its referrers' cards kept), and the
 objects of flows that closed earlier stay in it, treated as live. When the last flow retires, the
 region joins `arena_pending_list` as a unit and the next GC condemns it like any retired region.
-A region still open for hand-out (the heap's current shared region) is first sealed: no further
-blocks.
+When it is sealed is below.
 
 **What 'nothing marked' means for it.** The same as for a private region, over the whole region: at
 the deciding GC every object of every flow that used it is condemned, so nothing marked means no
 reachable reference to any of them (the stage A argument applies unchanged, because the argument is
 about a condemned region, not about a flow). Something marked folds the whole region, including dead
 objects of other flows, which the plan phase then frees as ordinary gen0 garbage.
+
+**Sealing, and the bound on how long a closed flow's objects stay roots.** The rule:
+1. At every GC start the heap's current shared region is sealed (no further blocks), whatever its
+   fill. Contexts and travelling blocks are retired at GC start (`fix_allocation_contexts`,
+   `arena_flow_fix_blocks`), so after that no thread holds a block in a sealed region: no thread
+   ever allocates in it again. New blocks come from a new current region.
+2. A sealed region whose count is zero joins `arena_pending_list` at that GC start and is condemned
+   and decided by that GC.
+3. A sealed region whose count is still above zero after `GCArenaFlowParkGCs` GCs (default 4) is
+   folded, whether the flows that hold blocks in it are attached or parked: no thread allocates in
+   it (point 1), so folding it is safe, and each flow drops it from its list.
+
+Bound: a shared region is current for at most one GC interval; it is then sealed, and is decided
+at the first GC at which its count is zero, or folded at the park limit, so every shared region is
+decided or folded within `GCArenaFlowParkGCs` + 1 GCs of being created (5 with the default). The
+objects of a closed flow stay roots for at most that long, on a quiet server as on a busy one (a
+quiet server's GCs are what bound it in time; a server with no GCs allocates nothing).
 
 **The synchronous fast path** is not used for a flow that holds a block in a shared region: it
 resets a flow's regions at close without a GC, which needs the flow to own them. A flow that
@@ -572,10 +588,20 @@ below are card-scanned (only slots under set cards).
    retired at GC start (`fix_allocation_contexts`, `arena_flow_fix_blocks`), and blocks are handed
    out from `allocated` upward, so yes.
 2. When an object crosses the mark (its first card-scanned GC follows the full walk), the full walk
-   sets the card of every slot whose child is in a condemned generation, **or in any other arena
-   region** (open or retired: a reference into an open flow needs no card now but does once that
-   flow retires and its region is condemned), and the card of the object's start if its type is
-   collectible (what `check_class_object_demotion` does for a promoted object).
+   sets (keeps) the card of every slot whose child, **after** this GC, is in any generation younger
+   than the arena region reads (gen0 or gen1, including objects the GC in progress promotes or
+   demotes into them), **or in any other arena region** (open or retired: a reference into an open
+   flow needs no card now but does once that flow retires and its region is condemned), and the
+   card of the object's start if its type is collectible (what `check_class_object_demotion` does
+   for a promoted object). This is the stock rule, not 'condemned in this GC': a slot whose child
+   is in gen1 during a gen0 GC must keep its card, or the next gen1 GC card-scans it with the card
+   clear. *(Corrected after review: the first version said 'condemned generation', one case short.)*
+   The full walk already applies the stock rule to every slot it visits: arena regions are walked
+   with `current_gen = max_generation`, and `mark_through_cards_helper` counts a slot as a
+   cross-generation pointer when the child, after relocation, is younger than that (or, with
+   `arena_cards_p`, in an arena region); the watermark only has to turn 'counted' into 'card set'
+   for the crossing objects, which the census shows is already true (no slot with a condemned child
+   under a clear card), but which the design must guarantee rather than observe.
 3. Those cards are never cleared while their slots refer into an arena region (as `arena_cards_p`
    keeps them now; the stock clearing rule counts a reference into an arena region as younger).
 4. A store into an object below the mark goes through the write barrier (it sets the card for an
