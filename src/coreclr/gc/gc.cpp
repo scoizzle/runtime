@@ -1179,6 +1179,7 @@ uint8_t*    gc_heap::max_overflow_address = 0;
 #ifdef ARENA_SCOPES
 size_t      gc_heap::arena_flow_regions_taken = 0;
 size_t      gc_heap::arena_flow_regions_demand = 0;
+arena_shared* gc_heap::arena_shared_current = nullptr;
 size_t      gc_heap::arena_flow_gen0_begin_extra = 0;
 size_t      gc_heap::arena_flow_gen0_survived_extra = 0;
 size_t      gc_heap::arena_flow_gen0_rule_budget = 0;
@@ -1447,6 +1448,9 @@ arena_flow** gc_heap::arena_flow_table = nullptr;
 uint32_t     gc_heap::arena_flow_slots_used = 0;
 arena_flow*  gc_heap::arena_flow_free_list = nullptr;
 arena_flow*  gc_heap::arena_flow_free_tail = nullptr;
+arena_shared* gc_heap::arena_shared_list = nullptr;
+bool         gc_heap::arena_flow_shared_p = false;
+size_t       gc_heap::arena_flow_shared_limit = 0;
 uint32_t     gc_heap::arena_flow_free_count = 0;
 arena_retired* gc_heap::arena_retired_reserve = nullptr;
 bool         gc_heap::arena_retired_reserve_idle_p = false;
@@ -3455,6 +3459,7 @@ gc_heap::init_gc_heap (int h_number)
 #ifdef ARENA_SCOPES
     arena_flow_regions_taken = 0;
     arena_flow_regions_demand = 0;
+    arena_shared_current = nullptr;
     arena_flow_gen0_begin_extra = 0;
     arena_flow_gen0_survived_extra = 0;
     arena_flow_gen0_rule_budget = 0;

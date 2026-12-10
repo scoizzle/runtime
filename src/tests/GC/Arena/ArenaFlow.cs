@@ -196,6 +196,12 @@ internal static class Program
     private const int ReclaimedWhole = 73;
     private const int FoldedSurvivors = 74;
     private const int FoldedParkedGcs = 75;
+    private const int ClosedParked = 102;
+    private const int SharedCheckFolds = 103;
+    private const int SharedCondemned = 108;
+    private const int SharedFolded = 109;
+    private const int SharedRegions = 110;
+    private const int SharedBlocks = 111;
     private const int FoldedParkedCap = 76;
     private const int FoldedFullGc = 77;
     private const int FoldedSizeCap = 78;
@@ -212,7 +218,7 @@ internal static class Program
     private const int VerifyChecks = 97;
     private const int FlowEnabledId = -6;
 
-    private static readonly int[] s_reportIds = { 4, 5, 53, 100, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98 };
+    private static readonly int[] s_reportIds = { 4, 5, 53, 100, 102, 103, 108, 109, 110, 111, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98 };
 
     private static bool s_enabled;
     private static bool s_countMode;
@@ -822,6 +828,44 @@ internal static class Program
         return weak;
     }
 
+    // --- shared regions -------------------------------------------------------
+
+    private static readonly Payload[] s_sharedOld = new Payload[1];
+
+    // Shared regions in place now: created, minus condemned, minus folded.
+    private static long SharedInPlace() => C(SharedRegions) - C(SharedCondemned) - C(SharedFolded);
+
+    private static async Task<Payload> SharedWorker(long id, int hops)
+    {
+        using (Begin())
+        {
+            Payload p = Payload.Make(id, 4);
+            for (int h = 0; h < hops; h++)
+            {
+                await Task.Yield();
+                p = new Payload { Id = p.Id, Data = p.Data, Text = p.Text, Next = p.Next, Back = p.Back, Extra = Payload.Make(id + 1, 2) };
+            }
+            return p;
+        }
+    }
+
+    private static object s_leaked;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void LeakFlow()
+    {
+        // Begun and never disposed; the context that carries it is dropped when
+        // the thread ends.
+        var t = new Thread(() =>
+        {
+            IDisposable scope = Begin();
+            s_leaked = scope;
+            Payload.Make(31, 4);
+        });
+        t.UnsafeStart();
+        t.Join();
+    }
+
     // --- lifetime --------------------------------------------------------------
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1388,6 +1432,153 @@ internal static class Program
             }
         }, ref failures);
 
+        Run("shared-escape-old", only, () =>
+        {
+            // R1: a flow that holds only shared blocks stores one of its objects into
+            // an old array; gen0 and gen1 GCs with the flow open and after it closed;
+            // the holder reads the right contents after churn.
+            GC.Collect();
+            GC.Collect();
+            long blocks = C(SharedBlocks), private0 = C(5);
+            using (Begin())
+            {
+                s_sharedOld[0] = Payload.Make(901, 8);
+                if (s_enabled)
+                {
+                    Require(C(SharedBlocks) > blocks, "shared-escape-old: the flow took no shared block");
+                }
+                GC.Collect(0);
+                Churn();
+                GC.Collect(1);
+                Churn();
+                Payload.Check(s_sharedOld[0], 901, 8, "shared-escape-old (open)");
+            }
+            for (int i = 0; i < 3; i++)
+            {
+                GC.Collect(0);
+                Churn();
+                GC.Collect(1);
+                Churn();
+            }
+            Payload.Check(s_sharedOld[0], 901, 8, "shared-escape-old (closed)");
+            s_sharedOld[0] = null;
+        }, ref failures);
+
+        Run("shared-many-flows", only, () =>
+        {
+            // R2/R6: many flows on many threads share regions across GCs; no
+            // condemned shared region may have a user (counter 103 stays 0).
+            long checkFolds = C(SharedCheckFolds);
+            var results = new ConcurrentBag<Payload>();
+            for (int round = 0; round < 6; round++)
+            {
+                Task<Payload>[] tasks = new Task<Payload>[64];
+                for (int i = 0; i < tasks.Length; i++)
+                {
+                    long id = round * 1000 + i * 4;
+                    tasks[i] = Task.Run(() => SharedWorker(id, 3));
+                }
+                GC.Collect(0);
+                Task.WaitAll(tasks);
+                for (int i = 0; i < tasks.Length; i++)
+                {
+                    results.Add(tasks[i].Result);
+                }
+                GC.Collect(0);
+            }
+            Churn();
+            GC.Collect(1);
+            foreach (Payload p in results)
+            {
+                long id = p.Id / 10;
+                Payload.Check(p, id, 4, "shared-many-flows");
+                Payload.Check((Payload)p.Extra, id + 1, 2, "shared-many-flows extra");
+            }
+            Require(C(SharedCheckFolds) == checkFolds, "shared-many-flows: a condemned shared region still had a user (R6)");
+        }, ref failures);
+
+        Run("shared-parked-fold", only, () =>
+        {
+            // R3/R4: one flow parked past the limit while others allocate from the same
+            // shared regions on several threads across the fold.
+            var gate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+            long folded = C(SharedFolded);
+            Task<Payload> parked = Parked(gate, 700);
+            var others = new List<Task<Payload>>();
+            for (int g = 0; g < 8; g++)
+            {
+                for (int i = 0; i < 16; i++)
+                {
+                    long id = 800 + g * 100 + i * 4;
+                    others.Add(Task.Run(() => SharedWorker(id, 2)));
+                }
+                GC.Collect(0);
+            }
+            gate.SetResult(1);
+            Payload p = parked.GetAwaiter().GetResult();
+            Task.WaitAll(others.ToArray());
+            Churn();
+            GC.Collect(1);
+            Payload.Check(p, 700, 4, "shared-parked-fold parked");
+            Payload.Check((Payload)p.Extra, 701, 4, "shared-parked-fold parked late");
+            foreach (Task<Payload> t in others)
+            {
+                long id = t.Result.Id / 10;
+                Payload.Check(t.Result, id, 4, "shared-parked-fold other");
+            }
+            if (s_enabled)
+            {
+                Require(C(SharedFolded) > folded, "shared-parked-fold: no shared region was folded at the park limit");
+            }
+        }, ref failures);
+
+        Run("shared-attached-bounded", only, () =>
+        {
+            // R3: a flow that never detaches takes a block from each new shared region;
+            // regions held by it are folded at the park limit, so the number in place
+            // stays bounded.
+            GC.Collect();
+            long maxInPlace = 0;
+            var kept = new List<Payload>();
+            using (Begin())
+            {
+                for (int i = 0; i < 24; i++)
+                {
+                    kept.Add(Payload.Make(1200 + i * 4, 2));
+                    GC.Collect(0);
+                    maxInPlace = Math.Max(maxInPlace, SharedInPlace());
+                }
+                for (int i = 0; i < kept.Count; i++)
+                {
+                    Payload.Check(kept[i], 1200 + i * 4, 2, "shared-attached-bounded");
+                }
+            }
+            Console.WriteLine("  shared-attached-bounded: most shared regions in place " + maxInPlace);
+            if (s_enabled)
+            {
+                Require(maxInPlace <= 8 * Environment.ProcessorCount, "shared-attached-bounded: shared regions in place grew to " + maxInPlace);
+            }
+        }, ref failures);
+
+        Run("leaked-flow-closed", only, () =>
+        {
+            // A scope never disposed (no finalizer): the GC closes its flow after the
+            // park limit, and a late Dispose is harmless.
+            long closed = C(ClosedParked);
+            LeakFlow();
+            for (int i = 0; i < 8; i++)
+            {
+                GC.Collect(0);
+            }
+            if (s_enabled)
+            {
+                Require(C(ClosedParked) > closed, "leaked-flow-closed: the leaked flow was not closed");
+            }
+            ((IDisposable)s_leaked)?.Dispose();
+            s_leaked = null;
+            Churn();
+        }, ref failures);
+
         Run("large-objects", only, () =>
         {
             Payload p = LargeObjects().GetAwaiter().GetResult();
@@ -1466,7 +1657,9 @@ internal static class Program
         Run("parked-many-gcs", only, () =>
         {
             var gate = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-            long folds = C(FoldedParkedGcs);
+            // A small flow lives in shared blocks (GCArenaFlowShared): its region is
+            // folded by the shared-region park rule (counter 109) instead.
+            long folds = C(FoldedParkedGcs) + C(SharedFolded);
             Task<Payload> t = Parked(gate, 200000);
             for (int i = 0; i < 10; i++)
             {
@@ -1479,7 +1672,7 @@ internal static class Program
             Payload.Check((Payload)p.Extra, 200001, 4, "parked-many-gcs late");
             if (s_enabled)
             {
-                Require(C(FoldedParkedGcs) > folds, "parked-many-gcs: the parked flow was not folded");
+                Require(C(FoldedParkedGcs) + C(SharedFolded) > folds, "parked-many-gcs: the parked flow was not folded");
             }
         }, ref failures);
 

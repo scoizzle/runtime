@@ -1900,6 +1900,13 @@ enum arena_counter_id
     // Flows closed by the GC because they stayed parked GCArenaFlowParkGCs
     // collections (the scope has no finalizer).
     arena_cnt_flow_closed_parked = 102,
+    // Shared regions: condemned at GC start, folded after the park limit or
+    // by a full GC, and folded because the R6 check found a user (must be 0).
+    arena_cnt_shared_condemned = 108,
+    arena_cnt_shared_folded = 109,
+    arena_cnt_shared_check_folds = 103,
+    arena_cnt_shared_regions = 110,
+    arena_cnt_shared_blocks = 111,
     // GCArenaCardCensus (arena_card_census_object): slots under a set card,
     // slots whose child is condemned under a set card and under a clear card,
     // slots of pairs beyond the table; then 8 entries of (referrer method
@@ -1965,6 +1972,24 @@ struct arena_retired
     uint8_t reason;
 };
 
+// A shared flow region (GCArenaFlowShared, see 'Shared regions' in
+// docs/flow-arena-results.md): small flows take blocks from their heap's
+// current one; it is sealed at the next GC start, and condemned at the first
+// GC start at which no open flow lists it, or folded after the park limit.
+// On arena_shared_list (all heaps) under the global flow lock, or with the EE
+// suspended.
+struct arena_shared
+{
+    heap_segment* region;
+    arena_shared* next;
+    uint32_t sealed_gcs;
+    bool sealed;
+    // GC start only: listed by an open flow.
+    bool in_use;
+};
+
+static const int arena_flow_max_shared = 4;
+
 struct arena_flow
 {
 #ifdef MULTIPLE_HEAPS
@@ -2000,6 +2025,14 @@ struct arena_flow
     arena_flow* next;
     arena_flow* prev;
     arena_flow* next_free;
+    // Shared regions this flow took blocks from (one entry per region), the
+    // bytes of those blocks, and whether it takes private regions from now on.
+    // Changed under the flow's heap's more_space_lock_soh and the flow lock, or
+    // with the EE suspended.
+    arena_shared* shared[arena_flow_max_shared];
+    uint8_t nshared;
+    bool private_mode;
+    size_t shared_bytes;
 };
 
 // Outcome of gc_heap::arena_exit.
@@ -3016,6 +3049,12 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_flow_release_region (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD void arena_flow_verify_release ();
     PER_HEAP_ISOLATED_METHOD int64_t arena_flow_pending_regions_trigger (size_t budget);
+    PER_HEAP_METHOD bool arena_flow_shared_allocate (arena_flow* flow, alloc_context* acontext, size_t size,
+                                                    size_t padded_size, uint32_t flags, int align_const);
+    PER_HEAP_METHOD arena_shared* arena_shared_new ();
+    PER_HEAP_ISOLATED_METHOD void arena_shared_on_gc_start (bool full_gc_p);
+    PER_HEAP_ISOLATED_METHOD void arena_shared_unlist (arena_shared* s);
+    PER_HEAP_ISOLATED_METHOD bool arena_shared_unused_p (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD gc_heap* arena_heap_of_region (heap_segment* region);
     PER_HEAP_METHOD void arena_flow_keep_rescued ();
     PER_HEAP_ISOLATED_METHOD size_t arena_flow_marked_bytes (heap_segment* region, int align_const);
@@ -3054,7 +3093,7 @@ private:
     // True when some arena state is not idle (see arena_busy_count), or
     // GCArenaPoisonReset holds regions in quarantine (whose committed bytes
     // the committed-bytes verification must count).
-    PER_HEAP_ISOLATED_METHOD bool arena_any_busy_p () { return (arena_busy_count != 0) || (arena_quarantine_count != 0) || (arena_flow_busy != 0); }
+    PER_HEAP_ISOLATED_METHOD bool arena_any_busy_p () { return (arena_busy_count != 0) || (arena_quarantine_count != 0) || (arena_flow_busy != 0) || (arena_shared_list != nullptr); }
     PER_HEAP_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
     // Safe reset (GCArenaSafeReset, see arena_state).
     PER_HEAP_ISOLATED_METHOD bool arena_initialize_escape_table ();
@@ -3229,6 +3268,12 @@ private:
     // Regions arena_flow_new_region took from this heap since the last GC,
     // and the count of the interval before (the free-region budget's share).
     PER_HEAP_FIELD_MAINTAINED size_t arena_flow_regions_taken;
+    // GCArenaFlowShared: this heap's current shared region (null after a GC
+    // start sealed it), and every shared region in place (all heaps).
+    PER_HEAP_FIELD_MAINTAINED arena_shared* arena_shared_current;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_shared* arena_shared_list;
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_flow_shared_p;
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t arena_flow_shared_limit;
     PER_HEAP_FIELD_MAINTAINED size_t arena_flow_regions_demand;
     // This GC: flow bytes retired since the last GC and left in place (gen0
     // begin size), and left in place (gen0 survival), by region heap.
@@ -7063,6 +7108,9 @@ struct loh_padding_obj
 // With heap_segment_flags_arena_pending, during the decision only: nothing in
 // the region was marked and it is about to be released (the oracle checks it).
 #define heap_segment_flags_arena_release 16384
+// With heap_segment_flags_arena: a shared flow region (GCArenaFlowShared), whose
+// blocks several small flows took. Blocks trimmed in it never give space back.
+#define heap_segment_flags_arena_shared  32768
 
 struct generation_region_info
 {

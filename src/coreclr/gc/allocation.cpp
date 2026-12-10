@@ -5982,6 +5982,10 @@ void gc_heap::arena_initialize()
     arena_retired_reserve_idle_p = false;
     arena_card_census_p = arena_enabled_p && (GCConfig::GetGCArenaCardCensus() != 0);
     arena_flow_timing_p = arena_enabled_p && (GCConfig::GetGCArenaFlowTiming() != 0);
+    arena_flow_shared_p = (GCConfig::GetGCArenaFlowShared() != 0);
+    int64_t shared_limit = GCConfig::GetGCArenaFlowSharedLimit();
+    arena_flow_shared_limit = (shared_limit > 0) ? (size_t)shared_limit : 0;
+    arena_shared_list = nullptr;
     if (arena_flow_timing_p)
     {
         arena_counters[arena_cnt_timing_frequency] = minipal_hires_tick_frequency();
@@ -6537,6 +6541,25 @@ void gc_heap::arena_rehome (int new_n_heaps)
             {
                 arena_move_region_heap (region, g_heaps[hp->heap_number % new_n_heaps]);
             }
+        }
+    }
+    // Shared regions in place (R1): a removed heap's current one is sealed
+    // (GC start has sealed them all already), and its regions move to the
+    // surviving heap.
+    for (int i = new_n_heaps; i < n_heaps; i++)
+    {
+        if (g_heaps[i]->arena_shared_current != nullptr)
+        {
+            g_heaps[i]->arena_shared_current->sealed = true;
+            g_heaps[i]->arena_shared_current = nullptr;
+        }
+    }
+    for (arena_shared* s = arena_shared_list; s != nullptr; s = s->next)
+    {
+        gc_heap* hp = heap_segment_heap (s->region);
+        if (hp->heap_number >= new_n_heaps)
+        {
+            arena_move_region_heap (s->region, g_heaps[hp->heap_number % new_n_heaps]);
         }
     }
 
@@ -7545,7 +7568,7 @@ void gc_heap::arena_reset_scope (arena_state* arena, alloc_context* acontext)
 void gc_heap::arena_release_region (heap_segment* region)
 {
     assert ((region->flags & heap_segment_flags_arena) != 0);
-    region->flags &= ~(heap_segment_flags_arena | heap_segment_flags_demoted);
+    region->flags &= ~(heap_segment_flags_arena | heap_segment_flags_arena_shared | heap_segment_flags_demoted);
     if (arena_safe_p)
     {
         arena_set_escape_byte (region, GC_ARENA_ESC_NONE);
@@ -7742,7 +7765,9 @@ void gc_heap::arena_trim_quantum (uint8_t* point, uint8_t* limit)
     uint8_t* quantum_end = limit + Align (min_obj_size);
     assert (quantum_end <= heap_segment_allocated (region));
 
-    if (quantum_end == heap_segment_allocated (region))
+    // In a shared region another flow may be handing out a block (under the
+    // heap's lock, which the caller need not hold): never give space back.
+    if ((quantum_end == heap_segment_allocated (region)) && ((region->flags & heap_segment_flags_arena_shared) == 0))
     {
         heap_segment_allocated (region) = point;
     }
@@ -8428,6 +8453,32 @@ void gc_heap::arena_walk_objects (card_fn fn, bool relocating)
             }
             walked += arena_walk_region (region, fn, relocating, n_gen, cg_pointers_found, (relocating ? nullptr : &carded_bytes));
         }
+    }
+
+    // Shared regions in place (R1), each walked by its heap's thread.
+    for (arena_shared* s = arena_shared_list; s != nullptr; s = s->next)
+    {
+        heap_segment* region = s->region;
+        assert ((region->flags & (heap_segment_flags_arena | heap_segment_flags_arena_shared)) ==
+                (heap_segment_flags_arena | heap_segment_flags_arena_shared));
+#ifdef MULTIPLE_HEAPS
+        if (heap_segment_heap (region) != this)
+        {
+            continue;
+        }
+#endif //MULTIPLE_HEAPS
+        if (!relocating)
+        {
+            if (arena_region_has_card_p (region))
+            {
+                carded++;
+            }
+            else
+            {
+                uncarded++;
+            }
+        }
+        walked += arena_walk_region (region, fn, relocating, n_gen, cg_pointers_found, (relocating ? nullptr : &carded_bytes));
     }
 
     dprintf (3, ("arena walk (%s): %zd bytes, %zd refs into condemned gens",
@@ -9379,6 +9430,20 @@ void gc_heap::arena_accumulate_committed_bytes (size_t& committed_bytes, size_t&
             }
         }
     }
+
+    // Shared regions in place (R1).
+    for (arena_shared* s = arena_shared_list; s != nullptr; s = s->next)
+    {
+        heap_segment* region = s->region;
+#ifdef MULTIPLE_HEAPS
+        if (heap_segment_heap (region) != this)
+        {
+            continue;
+        }
+#endif //MULTIPLE_HEAPS
+        mark_array_committed_bytes += get_mark_array_size (region);
+        committed_bytes += (heap_segment_committed (region) - get_region_start (region));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9561,6 +9626,37 @@ void gc_heap::arena_card_scan (card_fn fn, bool relocating)
         }
     }
 
+    // Shared regions in place (R1).
+    for (arena_shared* s = arena_shared_list; s != nullptr; s = s->next)
+    {
+        heap_segment* region = s->region;
+#ifdef MULTIPLE_HEAPS
+        if (heap_segment_heap (region) != this)
+        {
+            continue;
+        }
+#endif //MULTIPLE_HEAPS
+        in_place += heap_segment_allocated (region) - heap_segment_mem (region);
+        bool card_p = arena_region_has_card_p (region);
+        if (card_p)
+        {
+            scanned++;
+        }
+        else
+        {
+            skipped++;
+        }
+#ifdef COLLECTIBLE_CLASS
+        bool scan_p = card_p || !relocating;
+#else
+        bool scan_p = card_p;
+#endif //COLLECTIBLE_CLASS
+        if (scan_p)
+        {
+            walked += arena_card_scan_region (region, fn, relocating);
+        }
+    }
+
     if (!relocating)
     {
         arena_count (arena_cnt_card_bytes_walked, (int64_t)walked);
@@ -9617,6 +9713,12 @@ void gc_heap::arena_extend_gc_range (uint8_t*& low, uint8_t*& high, bool pending
             low = min (low, get_region_start (region));
             high = max (high, heap_segment_reserved (region));
         }
+    }
+    // Shared regions in place (R1).
+    for (arena_shared* s = arena_shared_list; s != nullptr; s = s->next)
+    {
+        low = min (low, get_region_start (s->region));
+        high = max (high, heap_segment_reserved (s->region));
     }
 }
 
@@ -9878,6 +9980,9 @@ uint32_t gc_heap::arena_flow_begin (alloc_context* acontext)
     flow->opener = acontext;
     flow->single_thread = true;
     flow->next_free = nullptr;
+    flow->nshared = 0;
+    flow->private_mode = !arena_flow_shared_p;
+    flow->shared_bytes = 0;
 #ifdef MULTIPLE_HEAPS
     flow->heap = arena_heap_for_enter (acontext);
 #endif //MULTIPLE_HEAPS
@@ -9906,6 +10011,7 @@ void gc_heap::arena_flow_recycle (arena_flow* flow)
     assert (flow->attached == 0);
     assert (flow->head == nullptr);
     assert (flow->block_ptr == nullptr);
+    flow->nshared = 0;
 
     arena_flow_global_lock();
     if (flow->prev != nullptr)
@@ -10204,7 +10310,8 @@ size_t gc_heap::arena_flow_close_ranges (alloc_context* acontext, uint32_t token
     }
     arena_flow* flow = arena->flow;
     if (!flow->single_thread || (flow->attached != 1) || (flow->fstate != arena_flow_open) ||
-        (flow->opener != acontext) || (flow->head == nullptr) || (flow->block_ptr != nullptr))
+        (flow->opener != acontext) || (flow->head == nullptr) || (flow->block_ptr != nullptr) ||
+        (flow->nshared != 0))
     {
         return 0;
     }
@@ -10334,7 +10441,8 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
         // Re-check what the ranges were computed under: this thread alone,
         // nothing escaped since (it was the only thread running), still open.
         fast_p = (arena->flow == flow) && (flow->token == token) && (flow->fstate == arena_flow_open) &&
-                 flow->single_thread && (flow->attached == 1) && (flow->block_ptr == nullptr);
+                 flow->single_thread && (flow->attached == 1) && (flow->block_ptr == nullptr) &&
+                 (flow->nshared == 0);
         if (fast_p)
         {
             for (heap_segment* region = flow->head; region != nullptr; region = heap_segment_next (region))
@@ -10407,6 +10515,15 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
         arena_count (arena_cnt_flow_close_attached, 1);
     }
     arena_flow_retire_arena (flow, arena_retire_close);
+    // The flow's shared blocks are decided with their regions; they count
+    // towards the pending budget as a retired arena's bytes do.
+    if (flow->shared_bytes != 0)
+    {
+        arena_flow_global_lock();
+        arena_pending_bytes += (int64_t)flow->shared_bytes;
+        arena_flow_global_unlock();
+        flow->shared_bytes = 0;
+    }
     bool free_p = (flow->attached == 0);
     arena_flow_unlock (flow);
 
@@ -10573,6 +10690,298 @@ heap_segment* gc_heap::arena_flow_new_region (arena_flow* flow)
     return region;
 }
 
+// GCArenaFlowShared: a block for a small flow from this heap's current shared
+// region (more_space_lock_soh of this heap and the flow's lock are held).
+// Returns true when the context has a block and both locks were released (by
+// adjust_limit_clr after the flow lock); false with both held, the flow then
+// in private mode (over GCArenaFlowSharedLimit, its list full, or no region).
+bool gc_heap::arena_flow_shared_allocate (arena_flow* flow, alloc_context* acontext, size_t size,
+                                          size_t padded_size, uint32_t flags, int align_const)
+{
+#ifdef MULTIPLE_HEAPS
+    assert (flow->heap == this);
+#endif //MULTIPLE_HEAPS
+    size_t pad = Align (min_obj_size, align_const);
+    // Small blocks: a small flow should not take much of a shared region.
+    size_t block = min (max (allocation_quantum, padded_size), arena_context_cap());
+    if ((flow->shared_bytes + block) > arena_flow_shared_limit)
+    {
+        flow->private_mode = true;
+        return false;
+    }
+
+    arena_shared* s = arena_shared_current;
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        if (s != nullptr)
+        {
+            heap_segment* region = s->region;
+            uint8_t* allocated = heap_segment_allocated (region);
+            uint8_t* end = heap_segment_reserved (region) - pad;
+            if ((allocated <= end) && ((size_t)(end - allocated) >= padded_size))
+            {
+                // One list entry per (flow, region): R2.
+                int i = 0;
+                while ((i < flow->nshared) && (flow->shared[i] != s))
+                {
+                    i++;
+                }
+                if (i == flow->nshared)
+                {
+                    if (flow->nshared == arena_flow_max_shared)
+                    {
+                        flow->private_mode = true;
+                        return false;
+                    }
+                    flow->shared[flow->nshared++] = s;
+                }
+
+                size_t desired = (flags & GC_ALLOC_ZEROING_OPTIONAL) ? padded_size : max (padded_size, block);
+                size_t limit = min (desired, (size_t)(end - allocated));
+                if (!grow_heap_segment (region, allocated + limit))
+                {
+                    flow->private_mode = true;
+                    return false;
+                }
+                assert ((limit - pad) < loh_size_threshold);
+                heap_segment_allocated (region) = allocated + limit;
+                flow->shared_bytes += limit;
+                arena_flow_unlock (flow);
+                arena_count (arena_cnt_bytes_allocated, (int64_t)limit);
+                arena_count (arena_cnt_shared_blocks, 1);
+                adjust_limit_clr (allocated, limit, size, acontext, flags, region, align_const, 0);
+                return true;
+            }
+            // Full: sealed now (it stays in place until the GC decides it).
+            s->sealed = true;
+            arena_shared_current = nullptr;
+        }
+        s = arena_shared_new();
+        if (s == nullptr)
+        {
+            break;
+        }
+        arena_shared_current = s;
+    }
+
+    flow->private_mode = true;
+    return false;
+}
+
+// A fresh shared region for this heap (more_space_lock_soh held): encoded
+// gen2, on no generation list, bricks at -1, on arena_shared_list.
+arena_shared* gc_heap::arena_shared_new()
+{
+    arena_shared* s = new (nothrow) arena_shared();
+    if (s == nullptr)
+    {
+        return nullptr;
+    }
+    heap_segment* region = get_free_region (max_generation);
+    if (region == nullptr)
+    {
+        delete s;
+        return nullptr;
+    }
+    region->flags |= (heap_segment_flags_arena | heap_segment_flags_arena_shared);
+    region->flags &= ~(heap_segment_flags_arena_pending | heap_segment_flags_arena_release);
+    heap_segment_next (region) = nullptr;
+    arena_set_escape_byte (region, GC_ARENA_ESC_CLEAN);
+    size_t end_brick = brick_of (heap_segment_reserved (region) - 1);
+    for (size_t b = brick_of (heap_segment_mem (region)); b <= end_brick; b++)
+    {
+        set_brick (b, -1);
+    }
+    s->region = region;
+    s->sealed = false;
+    s->sealed_gcs = 0;
+    s->in_use = false;
+
+    arena_flow_global_lock();
+    s->next = arena_shared_list;
+    arena_shared_list = s;
+    arena_flow_global_unlock();
+
+    arena_flow_regions_taken++;
+    arena_count (arena_cnt_regions_acquired, 1);
+    arena_count (arena_cnt_shared_regions, 1);
+    return s;
+}
+
+// Removes s from every flow's list (EE suspended): R4.
+void gc_heap::arena_shared_unlist (arena_shared* s)
+{
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        for (int i = 0; i < flow->nshared; i++)
+        {
+            if (flow->shared[i] == s)
+            {
+                flow->shared[i] = flow->shared[--flow->nshared];
+                break;
+            }
+        }
+    }
+}
+
+struct arena_shared_ctx_check
+{
+    uint8_t* low;
+    uint8_t* high;
+    bool found;
+};
+
+static void arena_shared_check_context (gc_alloc_context* acontext, void* param)
+{
+    arena_shared_ctx_check* c = (arena_shared_ctx_check*)param;
+    uint8_t* p = acontext->alloc_ptr;
+    if ((p != nullptr) && (p >= c->low) && (p < c->high))
+    {
+        c->found = true;
+    }
+}
+
+// R6: no allocation context, no travelling block and no open flow's list
+// refers to region (EE suspended, contexts retired).
+bool gc_heap::arena_shared_unused_p (heap_segment* region)
+{
+    uint8_t* low = get_region_start (region);
+    uint8_t* high = heap_segment_reserved (region);
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        if ((flow->block_ptr != nullptr) && (flow->block_ptr >= low) && (flow->block_ptr < high))
+        {
+            return false;
+        }
+        if (flow->fstate == arena_flow_open)
+        {
+            for (int i = 0; i < flow->nshared; i++)
+            {
+                if (flow->shared[i]->region == region)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    arena_shared_ctx_check c = { low, high, false };
+    GCToEEInterface::GcEnumAllocContexts (arena_shared_check_context, &c);
+    return !c.found;
+}
+
+// At GC start (EE suspended, contexts and travelling blocks retired), before
+// the retired arenas become this GC's deciding list: R3. Every heap's current
+// shared region is sealed; a sealed region no open flow lists is retired (this
+// GC condemns it); one still listed after the park limit, or any in a full GC,
+// is folded and dropped from every list.
+void gc_heap::arena_shared_on_gc_start (bool full_gc_p)
+{
+#ifdef MULTIPLE_HEAPS
+    for (int i = 0; i < n_heaps; i++)
+    {
+        gc_heap* hp = g_heaps[i];
+#else
+    {
+        gc_heap* hp = pGenGCHeap;
+#endif //MULTIPLE_HEAPS
+        if (hp->arena_shared_current != nullptr)
+        {
+            hp->arena_shared_current->sealed = true;
+            hp->arena_shared_current = nullptr;
+        }
+    }
+
+    for (arena_shared* s = arena_shared_list; s != nullptr; s = s->next)
+    {
+        s->in_use = false;
+    }
+    for (arena_flow* flow = arena_flow_list; flow != nullptr; flow = flow->next)
+    {
+        if (flow->fstate != arena_flow_open)
+        {
+            flow->nshared = 0;
+            continue;
+        }
+        for (int i = 0; i < flow->nshared; i++)
+        {
+            flow->shared[i]->in_use = true;
+        }
+    }
+
+    arena_shared** link = &arena_shared_list;
+    while (*link != nullptr)
+    {
+        arena_shared* s = *link;
+        assert (s->sealed);
+        heap_segment* region = s->region;
+        bool fold_p = full_gc_p;
+        bool retire_p = false;
+        if (!fold_p)
+        {
+            if (!s->in_use)
+            {
+                retire_p = true;
+            }
+            else
+            {
+                s->sealed_gcs++;
+                fold_p = (arena_flow_park_gcs != 0) && (s->sealed_gcs >= arena_flow_park_gcs);
+            }
+        }
+
+        if (retire_p && !arena_shared_unused_p (region))
+        {
+            // R6: a membership was wrong. Never condemn a region in use.
+            assert (!"ARENA shared region condemned while in use");
+            arena_count (arena_cnt_shared_check_folds, 1);
+            retire_p = false;
+            fold_p = true;
+        }
+
+        arena_retired* r = nullptr;
+        if (retire_p)
+        {
+            r = arena_retired_new();
+            if (r == nullptr)
+            {
+                // No record (out of memory): folding is always safe.
+                retire_p = false;
+                fold_p = true;
+            }
+        }
+
+        if (!retire_p && !fold_p)
+        {
+            link = &s->next;
+            continue;
+        }
+
+        *link = s->next;
+        arena_shared_unlist (s);
+        heap_segment_next (region) = nullptr;
+        if (retire_p)
+        {
+            region->flags |= heap_segment_flags_arena_pending;
+            size_t bytes = heap_segment_allocated (region) - heap_segment_mem (region);
+            r->head = region;
+            r->bytes = bytes;
+            r->reason = arena_retire_close;
+            r->next = arena_pending_list;
+            arena_pending_list = r;
+            Interlocked::Increment (&arena_flow_busy);
+            arena_pending_bytes += (int64_t)bytes;
+            arena_count (arena_cnt_shared_condemned, 1);
+        }
+        else
+        {
+            arena_heap_of_region (region)->arena_fold_one (region);
+            arena_count (arena_cnt_shared_folded, 1);
+            arena_count (arena_cnt_regions_folded_gc, 1);
+        }
+        delete s;
+    }
+}
+
 // Serves a gen0 allocation of a thread attached to a flow from the flow's
 // arena. more_space_lock_soh of the flow's heap is held on entry. Returns true
 // when the context has a block and the lock was released (by
@@ -10600,6 +11009,15 @@ bool gc_heap::arena_flow_try_allocate (arena_state* arena, alloc_context* aconte
         Interlocked::ExchangeAdd64 (&arena_unlocked_alloc_bytes, -(int64_t)unused);
         acontext->alloc_ptr = 0;
         acontext->alloc_limit = 0;
+    }
+
+    if ((flow->fstate == arena_flow_open) && (settings.pause_mode != pause_no_gc) && !flow->private_mode)
+    {
+        if (arena_flow_shared_allocate (flow, acontext, size, padded_size, flags, align_const))
+        {
+            return true;
+        }
+        // The flow takes private regions from here on (private_mode set).
     }
 
     if ((flow->fstate == arena_flow_open) && (settings.pause_mode != pause_no_gc))
@@ -10727,7 +11145,7 @@ void gc_heap::arena_fold_one (heap_segment* region)
     heap_segment_plan_gen_num (region) = 0;
     VOLATILE_MEMORY_BARRIER();
     region->flags &= ~(heap_segment_flags_arena | heap_segment_flags_arena_pending |
-                       heap_segment_flags_arena_release | heap_segment_flags_demoted);
+                       heap_segment_flags_arena_release | heap_segment_flags_arena_shared | heap_segment_flags_demoted);
     if (arena_safe_p)
     {
         arena_count_escape (region);
@@ -10803,6 +11221,10 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
                 heap_segment_allocated (region) - heap_segment_mem (region);
         }
     }
+
+    // Shared regions (R3): sealed; the ones no open flow lists join the
+    // retired arenas this GC decides.
+    arena_shared_on_gc_start (full_gc_p);
 
     // Retired arenas: condemned as gen0 for this GC's marking.
     arena_pending_condemned_p = false;
@@ -10928,6 +11350,16 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
                 hp->arena_flow_gen0_survived_extra += bytes;
             }
         }
+    }
+    // Shared regions in place (R1): seen as an open flow's regions are.
+    for (arena_shared* s = arena_shared_list; s != nullptr; s = s->next)
+    {
+        in_place_p = true;
+        size_t bytes = heap_segment_allocated (s->region) - heap_segment_mem (s->region);
+        in_place += bytes;
+        gc_heap* hp = arena_heap_of_region (s->region);
+        hp->arena_flow_gen0_begin_extra += bytes;
+        hp->arena_flow_gen0_survived_extra += bytes;
     }
     if (in_place_p)
     {
@@ -11285,6 +11717,14 @@ void gc_heap::arena_flow_verify_release()
             }
         }
     }
+    // Shared regions in place (R1).
+    for (arena_shared* s = arena_shared_list; s != nullptr; s = s->next)
+    {
+        if (arena_flow_verify_objects (s->region, false, get_alignment_constant (TRUE)))
+        {
+            arena_flow_verify_found_p = true;
+        }
+    }
     for (arena_retired* r = arena_deciding_list; r != nullptr; r = r->next)
     {
         for (heap_segment* region = r->head; region != nullptr; region = heap_segment_next (region))
@@ -11476,6 +11916,10 @@ size_t gc_heap::arena_in_place_bytes()
         {
             bytes += heap_segment_allocated (region) - heap_segment_mem (region);
         }
+    }
+    for (arena_shared* s = arena_shared_list; s != nullptr; s = s->next)
+    {
+        bytes += heap_segment_allocated (s->region) - heap_segment_mem (s->region);
     }
     return bytes;
 }
