@@ -915,3 +915,31 @@ mark the private regions through cards after they close.
   quarantined; and the GC index.
 - **Still open.** The review's remaining candidate, a stale non-interior root to a large free
   object, is neither confirmed nor ruled out.
+
+**(d) results** (one timed pass of `verify-flow.sh`, 3 repetitions, on `77459a72551`; shared regions
+on, the middleware's hints on; the hints-withheld rows with `FLOW_HINT=0`, 3 repetitions):
+
+| cell | switches off | flows, hints | flows, hints withheld |
+|---|---|---|---|
+| W `/heavy-work` 64 | 6,611 req/s, p99 35.6 ms, RSS 348 MB | **7,604**, 13.7 ms, **586 MB** | 7,053, 23.0 ms, 2,238 MB |
+| W `/heavy-work` 256 | 13,735, 58.7, 398 | **19,441**, 28.4, **661** | 11,837, 43.8, 2,525 |
+| W `/work` 64 | 14,936, 7.8, 170 | **14,926**, 7.9, 251 | 15,761, 6.8, 254 |
+| W `/work` 256 | (not in the script) | | 47,266, 11.2, 308 |
+| S `/heavy-work` 64 | 7,321, 15.7, 208 | 5,607, 17.7, 343 | 6,138, 27.8, 946 |
+
+With the 128 MB budget: 7,697 at 64 and 18,369 at 256.
+
+| run | hybrid flows (150) | their private regions folded (151) | private regions folded per request |
+|---|---|---|---|
+| W `/heavy-work`, hints | 0 of 152,423 (64), 0 of 390,770 (256) | 0 | 0.0033, 0.0023 |
+| W `/heavy-work`, hints withheld | all 141,337 (64) and 238,933 (256) | 12,386 and 43,629 | 0.088, 0.183 |
+| S `/heavy-work`, hints | 0 of 112,279 | 0 | 0.088 |
+| S `/heavy-work`, hints withheld | all 123,159 | 83,562 | 0.679 |
+| W `/work`, either | 0 | 0 | 0 (0.002 regions taken per request) |
+
+In the hinted runs every heavy flow was begun private (counter 152 = flows begun) and took no
+shared block; `/work` flows took only shared blocks. Counter 103 = 0 in every run. The cost of a
+misprediction: hints withheld on `/heavy-work` gives 7,053 and 11,837 req/s with 2.2 to 2.5 GB of
+RSS, against 7,604 and 19,441 with 586 and 661 MB. **Server GC folds 8.8% of private regions per
+request without any sharing**; that is the server GC behaviour of stage C, and sharing does not
+change it.
