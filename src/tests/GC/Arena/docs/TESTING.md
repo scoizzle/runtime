@@ -336,6 +336,8 @@ About 380 correctness runs under workstation and server GC pass or behave as the
 | Repository `GC` tree, server GC: scopes off and scopes on | 121 of 122; the failure, `GC/API/GC/GetConfigurationVariables`, is an assert of the base commit (`dynamic_heap_count_data.new_n_heaps != old_n_heaps`, `gc/dynamic_heap_count.cpp:1029`) reproduced on the unmodified base runtime in 6 of 6 runs |
 | Repository `GC` tree, server GC: automatic scopes with the oracle | Stopped after 38 of 122 tests: `GC/Scenarios/BinTree/thdtreegrowingobj` ended with `System.OutOfMemoryException`, and two test-runner processes crashed (exit codes 1 and 137). The stage still fails on the candidate. The explanation is the cause in problem (i): the oracle marks itself as a GC at each close, and with the heap hard limit a large-object allocation that meets those retries fails. The same configuration passes under workstation GC |
 
+`ArenaHeapCount` needs a quiet machine: it failed twice with 'the heap count grew N and shrank 0 times' while builds and other tests were running, and passed 6 of 6 alone with 60 s per run; its 30 s variant is too short on this machine. This is a property of the test (it relies on the GC's own decision to change the heap count), not a wrong result of the runtime.
+
 ### Measurements on the candidate, verified
 
 Machine: Ryzen 5 2600X, 6 cores / 12 threads; three repeats, medians; background GC off. The sessions ran inside a control group with a memory limit of 20,905,664,512 bytes (19,937 MB) on a machine with 24 GB. The runtime therefore sets a heap hard limit of 15,679,248,384 bytes (75 percent) in every run unless a run says otherwise. The limit was read on 9 December 2026; runs before that date are assumed, not shown, to have had the same one.
@@ -393,9 +395,33 @@ Reported by the fix in progress, not re-run: 8 of 18 failing with the oracle and
 
 (iv) **A Checked-build assert at the large-object threshold boundary.** In Checked builds the assert the large-size-hint fix added, `(limit - pad) < loh_size_threshold` (`gc/allocation.cpp`, in `arena_try_allocate`), fires when an object of 84,993 to 84,999 bytes (aligned size exactly 85,000) is allocated inside a scope, in safe code, under both GC modes (reported by the server GC review: all 16 of its Checked runs of the two cases that allocate at that boundary). In Release builds no large object was placed in a scope region over 1,600 such boundary scopes, so it is either the assert that is one alignment unit too strict or an off-by-one in the cap; being settled on `t3/arena-fold-pacing`.
 
-### Server GC review: final table (reported)
+### Store catalogue: every kind of reference store (verified)
 
-700 rows, 665 held, 4 skipped, 31 not held. None is a new break in safe code other than the Checked-build assert of problem (iv): 16 are that assert, 3 are the large-object out-of-memory failure of problem (i), 11 were faults in the review's own harness (since fixed), and 1 is a segfault of the first attack suite under server GC with heap verification immediately after one of the six known unsafe-code breaks (a raw block copy the unsafe-code contract excludes). Heap count changes: arena state was re-homed 77, 114 and 81 times in three 100-second runs with the count both growing and shrinking.
+Test `ArenaStores` (commit `19b88f8979c`, branch `t3/arena-store-cases`, on top of the candidate; not in this branch): 123 named kinds of reference store in ten groups (field 10, array 11, references to slots 17, whole-value copies 8, bulk 23, freshly filled objects 24, atomics 6, reflection and dynamic code 11, runtime-mediated 9, raw memory 4), each run in up to two directions: a young ordinary object stored into an object of an open scope (a GC with the scope open must keep it and the read back through the scope object must be right), and a scope object stored outside its scope in up to four kinds of destination (promoted object, young object, static, another thread's object; the scope must fold at close and the holder must read the right contents after 1,000 further scopes). 465 case-and-direction lines per run.
+
+Author's runs and an independent re-run from a clean checkout agree in every configuration:
+
+| Configuration | Result |
+|---|---|
+| Scopes off (control) | 465 of 465, all report 'not in an arena' |
+| Scopes on, workstation GC, Release | exit 100 |
+| Scopes on, workstation GC, Checked | exit 100 |
+| Scopes on, server GC, Release | exit 100 |
+| Scopes on, server GC, Checked | exit 100 |
+| Oracle, workstation GC | exit 100 |
+| Oracle, server GC | exit 100 |
+| Poison mode | exit 100 |
+| `TieredCompilation=0` | exit 100 |
+| `TieredPGO=0` | exit 100 |
+| `ReadyToRun=0` | exit 100 |
+| `JitStress=2` (Checked) | exit 100 |
+| `HeapVerify=1` (Checked) | exit 100 |
+
+Under workstation GC all 100 young-direction lines saw a GC walk the open scope (99 of 100 under server GC); of 365 outside-direction lines 353 fold and 12 reset, the 12 being three controls that store no reference (`default` assignment, `string.Concat(object)`, `StringBuilder.Append(object)`). The raw-memory group runs alone: `Unsafe.CopyBlock`, `Buffer.MemoryCopy` and `NativeMemory.Copy` over an array of references end with `AccessViolationException` after the scope resets (exit 134, Release and Checked); writing a reference's bits through a pinned pointer folds and reads correctly. These three calls are what the unsafe-code rule excludes; this is its reproducible demonstration. Not expressible as cases: `dynamic` member assignment (assembly not referenced by the test's compile), `TypedReference.SetTypedReference` (throws `NotSupportedException`), and three operations that take a GC handle to the object they fill. **What it does not show:** with today's full walk the young direction passes however the store was made; the catalogue is the input for the card verifier (not built), which must show each path sets its card before a card-driven scan is used.
+
+### Server GC review: final table (verified)
+
+Independent re-run on the candidate with the review's newest driver (51 cases), verified: 714 rows, 677 held, 9 skipped, 28 not held: 24 are the Checked-build assert at the large-object boundary (every Checked row of the three cases that allocate there); 2 are `OutOfMemoryException` with the oracle under the heap hard limit (the established cause); 1 is a Checked-build assert inside the runtime's event tracing (`EP_BUFFER_STATE_WRITABLE`) with the oracle on in a case that listens to GC events, cause not yet known (oracle suspension against an upstream fault: being separated by running it with scopes off); 1 is the first review's driver ending with a segmentation fault under server GC with heap verification after the known unsafe-code breaks. The review's own run had 700 rows with an earlier driver. Heap count changes: arena state was re-homed 77, 114 and 81 times in three 100-second runs with the count both growing and shrinking.
 
 ### Collectible types in an open scope (checked, no defect)
 
@@ -405,9 +431,46 @@ Verified by an independent re-run from a clean checkout: 8 runs, all exit 100: a
 
 The reason, from the code: the walk of open scopes reports the loader of each object of a collectible type before the object's fields (`gc/allocation.cpp`, `arena_walk_objects`, the `COLLECTIBLE_CLASS` block), as the normal mark code does.
 
+### Fix under verification (reported)
+
+The fix for the candidate's problems is written and under verification (reported): branch `t3/arena-fold-pacing`, merged with the two new tests as `b28c3902c65`. It charges a fold to the GC's budget for what it holds and starts a GC when no region is free; the oracle's suspension no longer counts against the large-object retry cap; and it fixes the boundary assert. The author's fuzzer run: 260 seeds, 0 digests differing from scopes off under both GC modes, 1 and 8 threads. The author's timed comparison against the unfixed candidate (medians of 3, 12 threads): bodies whose scopes reset are within about 2 percent (`alloc` under server GC -2.2 percent) with the same number of collections; the deliberately leaky body (10 percent of scopes fold) is 7.6 percent slower under server GC (403 against 267 gen0 collections) and 1.2 percent slower under workstation GC, which is the charge doing its work. The integrator's verification of `b28c3902c65` is running; the candidate's known-problems text stays until it passes. The warm-up problem (unoptimised code makes a call site fold) is not in this fix: the change belongs in the close check, needs a code-version lookup under a lock in a path that must not trigger a GC, and is left as a known limitation.
+
 ### Cost when off (interim, reported)
 
 Interim, reported, not verified, from 15 rounds of micro-benchmarks counting instructions. With every scope setting off, against the base: plain reference stores are unchanged; `GC.GetTotalAllocatedBytes` +121%; `Interlocked` exchange +7% and compare-and-swap +17% on references (about 15 instructions per call); small bulk reference copies +7% to +14%; creating a `WeakReference` +6% and a dependent handle +7%; `Regex` +2% to +4%. Micro-benchmarks of a collection show +42% (gen0), +54% (gen1) and +8% (gen2) instructions per collection; **the integrator's whole-workload runs show no difference in pause time or collection count with scopes off, and the discrepancy is not explained yet.** With scopes switched on but none open, reference stores through the barrier were 40% to 70% slower in micro-benchmarks and bulk copies up to 450% slower. Changes that remove these (among them installing the escape-tracking barrier only while a scope is open) are built and being measured. Item 4 of the minimum stays "Not met yet".
+
+## Async scope (branch `t3/arena-flow`, not in this branch)
+
+An async scope is built on branch `t3/arena-flow`, not in this branch and not ready. One arena per logical operation is carried by the operation's `ExecutionContext` across `await` and thread hops; every thread running part of the operation allocates in it; it grows by regions; at close it is retired and the next GC's marking decides: nothing marked, released whole; otherwise folded into the ordinary heap. Internal API `System.Runtime.ArenaFlowScope.Begin()`/`Dispose()`, switch `GCArenaFlow`. It is based on an earlier integration commit (`364d1c21604`), not yet rebased onto the candidate, which is why it is not published.
+
+### Verified correctness
+
+The async test passes 29 of 29 cases on Release and Checked under workstation GC (plain, oracle, poison, heap verification, JIT stress) at the first stage's commit. 16 deliberate-violation runs behave as designed (caught by the oracle and by poison mode on Checked; inert on Release). With the feature off an `await` resume costs 346 user-mode instructions on the base runtime and 346 on this build in tier-1 code with profile-guided optimisation (456 with the feature on and no arena open, 834 inside an arena), identical in three interleaved rounds.
+
+### Defects found by reading reviews
+
+Two independent reading reviews of the first stage found six defects the tests had not:
+
+1. a mark-stack overflow did not rescan retired arenas (memory safety);
+2. the mark list's sort range under server GC excluded retired arenas (memory safety; the cause of a Checked-build assert);
+3. a path that lost track of regions when a record could not be allocated;
+4. tokens repeating, so a stale captured context could attach to an unrelated operation;
+5. the oracle's counting mode not protecting the object it reported;
+6. with the card scan on, the loader of a collectible type was not reported.
+
+All six are fixed (commit `d24b4ef834e`). Verified by running each new test case on a build of the old commit and of the new one: (2) old Release ends with a segmentation fault 3 of 3 and old Checked asserts 3 of 3, new passes 6 of 6; (4) old 4 false matches in 20,000 operations, new 0; (5) old fails 4 of 4, new passes 4 of 4; (6) old loses the loader with the card scan on, new passes; a separate fault in the async oracle (an interior stack root outside the heap range trips an assert on Checked) aborts 10 of 21 runs on the old build and 0 of 20 on the new with the same test program. (1) passes on the new build 6 of 6 with about 240,000 objects rescanned, but its failing 'before' is reported only (the author's build with the rescan disabled: heap corrupted 6 of 6), because the switch that forces the overflow exists only in the new code. (3) is fixed by reading; not testable without fault injection. The whole suite on the new commit: 33 passed, 1 skipped (large objects, waiting for the candidate's fix) on Release and Checked under workstation and server GC.
+
+### Performance (reported)
+
+All figures here are reported; an independent re-run of ten cells is in progress. ASP.NET on the one machine, one arena per request, against the same runtime with the switches off.
+
+Workstation GC, first stage: throughput 4.6 and 11.5 percent lower on a request allocating about 146 KB (64 and 256 in flight), 12 and 22 percent lower on one allocating about 7.7 KB; p99 on the large request 17.8 against 35.6 ms and 39.7 against 59.0 ms; 98 to 99.8 percent of arenas released whole. Causes established since: the collector was started every 16 MB of retired arenas where the same runtime without arenas collects about every 94 MB (with a 128 MB budget set by hand: 7,372 against 6,630 req/s at 64 in flight and 18,110 against 14,179 at 256, 162 against 1,091 collections, peak RSS 604 against 394 MB at 256); each arena takes a whole 4 MB region, and on the small request the pause follows the number of regions released per collection, not the walk.
+
+Server GC, second stage: 41 to 78 percent lower throughput, two to three times the CPU per request and about 3 GB resident against 167 MB the GC counted as committed; cause found: regions released by arenas were surplus to the per-heap free-region budget (arena allocation is not charged to gen0) and waited, committed and unusable, on the gradual decommit list while new arenas took fresh regions; fixed by counting the regions arenas took since the last GC in each heap's budget (resident memory 2,706 to 198 MB in an untimed check; timed figures not yet available). With the feature off outside profile-guided optimisation the build costs 23 instructions more per resume (391 to 414 with `TieredPGO=0`, 397 to 420 with `TieredCompilation=0`), from one lost inlining; being restored.
+
+### Open
+
+The pacing budget in code; sharing regions between small operations and a card scan that starts at the carded object (both change the safety argument, to be written and reviewed before code); every arena region carries a card because the operation's own context object and the scope object are allocated outside the arena; the rebase onto the candidate; large objects in arenas; a fuzzer for async code.
 
 ## 8-MVP. What is proposed, and what it still lacks
 
@@ -420,7 +483,7 @@ Direction from the owner: propose only the minimum viable version, whatever the 
 5. The fix for the large-size-hint bug the fuzzer found: fixed on the candidate (`e4e9cd2a3a8`), verified there (section 8d); a Checked-build assert at exactly the threshold boundary is open (see the candidate's known problems); the replay of the failing case passes, where it failed 3 of 3 before. Still present in this branch.
 5a. The close-check shortcut review (`t3/arena-shortcut2` `67c454859aa`, `docs/safety-case-3.md`, 13 native-code attacks): **proven for the precise GC; wrong under `DOTNET_gcConservative=1`**, where six attacks read reused memory (poison mode catches each; the oracle is silent, because it derives roots the same way as the close check). Fixed on the candidate (`e4e9cd2a3a8`) by making scopes inert under conservative stack scanning, verified there (section 8d); still present in this branch. The shortcut is what lets 13.5% of `ArenaRegex`'s scopes reset and nothing else measured.
 5b. Found by the same review and now explained: `ArenaCloseCheck --only site-threads` failed its accounting (resets 11,101 to 11,108 against 11,100 clean closes), most often with `GCArenaCheckLog` on. **Cause: the test** (`t3/arena-site-threads` `686b84c315b`, test file only). Each of its 8 threads opens one clean scope before the loop that was never counted, so the limit was 8 too low; a gen2 GC landing during a scope normally hides the difference by turning a few clean closes into empty ones, and logging makes that rarer. The corrected test checks every keeping close on the closing thread's own state (`_GetArenaCounter(-5)`). Worker: 0 of 1,060 keeping closes reset in every traced run; original test 43 of 50 fail with logging and 13 of 50 without on Release; corrected test 140 of 140 pass. **Integrator's re-run** on a separate clean build of `364d1c21604` (Release, shared lock): original test 11 of 12 fail with `GCArenaCheckLog=3` (resets 11,102 to 11,108) and 3 of 12 fail without; corrected test 12 of 12 pass with logging, 12 of 12 without, 4 of 4 under the oracle; the full corrected `ArenaCloseCheck` exits 100 (13 tests). Evidence: `artifacts/arena/evidence/2026-12-08-site-threads-686b84c315b/`.
-6. An independent attack on scopes under server GC (`t3/arena-servergc-redteam`: heap count changes, threads changing heap, cross-heap references, parallel mark and relocate, lock ordering, the oracle and poison mode on every heap). It found the large-object out-of-memory failure and the fold problem of section 8d; its final table is reported there (section "Server GC review: final table (reported)"). It is published only after this and the integrator's own run. The fold-pacing fix is `t3/arena-fold-pacing`, in progress.
+6. An independent attack on scopes under server GC (`t3/arena-servergc-redteam`: heap count changes, threads changing heap, cross-heap references, parallel mark and relocate, lock ordering, the oracle and poison mode on every heap). It found the large-object out-of-memory failure and the fold problem of section 8d; its final table is verified there (section "Server GC review: final table (verified)"). It is published only after this and the integrator's own run. The fold-pacing fix is `t3/arena-fold-pacing` at `b28c3902c65`, under verification (section 8d, "Fix under verification").
 7. The world-simulation workload on the prototype (`desktop-prototype` in its own repository, running: correctness stress under safe reset, the oracle and poison mode, then performance).
 8. The repository's 48-hour GC stress run (not started; better suited to a rented machine).
 
