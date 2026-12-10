@@ -453,7 +453,7 @@ static class ArenaApi
     public static Func<bool> Enter = static () => false;
     public static Action Exit = static () => { };
     public static Func<int, long> Counter = static _ => 0;
-    public const int CounterCount = 100; // arena_cnt_total in src/coreclr/gc/gcpriv.h
+    public const int CounterCount = 136; // arena_cnt_total in src/coreclr/gc/gcpriv.h
 
     public static void Bind()
     {
@@ -1040,10 +1040,41 @@ static class Instr
                 ["cardedObjectBytes_99"] = delta[99],
                 ["cardedObjectBytesPerCardedRegion"] = delta[85] > 0 ? (double)delta[99] / delta[85] : null,
                 ["walkedBytesPerRegion"] = (delta[84] + delta[85]) > 0 ? (double)delta[82] / (delta[84] + delta[85]) : null,
+                ["overflowRescanned_100"] = delta[100], ["oracleRescues_101"] = delta[101],
+            },
+            // GCArenaCardCensus=1 (the mark-phase walk of arenas left in place): slots under a set
+            // card, slots whose child is condemned under a set card and under a clear card, and the
+            // referrer -> child type pairs of the slots that need a card (method tables resolved).
+            ["cardCensus"] = new Dictionary<string, object?>
+            {
+                ["slotsUnderSetCard_104"] = delta[104],
+                ["needCardCarded_105"] = delta[105],
+                ["needCardUncarded_106"] = delta[106],
+                ["pairsBeyondTable_107"] = delta[107],
+                ["pairs"] = Enumerable.Range(0, 8)
+                    .Where(i => now[112 + 3 * i] != 0)
+                    .Select(i => (object)new Dictionary<string, object?>
+                    {
+                        ["referrer"] = TypeName(now[112 + 3 * i]),
+                        ["child"] = TypeName(now[113 + 3 * i]),
+                        ["slots"] = delta[114 + 3 * i],
+                    }).ToList(),
             },
             ["counters"] = delta,
         };
         return r;
+    }
+
+    static string TypeName(long methodTable)
+    {
+        try
+        {
+            return Type.GetTypeFromHandle(RuntimeTypeHandle.FromIntPtr((IntPtr)methodTable))?.ToString() ?? ("mt 0x" + methodTable.ToString("x"));
+        }
+        catch (Exception)
+        {
+            return "mt 0x" + methodTable.ToString("x");
+        }
     }
 
     static Dictionary<string, object?> M3Stats(long[] prom, long[] win, long[] between, long[] gens, int n)

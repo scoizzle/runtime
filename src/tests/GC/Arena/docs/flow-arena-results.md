@@ -216,9 +216,14 @@ that does not walk whole regions.
   `do_vxsort` (`gc.cpp:2930`) packs each 64-bit item into 32 bits relative to `range_low` when the
   range fits (`vxsort.h:216`, `packer.h:60`): an item outside the range comes back as a different
   address. The pieces assigned per region would then hold wrong addresses and the plan phase of a
-  folded region would read plugs that are not objects. **Latent corruption**, not harmless: the
-  tests did not hit it because their mark lists stayed under the AVX2 threshold (below it
-  `introsort` is used, which ignores the range). Under ASP.NET load it is reachable.
+  folded region would read plugs that are not objects. **Corruption, shown in Release** by the case
+  `mark-list-wide` (12,000 survivors in a retired flow region and 12,000 in gen0, 8 rounds): server
+  GC, DATAS at one heap, `DOTNET_GCgen0size=0x8000000`, the AVX2 sort reached (lldb on
+  `do_vxsort_avx2`); a Release build without the fix segfaults 3 of 3 runs, with it 3 of 3 pass;
+  Checked without the fix asserts 3 of 3 even without `GCgen0size`. Without the larger gen0 budget
+  Release does not reach the sort: the GC drops a mark list longer than 1/256 of the ephemeral
+  bytes, and before the fix the retired regions were not counted in those bytes. Earlier tests
+  passed because their lists stayed under the AVX2 threshold or were dropped that way.
 - **The fix.** `sort_mark_list` widens `low`, `high` and the ephemeral size over the regions on
   `arena_deciding_list` (`mark_phase.cpp`, `USE_REGIONS && ARENA_SCOPES` block). After it, every
   Checked server GC configuration passes (table below).
@@ -244,8 +249,24 @@ the type is collectible. So a reachable instance in a retired region keeps its l
 the region is released (released only if nothing in it was marked, in which case no instance is
 reachable); a region with a reachable instance is folded and its objects are ordinary gen0
 objects. While the flow is open (parked or attached) the full walk reports the loader for every
-object (`arena_walk_region`, `COLLECTIBLE_CLASS` block). The card scan (`GCArenaCardScan=1`)
-reports it only when the object's first card is set (`arena_card_scan_region`), the same rule the
-stock card marking applies to gen2 (`mark_phase.cpp:3865`); no allocation path sets a card for an
-object's method table (`ErectWriteBarrierForMT` has no caller), so card-scan mode depends on the
-loader object being kept alive otherwise, exactly as stock gen2 objects do. Not tested here.
+object (`arena_walk_region`, `COLLECTIBLE_CLASS` block). The card scan (`GCArenaCardScan=1`) used
+to report it only when the object's first card was set and skipped regions with no card at all; no
+store sets that card (`ErectWriteBarrierForMT` has no caller), and an arena object is never promoted
+(where the stock GC sets the card of an object whose loader is younger,
+`check_class_object_demotion`). Case `collectible-open-flow` (an emitted collectible type whose
+loader object is young, one instance in an open flow, two gen0 GCs) showed the loader collected
+with the card scan on. Fixed in `d24b4ef834e`: the card scan reports the loader of every
+collectible object, and its mark phase scans regions with no card too (they carried a card in 100%
+of the ASP.NET cases, so this costs nothing there). The case passes with the card scan on and off.
+
+### Review defects (two reading reviews of `bc96afca88e`)
+
+| # | claim | verdict | evidence | fix |
+|---|---|---|---|---|
+| 1 | a mark stack overflow never rescans retired regions | **confirmed** | case `mark-overflow-retired` (20,000 nodes, each with 24 references, in a flow, rooted from a static) with the Checked-only `GCArenaMarkStackLimit=10`: unfixed, 6 of 6 runs corrupt the heap (W and SV; plain, oracle, poison); without the hook the stack grows and nothing overflows | `process_mark_overflow_internal` also walks `arena_deciding_list` (`08436440ea2`); 6 of 6 pass, 240,034 objects rescanned |
+| 2 | `sort_mark_list` range excludes retired regions; Release exposed above 8,192 items | **confirmed, Release shown** | see above | `1455a97d43f` |
+| 3 | a retire that finds no record leaves the regions on a closed flow | **confirmed** by reading, out of memory only | | a reserve record allocated at init, never pooled: a retire always finds a pending record, a pooled one or the reserve (`FATAL_GC_ERROR` if not) |
+| 4 | tokens repeat (12-bit generation, last-in first-out reuse) | **confirmed** | case `stale-token`: a context captured in a closed flow, run inside 20,000 later flows: 4 matches, the first at flow 4,095 | 18 slot bits and 14 generation bits, oldest free slot first and only once 1,024 are free: 0 of 20,000; a slot wraps after about 16.8 million flows. Not eliminated; harm is performance only (a stale context's allocations go to an unrelated flow) |
+| 5 | the counting oracle folds a rescued region with nothing marked, and the plan phase frees it anyway | **confirmed**, and the card was missing too | `--violate old-nobarrier` (a store without the write barrier into an older array, no forced release): old build counts the miss, then segfaults (Release) or asserts `RawGetMethodTable()` (Checked) | counting mode marks every object of a rescued region and what it reaches (`arena_flow_keep_rescued`; mark list off for that GC, survival recounted from the mark bits), and sets the slot's card; FOLDED, exit 100, W and SV, Release and Checked |
+| 6 / D4 | cost with flows off before tier 1 or without PGO | **confirmed** (see below) | | not changed |
+| D3 | card scan misses collectible loaders | **confirmed** | above | above |
