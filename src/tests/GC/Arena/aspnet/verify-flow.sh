@@ -39,12 +39,23 @@ done
 [ -x "$LOCK" ] || { echo "LOCK is not executable: $LOCK" >&2; exit 2; }
 
 # Dotnet roots: stock (the client always runs on it) and stock with this build's runtime.
+# Each root is a real directory this script creates: a copy of the SDK's
+# contents (resolved: $MAIN/.dotnet may be a link to a shared SDK), never a link.
+# The runtime is overlaid only into dotnet-arena. Nothing may resolve into the SDK.
 ROOTS="$OUT/roots"
+SDK=$(readlink -f "$MAIN/.dotnet")
 mkdir -p "$ROOTS"
-[ -x "$ROOTS/dotnet-stock/dotnet" ] || cp -a "$MAIN/.dotnet" "$ROOTS/dotnet-stock"
-[ -x "$ROOTS/dotnet-arena/dotnet" ] || cp -a "$MAIN/.dotnet" "$ROOTS/dotnet-arena"
+. "$HERE/root-guard.sh"
+for r in dotnet-stock dotnet-arena; do
+    if [ ! -e "$ROOTS/$r" ] && [ ! -L "$ROOTS/$r" ]; then
+        mkdir "$ROOTS/$r" && cp -a "$SDK/." "$ROOTS/$r/"
+    fi
+    root_guard "$ROOTS/$r" "$SDK" || exit 1
+done
 FW=$(ls -d "$ROOTS"/dotnet-arena/shared/Microsoft.NETCore.App/*/ | head -n 1)
+root_guard "$FW" "$SDK" || exit 1
 cp "$CORE_ROOT/libcoreclr.so" "$CORE_ROOT/libclrjit.so" "$CORE_ROOT/System.Private.CoreLib.dll" "$FW"
+sdk_guard "$SDK" || exit 1
 
 # Server and client, as the matrix builds them.
 (cd "$HERE" && "$DOTNET" build -c Release server/Server.csproj -nologo -v q && "$DOTNET" build -c Release client/Client.csproj -nologo -v q) \

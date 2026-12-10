@@ -478,6 +478,27 @@ def write_flow_md(out, cells, failures, a):
     open(os.path.join(out, "results.md"), "w").write("\n".join(L) + "\n")
 
 
+def guard_roots(dotnets):
+    """A root must be a real directory outside the shared SDK: a root that is a link
+    into the SDK makes every runtime overlay replace the runtime every other build on
+    the machine uses. Refuses to run on such a root, or while the SDK's runtime is a
+    locally built one (42.42.42: the SDK was overwritten)."""
+    sdk = os.path.realpath(os.path.join(REPO, ".dotnet"))
+    for exe in dotnets:
+        root = os.path.dirname(exe)
+        for p in (root, os.path.join(root, "shared")):
+            if os.path.islink(p):
+                sys.exit("root guard: %s is a symbolic link" % p)
+        real = os.path.realpath(root)
+        if real == sdk or real.startswith(sdk + os.sep):
+            sys.exit("root guard: %s resolves inside the SDK (%s)" % (root, real))
+    import glob
+    for lib in glob.glob(os.path.join(sdk, "shared/Microsoft.NETCore.App/*/libcoreclr.so")):
+        with open(lib, "rb") as f:
+            if b"42.42.42" in f.read():
+                sys.exit("SDK GUARD: %s carries a locally built runtime (42.42.42): the shared SDK was overwritten" % lib)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(ROOTS, "matrix"))
@@ -514,6 +535,7 @@ def main():
             a.configs = FLOW_DEFAULT if a.flow else HEAVY_DEFAULT
         if a.out == os.path.join(ROOTS, "matrix"):
             a.out = os.path.join(roots, "matrix")
+    guard_roots((STOCK, ARENA))
     os.makedirs(os.path.join(a.out, "runs"), exist_ok=True)
     os.makedirs(os.path.join(a.out, "logs"), exist_ok=True)
     for f in (STOCK, ARENA, SERVER, CLIENT):
