@@ -132,6 +132,9 @@ FLOW_CONFIGS["FW5c"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCArenaCardCens
 FLOW_CONFIGS["FW3f"] = ("arena", WKS, FLOW_EPS, [64, 256], {"isServerGC": False, "concurrent": False})
 FLOW_CONFIGS["FW6f"] = ("arena", SVR, FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False})
 FLOW_CONFIGS["FW5v"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCRetainVM="1"), FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False})
+# Server GC resident memory the GC does not count as committed: DATAS off, and one heap.
+FLOW_CONFIGS["FW5d"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCDynamicAdaptationMode="0"), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
+FLOW_CONFIGS["FW5h1"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCDynamicAdaptationMode="0", DOTNET_GCHeapCount="1"), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
 FLOW_CONFIGS["FW5q"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCArenaQuantum="0x2000"), FLOW_EPS, [64, 256], {"isServerGC": True, "concurrent": False})
 FLOW_DEFAULT = "FW1,FW2,FW3,FW4"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]

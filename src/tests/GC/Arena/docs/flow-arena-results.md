@@ -419,3 +419,91 @@ counter.)
 
 On `/heavy-work` a scan that starts at carded objects would visit 2.2 KB of a 139 KB region (1.6%);
 on `/work` the region holds 5.3 KB and the carded objects 5.4 KB (everything; the region is tiny).
+
+### Isolation runs (`--reps 1`)
+
+| run | endpoint | in flight | req/s | CPU µs/req | p99 ms | peak RSS MB | GC peak committed MB |
+|---|---|--:|--:|--:|--:|--:|--:|
+| FW3f: `-flow` endpoints, flows off, W | `/work-flow` | 64 | 14,223 | 108 | 8.61 | 171 | 158 |
+| | | 256 | 43,207 | 100 | 7.96 | 195 | 180 |
+| | `/heavy-work-flow` | 64 | 6,636 | 348 | 34.79 | 347 | 318 |
+| | | 256 | 12,826 | 316 | 61.39 | 393 | 384 |
+| FW6f: the same, S | `/heavy-work-flow` | 64 | 7,154 | 407 | 16.22 | 208 | 192 |
+| FW5v: S flows, `GCRetainVM=1` | `/heavy-work-flow` | 64 | 4,352 | 740 | 24.37 | 3,038 | 169 |
+| | | 256 | 5,188 | 727 | 131.67 | 3,120 | 229 |
+| | `/work-flow` | 64 | 8,938 | 290 | 14.61 | 425 | 176 |
+| | | 256 | 10,569 | 275 | 153.43 | 489 | 169 |
+| FW4r: W flows, 1 MB regions | `/heavy-work-flow` | 64 / 256 | 6,404 / 12,665 | 352 / 314 | | 193 / 348 | |
+| | `/work-flow` | 64 / 256 | 14,226 / 36,229 | 156 / 126 | | 285 / 558 | |
+| FW5r: S flows, 1 MB regions | `/heavy-work-flow` | 64 / 256 | 4,607 / 4,591 | 596 / 867 | | **4,321 / 10,140** | 154 / 173 |
+| | `/work-flow` | 64 / 256 | 9,187 / 10,159 | 299 / 341 | | 986 / 1,099 | 157 / 158 |
+
+- **The flow middleware** (an extra async layer, a `TaskCompletionSource` and the scope object per
+  request) costs about 6 µs per request on `/work` (FW3f against FW3: 108 against 102 at 64, 100
+  against 95 at 256; −10% and −3.6% throughput) and nothing measurable on `/heavy-work`. Of the 58
+  µs on `/work` at 64, about 30 remain unexplained after first touch, decommit, GCs, walk, attach
+  and detach, and the middleware; what is left is per-flow work in `Begin`/`Dispose` and region
+  acquisition and release, which `perf` would split (not installed here).
+- **Region size (1 MB, workstation)** changes nothing measurable (within 3% of FW4 everywhere).
+- **Server GC flows hold resident memory the GC does not count as committed.** Under workstation
+  GC peak RSS tracks the GC's peak committed bytes (FW4 `/work-flow` 256: 608 against 614 MB);
+  under server GC with flows it does not (FW5 `/heavy-work-flow` 64: 3,034 against 167 MB), and it
+  gets worse with smaller regions (1 MB: 10.1 GB at 256) and is not changed by `GCRetainVM`. The
+  switches-off runtime under server GC is normal (FW6: 208 against 193). So it is not gradual
+  decommit, and it grows with the number of regions turned over: memory committed or kept resident
+  outside the GC's accounting, per region, under server GC only. Not found yet; the open runs split
+  DATAS off and one heap. This is the first thing to fix before any server GC number means
+  anything, and plausibly the cause of the doubled CPU per request (page faults and the kernel).
+
+### D4: cost with flows off (instructions per await resume, `ArenaFlowBench`, one pinned core)
+
+| mode | IL CoreLib: base / this build | R2R CoreLib: base / this build |
+|---|---|---|
+| tier 1 with PGO (default) | 346 / 346 | 346 / 346 |
+| tier 1, `TieredPGO=0` | 391 / 414 (+23) | 391 / 414 (+23) |
+| `TieredCompilation=0` | 397 / 420 (+23) | 455 / 465 (+10) |
+| no tier-up (`TC_CallCounting=0`) | 1,817 / 1,847 (+30) | 1,015 / 1,025 (+10) |
+
+Time, IL CoreLib, three interleaved timed rounds: tier 1 29.2–29.9 ns both; `TieredCompilation=0`
+42.5–42.9 base against 40.2–40.4 here (the instruction count is higher, the time is not);
+no tier-up 243.5–245.9 against 247.4–247.9. R2R: both CoreLibs compiled with a crossgen2 built from
+this branch (the SDK package's crossgen2 output was not used by the runtime). The +23 without PGO
+is one cause: `RestoreChangedContextToThread` is no longer inlined into `RunInternal` (two call
+sites per resume; its IL grew by the `Enabled` check, which the non-PGO inliner counts although the
+branch folds). `AggressiveInlining` on it fixes this and changes PGO-on code elsewhere (stage A F4).
+
+### Judgements asked for
+
+- **Recommendation.** Not shared regions and not the object-start card scan first: (1) the server
+  GC resident-memory defect above, which decides every server GC number; (2) a pending budget that
+  follows what stock gen0 would use (measured: flows then beat the switches-off runtime on
+  `/heavy-work`, +11% and +28%), capped by memory load and the hard limit; (3) allocate the flow's
+  `ExecutionContext` in the arena (or promote it) and drop the scope's finalizer (the census shows
+  these are the stores that card every region). Then, of the two: the **object-start card scan**
+  for heavy flows (walk 59% of the pause on `/heavy-work` at 256 with the 128 MB budget; the carded
+  objects are 2.2 KB of 139 KB per region, so it would visit about 1.6% of the bytes), behind the
+  watermark below so that it does not depend on the store catalogue; **shared regions** for small
+  flows (`/work`: 5.3 KB per 4 MB region; pause, RSS and much of the per-flow cost follow the region
+  count) after that.
+- **The watermark (second review): sound, with three conditions.** Walk fully only the objects
+  allocated since the last GC (above a per-region mark set at each GC; contexts and travelling
+  blocks are retired at GC start, so every object allocated after a GC lies above it), card-scan the
+  rest. The walk of a crossing object must set the card of every slot whose child is condemned
+  **or in another arena region** (open or retired: a reference into an open flow needs no card now
+  but does once that flow retires), and the card at the object's start when its type is
+  collectible (what `check_class_object_demotion` does for a promoted object). Cards must then not
+  be cleared while they refer into an arena region (as `arena_cards_p` keeps them now). Under those
+  conditions the card requirement for objects below the mark is the stock GC's own (a store after
+  the object's first GC goes through the barrier), and the barrier-less "destination is fresh"
+  stores land above the mark by construction, provided no GC can run between the allocation and
+  such a store, which the stock GC already requires.
+- **Clearing arena cards: the second review's rule**, clear a card when none of its slots refers
+  to a condemned generation or into another arena region, the stock rule with arena regions counted
+  as younger. It matters only once a card scan is the mechanism; with the full walk cards cost
+  nothing at mark time. Today the box that awaited a task keeps its card for the life of the flow.
+- **Relocate from the slots the mark walk recorded: agree.** Nothing writes an arena slot between
+  the mark and relocate phases (EE suspended; the plan phase does not touch off-list regions; the
+  counting oracle only sets cards), so a slot list recorded during the mark walk (slots whose child
+  was condemned) is exactly what relocation needs; fall back to the full walk if the list overflows.
+- **Store paths this stage adds:** none in managed code. In the GC, the counting oracle sets the
+  card of a slot it finds (`arena_flow_verify_objects`); the census reads only.
