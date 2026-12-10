@@ -394,6 +394,7 @@ static class FlowMiddleware
     static Func<long, IDisposable?>? s_beginSized;
     static Func<IDisposable, long>? s_bytes;
     static readonly bool s_hints = Environment.GetEnvironmentVariable("FLOW_HINT") != "0";
+    static readonly bool s_clear = Environment.GetEnvironmentVariable("FLOW_CLEAR") != "0";
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> s_pathBytes = new();
 
     public static void Bind()
@@ -480,6 +481,12 @@ static class FlowMiddleware
             // smaller one decays it by an eighth per flow.
             long bytes = s_bytes(scope);
             s_pathBytes.AddOrUpdate(path, bytes, (_, old) => bytes >= old ? bytes : old - ((old - bytes) >> 3));
+        }
+        if (s_clear)
+        {
+            // The state machine of this method outlives the flow briefly (until the
+            // response completes): it should not keep the scope (FLOW_CLEAR=0 keeps it).
+            scope = null;
         }
         if (error != null)
         {
@@ -1089,6 +1096,7 @@ static class Instr
                 ["sharedCheckHits_103"] = delta[103], ["sharedCondemned_108"] = delta[108], ["sharedFolded_109"] = delta[109],
                 ["sharedRegions_110"] = delta[110], ["sharedBlocks_111"] = delta[111],
                 ["hybridFlows_150"] = delta[150], ["hybridRegionsFolded_151"] = delta[151], ["hintedPrivate_152"] = delta[152],
+                ["budgetLast_181"] = now[181], ["budgetMin_182"] = now[182], ["budgetMax_183"] = now[183],
             },
             // GCArenaFlowTiming=1: calls and nanoseconds per call of the flow entry points.
             ["flowTiming"] = now[148] == 0 ? null : new Dictionary<string, object?>

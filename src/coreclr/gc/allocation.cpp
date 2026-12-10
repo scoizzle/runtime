@@ -6765,6 +6765,11 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
         return (arena_flow_enabled_p && arena_safe_reset_covered_p) ? 1 : 0;
     }
 
+    if (id == GC_ARENA_FLOW_SCOPE_OUTSIDE)
+    {
+        return GCConfig::GetGCArenaFlowScopeOutside() ? 1 : 0;
+    }
+
     if (id == GC_ARENA_LAST_CLOSE_RESET)
     {
         arena_state* arena = arena_of (acontext);
@@ -10607,8 +10612,10 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
 }
 
 // The bytes of retired arenas since the last GC that start a GC: the
-// configured budget, or the largest of the gen0 budget the last GC set (all
-// heaps), twice the open flow bytes the last GC left in place, and 16 MB.
+// configured budget, or the larger of the flow rule budget (each heap's
+// stock gen0 rule from its own survivors, arena_flow_gen0_rule_budget, or the
+// gen0 budget the last GC set if larger; summed over heaps) and twice the open
+// flow bytes the last GC left in place; never below the heaps' gen0 minimums.
 // The gen0 budget alone collapses to its minimum when flows take most of the
 // allocation (nothing survives into gen0, so the GC sees little allocation
 // and no survival), which would start a GC every few MB and walk the open
@@ -11349,6 +11356,21 @@ bool gc_heap::arena_flow_on_gc_start (bool full_gc_p)
         {
             arena_heap_of_region (region)->arena_flow_gen0_begin_extra +=
                 heap_segment_allocated (region) - heap_segment_mem (region);
+        }
+    }
+
+    // The pending budget in effect since the last GC (gauges: last, smallest,
+    // largest), for stating the memory bound and the small-process floor.
+    {
+        int64_t b = (int64_t)arena_flow_pending_budget();
+        arena_counters[arena_cnt_budget_last] = b;
+        if ((arena_counters[arena_cnt_budget_min] == 0) || (b < arena_counters[arena_cnt_budget_min]))
+        {
+            arena_counters[arena_cnt_budget_min] = b;
+        }
+        if (b > arena_counters[arena_cnt_budget_max])
+        {
+            arena_counters[arena_cnt_budget_max] = b;
         }
     }
 

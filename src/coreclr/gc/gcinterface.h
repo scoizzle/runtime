@@ -1183,6 +1183,9 @@ public:
 
 // GetArenaCounter id (not a counter): 1 if flow arenas are in effect.
 #define GC_ARENA_FLOW_ENABLED (-6)
+// GetArenaCounter id (not a counter): 1 if ArenaFlowScope allocates its scope
+// object before attaching (outside the flow's arena), GCArenaFlowScopeOutside.
+#define GC_ARENA_FLOW_SCOPE_OUTSIDE (-7)
 
 #define GC_ARENA_UNCHARGED_BYTES (-1)
 // GetArenaCounter id (not a counter): unused bytes of the quantum this context's

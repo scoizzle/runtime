@@ -1950,6 +1950,10 @@ enum arena_counter_id
     // retired regions (8 pairs of method table and count), and the rest.
     arena_cnt_fold_mt_first = 164,
     arena_cnt_fold_mt_other = 180,
+    // Gauges of the flow pending budget at GC start: last, smallest, largest.
+    arena_cnt_budget_last = 181,
+    arena_cnt_budget_min = 182,
+    arena_cnt_budget_max = 183,
     arena_cnt_total = 184
 };
 

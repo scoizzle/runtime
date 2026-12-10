@@ -2168,12 +2168,25 @@ void gc_heap::compute_new_dynamic_data (int gen_number)
             dd_desired_allocation (dd) = desired_new_allocation (dd, out, gen_number, 0);
         }
 #ifdef ARENA_SCOPES
-        if (gen_number == 0)
+        if ((gen_number == 0) && arena_flow_enabled_p)
         {
-            // The stock rule's gen0 budget for this heap, before server GC
-            // combines the heaps' budgets and DATAS bounds them by the gen2
-            // size (arena_flow_pending_budget).
-            arena_flow_gen0_rule_budget = dd_desired_allocation (dd);
+            // Flows only (arena_flow_pending_budget): the stock rule's gen0
+            // budget for this heap from its own survivors and begin size (which
+            // count the flow bytes, arena_flow_on_gc_start): f(survival) x
+            // survivors within the gen0 minimum and maximum. Not blended with
+            // the previous desired allocation (linear_allocation_model), which
+            // server GC combines across heaps and DATAS bounds by the gen2 size
+            // that flows keep small. Nothing here changes the gen0 budget of
+            // ordinary allocation.
+            size_t begin = dd_begin_data_size (dd);
+            size_t rule = dd_min_size (dd);
+            if (begin != 0)
+            {
+                float cst = min (1.0f, (float)out / (float)begin);
+                float f = surv_to_growth (cst, dd_limit (dd), dd_max_limit (dd));
+                rule = min (max ((size_t)(f * out), dd_min_size (dd)), dd_max_size (dd));
+            }
+            arena_flow_gen0_rule_budget = rule;
         }
 #endif //ARENA_SCOPES
         dd_gc_new_allocation (dd) = dd_desired_allocation (dd);
