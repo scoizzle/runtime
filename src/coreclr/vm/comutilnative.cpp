@@ -1397,6 +1397,16 @@ namespace
         for (int i = 0; i < count; i++)
         {
             ArenaEscapeTraceEntry* e = &entries[i];
+            if (e->path >= ARENA_TRACE_MARK_SWITCH)
+            {
+                SString mark;
+                mark.Printf("ARENA FLOW-MARK token=%u seq=%lld thread=%u kind=%s to=%u before=%p after=%p\n",
+                    (unsigned)token, (long long)e->seq, (unsigned)e->thread, (e->path == ARENA_TRACE_MARK_END) ? "end" : "switch",
+                    (unsigned)(size_t)e->refMT, e->dst, e->ref);
+                const UTF8* markText = mark.GetUTF8();
+                fwrite(markText, 1, strlen(markText), stderr);
+                continue;
+            }
             SString where;
             if (methods[i] != NULL)
             {
@@ -1560,7 +1570,16 @@ FCIMPL1(INT32, GC__ArenaFlowSwitch, UINT32 token)
     FCALL_CONTRACT;
 
     ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    void* before = pEEAllocContext->m_GCAllocContext.alloc_ptr;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
     INT32 result = GCHeapUtilities::GetGCHeap()->ArenaFlowSwitch(&pEEAllocContext->m_GCAllocContext, token, false);
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    if (g_arena_escape_trace != 0)
+    {
+        ArenaEscapeTraceMark(ARENA_TRACE_MARK_SWITCH, token, before, pEEAllocContext->m_GCAllocContext.alloc_ptr);
+    }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
     // The GC may have swapped the context's block: the fast path compares
     // against the combined limit.
     pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
@@ -1614,7 +1633,16 @@ extern "C" int QCALLTYPE GCInterface_ArenaFlowSwitchSlow(UINT32 token, QCallExce
     if (GCHeapUtilities::IsArenaScopeSupported())
     {
         ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+        void* before = pEEAllocContext->m_GCAllocContext.alloc_ptr;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
         result = GCHeapUtilities::GetGCHeap()->ArenaFlowSwitch(&pEEAllocContext->m_GCAllocContext, token, true);
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+        if (g_arena_escape_trace != 0)
+        {
+            ArenaEscapeTraceMark(ARENA_TRACE_MARK_SWITCH, token, before, pEEAllocContext->m_GCAllocContext.alloc_ptr);
+        }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
         pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
     }
 
@@ -1656,6 +1684,12 @@ extern "C" int QCALLTYPE GCInterface_ArenaFlowClose(UINT32 token, INT64* bytes, 
             flags = ArenaCloseCheck::CheckFlowClose(pGCAllocContext, token);
         }
         size_t flowBytes = 0;
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+        if (g_arena_escape_trace != 0)
+        {
+            ArenaEscapeTraceMark(ARENA_TRACE_MARK_END, token, pGCAllocContext->alloc_ptr, pGCAllocContext->alloc_ptr);
+        }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
         result = GCHeapUtilities::GetGCHeap()->ArenaFlowClose(pGCAllocContext, token, flags, &flowBytes);
         *bytes = (INT64)flowBytes;
         pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());

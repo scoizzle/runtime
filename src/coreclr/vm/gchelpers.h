@@ -113,6 +113,11 @@ int ArenaEscapeTraceConfig();
 #define ARENA_TRACE_PATH_ERECT      1
 #define ARENA_TRACE_PATH_BULK       2
 #define ARENA_TRACE_PATH_SYNCBLOCK  3
+// t3/arena-measure, segment analysis: not stores. A flow switch (ref = the context's allocation
+// pointer before the switch, dst = after it, refMT = the token switched to) and a flow's end at close
+// (ref = the closer's allocation pointer, refMT = the token).
+#define ARENA_TRACE_MARK_SWITCH     4
+#define ARENA_TRACE_MARK_END        5
 struct ArenaEscapeTraceEntry
 {
     void* dst;
@@ -140,6 +145,7 @@ extern "C" void ArenaEscapeTraceRecord(Object** dst, Object* ref, void* ret, uin
 // *dropped counts those overwritten or not taken.
 int ArenaEscapeTraceTake(ArenaEscapeTraceEntry* entries, int max, int64_t fromSeq, int* dropped);
 int64_t ArenaEscapeTraceSeq();
+void ArenaEscapeTraceMark(uint8_t kind, uint32_t token, void* before, void* after);
 #endif // TARGET_AMD64 && TARGET_UNIX && !DACCESS_COMPILE
 
 void PublishFrozenObject(Object*& orObject);

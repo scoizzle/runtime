@@ -1427,6 +1427,25 @@ extern "C" void ArenaEscapeTraceRecord(Object** dst, Object* ref, void* ret, uin
     VolatileStore(&e->seq, seq);
 }
 
+void ArenaEscapeTraceMark(uint8_t kind, uint32_t token, void* before, void* after)
+{
+    LIMITED_METHOD_CONTRACT;
+
+    int64_t seq = InterlockedIncrement64(&g_arenaTraceSeq);
+    ArenaEscapeTraceEntry* e = &g_arenaTraceRing[seq & (ARENA_ESCAPE_RING_SIZE - 1)];
+    VolatileStore(&e->seq, (int64_t)0);
+    e->dst = before;
+    e->ref = after;
+    e->refMT = (void*)(size_t)token;
+    e->ret = nullptr;
+    e->thread = (uint32_t)minipal_get_current_thread_id();
+    e->oldEscape = 0;
+    e->path = kind;
+    e->dstEscape = 0;
+    e->dstGen = 0xFF;
+    VolatileStore(&e->seq, seq);
+}
+
 int64_t ArenaEscapeTraceSeq()
 {
     LIMITED_METHOD_CONTRACT;
