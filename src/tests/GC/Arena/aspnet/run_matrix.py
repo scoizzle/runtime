@@ -188,6 +188,29 @@ for _mb in (1, 2, 4, 6, 8, 12, 16, 20, 24, 32, 36, 40, 44, 48, 56, 64, 96, 128):
     FLOW_CONFIGS["FPs%ds0" % _mb] = ("arena", dict(SVR, **UXS, **FLOW, **_p, DOTNET_GCArenaFlowShared="0"), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
 FLOW_CONFIGS["FW4s0x"] = ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCArenaFlowShared="0"), ["/heavy-work-flow"], [64], {"isServerGC": False, "concurrent": False})
 FLOW_CONFIGS["FW5s0x"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCArenaFlowShared="0"), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
+# Async plan (t3/arena-async, docs/async-plan.md), run by measure/run-F.sh.
+# F: no hint, GCPromotionThreshold <T> MB (a runtime built from t3/arena-async; the knob is ignored by
+# other builds), at the default gen0 budget or with gen0 <G> MB; FTw workstation, FTs server GC.
+# FFw/FFs: the F build with every switch off (its baseline; the same rows as FW3/FW6 under another name).
+FLOW_CONFIGS["FFw"] = ("arena", WKS, ["/heavy-work"], [64], {"isServerGC": False, "concurrent": False})
+FLOW_CONFIGS["FFs"] = ("arena", SVR, ["/heavy-work"], [64], {"isServerGC": True, "concurrent": False})
+for _t in (8, 16, 32, 64, 128):
+    _f = {"DOTNET_GCPromotionThreshold": hex(_t << 20)}
+    for _g in (0, 32, 64, 128, 192, 256, 320, 384):
+        _gs = {"DOTNET_GCgen0size": hex(_g << 20), "DOTNET_GCgen0MaxBudget": hex(_g << 20)} if _g else {}
+        _sfx = ("g%d" % _g) if _g else ""
+        FLOW_CONFIGS["FTw%d%s" % (_t, _sfx)] = ("arena", dict(WKS, **_f, **_gs), ["/heavy-work"], [64], {"isServerGC": False, "concurrent": False})
+        FLOW_CONFIGS["FTs%d%s" % (_t, _sfx)] = ("arena", dict(SVR, **_f, **_gs), ["/heavy-work"], [64], {"isServerGC": True, "concurrent": False})
+# D proxy (c819140e8e5): flows with every parked open flow folded at each GC (GCArenaFlowParkedCap=1;
+# 0 means no cap), pending budget <P> MB (none: the default), so that in-flight requests are promoted
+# as D would promote them while finished flows are still decided by marking.
+for _p in (0, 8, 16, 24, 32, 40, 48, 64):
+    _d = {"DOTNET_GCArenaFlowParkedCap": "1"}
+    if _p:
+        _d.update({"DOTNET_GCArenaFlowPendingBudget": hex(_p << 20), "DOTNET_GCArenaFlowPendingRegions": "0x2000"})
+    _sfx = str(_p) if _p else ""
+    FLOW_CONFIGS["FDw%s" % _sfx] = ("arena", dict(WKS, **UXS, **FLOW, **_d), ["/heavy-work-flow"], [64], {"isServerGC": False, "concurrent": False})
+    FLOW_CONFIGS["FDs%s" % _sfx] = ("arena", dict(SVR, **UXS, **FLOW, **_d), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
 FLOW_DEFAULT = "FW1,FW2,FW3,FW4"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]
 
