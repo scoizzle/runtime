@@ -170,6 +170,13 @@ FLOW_CONFIGS["FZw"] = ("arena", dict(WKS, **UXS, **FLOW, FLOW_HINT="0", DOTNET_G
 FLOW_CONFIGS["FZs"] = ("arena", dict(SVR, **UXS, **FLOW, FLOW_HINT="0", DOTNET_GCArenaFlowSharedLimit="0x100000", **_slow), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
 FLOW_CONFIGS["FZw0"] = ("arena", dict(WKS, **_slow), ["/heavy-work"], [64], {"isServerGC": False, "concurrent": False})
 FLOW_CONFIGS["FZs0"] = ("arena", dict(SVR, **_slow), ["/heavy-work"], [64], {"isServerGC": True, "concurrent": False})
+# Gen0-budget control (t3/arena-measure, measurement 2): switches off, /heavy-work, the gen0 budget
+# raised to <MB> (GCgen0size, and GCgen0MaxBudget so that the cap does not undo it); FGw workstation,
+# FGs server GC with background GC off (the FW3 and FW6 rows with a larger budget).
+for _mb in (16, 24, 32, 48, 64, 96, 128, 192, 256, 288, 320, 352, 384, 448, 512, 768, 1024):
+    _g = {"DOTNET_GCgen0size": hex(_mb << 20), "DOTNET_GCgen0MaxBudget": hex(_mb << 20)}
+    FLOW_CONFIGS["FGw%d" % _mb] = ("arena", dict(WKS, **_g), ["/heavy-work"], [64], {"isServerGC": False, "concurrent": False})
+    FLOW_CONFIGS["FGs%d" % _mb] = ("arena", dict(SVR, **_g), ["/heavy-work"], [64], {"isServerGC": True, "concurrent": False})
 FLOW_DEFAULT = "FW1,FW2,FW3,FW4"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]
 

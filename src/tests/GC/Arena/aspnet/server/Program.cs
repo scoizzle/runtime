@@ -492,6 +492,7 @@ static class FlowMiddleware
     static Func<IDisposable, long>? s_bytes;
     static readonly bool s_hints = Environment.GetEnvironmentVariable("FLOW_HINT") != "0";
     static readonly bool s_clear = Environment.GetEnvironmentVariable("FLOW_CLEAR") != "0";
+    static readonly bool s_measure = Environment.GetEnvironmentVariable("MEASURE_TRACE") == "1";
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, long> s_pathBytes = new();
 
     public static void Bind()
@@ -567,11 +568,14 @@ static class FlowMiddleware
         string path = ctx.Request.Path.Value ?? "";
         long hint = (s_hints && s_beginSized != null && s_pathBytes.TryGetValue(path, out long seen)) ? seen : 0;
         IDisposable? scope = (hint != 0) ? s_beginSized!(hint) : s_begin();
+        bool suspended = false;
         try
         {
             try
             {
-                await next(ctx);
+                Task pipeline = next(ctx);
+                suspended = !pipeline.IsCompleted;
+                await pipeline;
             }
             catch (Exception e)
             {
@@ -581,6 +585,11 @@ static class FlowMiddleware
         finally
         {
             scope?.Dispose();
+        }
+        if (s_measure)
+        {
+            // MEASURE_TRACE=1 (t3/arena-measure): one line after the runtime's ARENA FLOW-CLOSE line.
+            Console.Error.WriteLine($"APP FLOW path={path} suspended={(suspended ? 1 : 0)}");
         }
         if (scope != null && s_bytes != null)
         {
