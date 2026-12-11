@@ -6200,15 +6200,15 @@ bool gc_heap::arena_initialize_escape_table()
 }
 
 // The EE's answer when the write barrier was initialized with an escape table:
-// whether every store path records escapes. If one does not, no scope is ever
-// reset (every close folds), and the path is named once on stderr.
+// whether every store path records escapes. If one does not, no scope opens
+// (arena_enter), and the path is named once on stderr.
 void gc_heap::arena_note_escape_barrier (bool installed_p, const char* uncovered)
 {
     assert (arena_safe_p);
     arena_safe_reset_covered_p = installed_p;
     if (!installed_p)
     {
-        fprintf (stderr, "ARENA SAFE RESET OFF: %s does not record arena escapes; every scope is folded at close\n",
+        fprintf (stderr, "ARENA SAFE RESET OFF: %s does not record arena escapes; no scope opens\n",
             ((uncovered != nullptr) ? uncovered : "a store path"));
         fflush (stderr);
     }
@@ -6335,7 +6335,12 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
 // bytes the caller expects the scope to allocate (0 = no hint).
 bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
 {
-    if ((acontext == nullptr) || !arena_enabled_p
+    // Safe reset needs every store path to record escapes. When one does not
+    // (arena_note_escape_barrier), no scope opens: its fold could publish an
+    // arena object stored into an older holder without a card (for example
+    // with DOTNET_UseGCWriteBarrierCopy=0, before the first GC).
+    if ((acontext == nullptr) || !arena_enabled_p ||
+        (arena_safe_reset_p && !arena_safe_reset_covered_p)
 #ifdef BACKGROUND_GC
         || gc_can_use_concurrent
 #endif //BACKGROUND_GC

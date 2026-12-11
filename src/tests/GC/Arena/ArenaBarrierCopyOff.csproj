@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): safe reset: without the copied write barrier (DOTNET_UseGCWriteBarrierCopy=0) no scope opens, and nothing stored into an older holder is lost.
+       The arena switches are process-wide runtime configuration, so the test sets them
+       here (workstation non-concurrent GC: scopes are inert under server and concurrent GC). -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: the loop's iteration count for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaBarrierCopyOff.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaUnsafeNoBarrier" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaReuseAtClose" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaSafeReset" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_UseGCWriteBarrierCopy" Value="0" />
+  </ItemGroup>
+</Project>
