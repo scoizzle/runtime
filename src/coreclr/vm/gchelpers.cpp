@@ -1387,9 +1387,8 @@ int ArenaEscapeTraceConfig()
 
 namespace
 {
-    PLATFORM_THREAD_LOCAL ArenaEscapeTraceEntry t_arenaTrace[ARENA_ESCAPE_TRACE_MAX];
-    PLATFORM_THREAD_LOCAL int t_arenaTraceCount;
-    PLATFORM_THREAD_LOCAL int t_arenaTraceDropped;
+    ArenaEscapeTraceEntry g_arenaTraceRing[ARENA_ESCAPE_RING_SIZE];
+    int64_t g_arenaTraceSeq;
 }
 
 extern "C" void ArenaEscapeTraceRecord(Object** dst, Object* ref, void* ret, uint32_t info)
@@ -1403,16 +1402,15 @@ extern "C" void ArenaEscapeTraceRecord(Object** dst, Object* ref, void* ret, uin
     {
         return;
     }
-    if (t_arenaTraceCount >= ARENA_ESCAPE_TRACE_MAX)
-    {
-        t_arenaTraceDropped++;
-        return;
-    }
 
-    ArenaEscapeTraceEntry* e = &t_arenaTrace[t_arenaTraceCount++];
+    int64_t seq = InterlockedIncrement64(&g_arenaTraceSeq);
+    ArenaEscapeTraceEntry* e = &g_arenaTraceRing[seq & (ARENA_ESCAPE_RING_SIZE - 1)];
+    VolatileStore(&e->seq, (int64_t)0);
     e->dst = dst;
     e->refMT = (void*)ref->GetGCSafeMethodTable();
     e->ret = ret;
+    e->ref = ref;
+    e->thread = (uint32_t)minipal_get_current_thread_id();
     e->oldEscape = oldEscape;
     e->path = (uint8_t)(info >> 8);
     BYTE* d = (BYTE*)dst;
@@ -1426,19 +1424,34 @@ extern "C" void ArenaEscapeTraceRecord(Object** dst, Object* ref, void* ret, uin
         e->dstEscape = 0;
         e->dstGen = 0xFF;
     }
+    VolatileStore(&e->seq, seq);
 }
 
-int ArenaEscapeTraceTake(ArenaEscapeTraceEntry* entries, int max, int* dropped)
+int64_t ArenaEscapeTraceSeq()
+{
+    LIMITED_METHOD_CONTRACT;
+    return VolatileLoad(&g_arenaTraceSeq);
+}
+
+int ArenaEscapeTraceTake(ArenaEscapeTraceEntry* entries, int maxCount, int64_t fromSeq, int* dropped)
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
     STATIC_CONTRACT_MODE_COOPERATIVE;
 
-    int n = min(t_arenaTraceCount, max);
-    memcpy(entries, t_arenaTrace, n * sizeof(ArenaEscapeTraceEntry));
-    *dropped = t_arenaTraceDropped + (t_arenaTraceCount - n);
-    t_arenaTraceCount = 0;
-    t_arenaTraceDropped = 0;
+    int64_t to = ArenaEscapeTraceSeq();
+    int64_t from = max(fromSeq, to - (int64_t)min(maxCount, ARENA_ESCAPE_RING_SIZE));
+    int n = 0;
+    *dropped = (int)(from - fromSeq);
+    for (int64_t s = from + 1; s <= to; s++)
+    {
+        ArenaEscapeTraceEntry* e = &g_arenaTraceRing[s & (ARENA_ESCAPE_RING_SIZE - 1)];
+        entries[n] = *e;
+        if ((VolatileLoad(&e->seq) == s) && (entries[n].seq == s))
+            n++;
+        else
+            (*dropped)++;
+    }
     return n;
 }
 #endif // FEATURE_ARENA_ESCAPE_BARRIER

@@ -118,19 +118,28 @@ struct ArenaEscapeTraceEntry
     void* dst;
     void* refMT;
     void* ret;
+    void* ref;           // the stored object (t3/arena-measure)
+    int64_t seq;         // global sequence number; 0 while the entry is being written
+    uint32_t thread;     // OS id of the storing thread
     uint8_t oldEscape;   // the escape byte of the reference's region before the store
     uint8_t path;        // ARENA_TRACE_PATH_*
     uint8_t dstEscape;   // the escape byte of the destination's region (0: not an arena region)
     uint8_t dstGen;      // the region table byte of the destination (0xFF: outside the heap)
 };
 #define ARENA_ESCAPE_TRACE_MAX 64
+// t3/arena-measure: the trace is one global ring (every thread), read by sequence number.
+#define ARENA_ESCAPE_RING_SIZE (1 << 18)
+#define ARENA_ESCAPE_FLOW_MAX 4096
 // Called by the arena write barrier (only when GCArenaEscapeTrace patched it
 // in, every register saved) and the C++ store paths. info: byte 0 the old
 // escape byte, byte 1 the path. Allocates nothing and takes no lock.
 extern "C" void ArenaEscapeTraceRecord(Object** dst, Object* ref, void* ret, uint32_t info);
 // Takes the current thread's records (cooperative mode); returns how many,
 // and the number dropped since the last take.
-int ArenaEscapeTraceTake(ArenaEscapeTraceEntry* entries, int max, int* dropped);
+// Copies the entries with a sequence number above fromSeq (at most max, the newest kept);
+// *dropped counts those overwritten or not taken.
+int ArenaEscapeTraceTake(ArenaEscapeTraceEntry* entries, int max, int64_t fromSeq, int* dropped);
+int64_t ArenaEscapeTraceSeq();
 #endif // TARGET_AMD64 && TARGET_UNIX && !DACCESS_COMPILE
 
 void PublishFrozenObject(Object*& orObject);

@@ -2088,6 +2088,8 @@ struct arena_flow
     // can wait or start a GC (taken after more_space_lock_soh, never before).
     volatile int32_t lock;
     int32_t attached;
+    // Diagnostic (t3/arena-measure): the most threads attached at once since begin.
+    int32_t max_attached;
     // Consecutive GCs that found the flow open, not attached and holding objects.
     uint32_t parked_gcs;
     // The current arena: regions linked through heap_segment_next, tail being

@@ -10056,6 +10056,7 @@ uint32_t gc_heap::arena_flow_begin (alloc_context* acontext, size_t size_hint)
     flow->block_limit = nullptr;
     flow->opener = acontext;
     flow->single_thread = true;
+    flow->max_attached = 0;
     flow->next_free = nullptr;
     flow->nshared = 0;
     flow->shared_bytes = 0;
@@ -10268,6 +10269,7 @@ bool gc_heap::arena_flow_attach (arena_state* arena, alloc_context* acontext, ar
         flow->single_thread = false;
     }
     flow->attached++;
+    flow->max_attached = max (flow->max_attached, flow->attached);
     flow->parked_gcs = 0;
     arena->flow = flow;
     arena_flow_unlock (flow);
@@ -10583,7 +10585,10 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
             arena_flow_recycle (flow);
             arena_count (arena_cnt_flow_detaches, 1);
             arena_count (arena_cnt_flows_closed, 1);
-            return 1;
+            // Diagnostic encoding (t3/arena-measure, read by the close QCall): bit 1 reset at
+            // close, bits 8-15 threads attached at the close (this one), bits 16-23 the most
+            // attached at once.
+            return 1 | 2 | (1 << 8) | (min (flow->max_attached, 255) << 16);
         }
     }
 
@@ -10627,6 +10632,7 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
         flow->shared_bytes = 0;
     }
     bool free_p = (flow->attached == 0);
+    int diag = (min (flow->attached + (attached_here_p ? 1 : 0), 255) << 8) | (min (flow->max_attached, 255) << 16);
     arena_flow_unlock (flow);
 
     if (free_p)
@@ -10636,7 +10642,7 @@ int gc_heap::arena_flow_close (alloc_context* acontext, uint32_t token, uint32_t
     arena_count (arena_cnt_flows_closed, 1);
 
     arena_flow_pace_pending();
-    return 1;
+    return 1 | diag;
 }
 
 // The bytes of retired arenas since the last GC that start a GC: the

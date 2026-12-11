@@ -1390,7 +1390,7 @@ namespace
 {
     // Diagnostics (GCArenaEscapeTrace): one "ARENA STORE-ESCAPE" line per
     // recorded escaping store of the scope that just closed. Preemptive mode.
-    void ArenaReportStoreEscapes(ArenaEscapeTraceEntry* entries, MethodDesc** methods, DWORD* offsets, int count, int dropped)
+    void ArenaReportStoreEscapes(ArenaEscapeTraceEntry* entries, MethodDesc** methods, DWORD* offsets, int count, int dropped, uint32_t token)
     {
         static const char* const paths[] = { "jit", "erect", "bulk", "syncblock" };
         DWORD threadId = GetThread()->GetThreadId();
@@ -1439,8 +1439,8 @@ namespace
                 dst = genName;
             }
             SString line;
-            line.Printf("ARENA STORE-ESCAPE thread=%u path=%s first=%d method=%s stored=%s dst=%s\n",
-                (unsigned)threadId, paths[e->path & 3], (e->oldEscape == GC_ARENA_ESC_CLEAN) ? 1 : 0,
+            line.Printf("ARENA STORE-ESCAPE token=%u seq=%lld thread=%u path=%s first=%d method=%s stored=%s dst=%s\n",
+                (unsigned)token, (long long)e->seq, (unsigned)e->thread, paths[e->path & 3], (e->oldEscape == GC_ARENA_ESC_CLEAN) ? 1 : 0,
                 where.GetUTF8(), stored.GetUTF8(), dst);
             const UTF8* text = line.GetUTF8();
             fwrite(text, 1, strlen(text), stderr);
@@ -1515,7 +1515,9 @@ extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcall
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
             if (g_arena_escape_trace != 0)
             {
-                traceCount = ArenaEscapeTraceTake(trace, ARENA_ESCAPE_TRACE_MAX, &traceDropped);
+                // t3/arena-measure: the trace is a global ring read by the flow close; a
+                // synchronous scope's exit no longer prints it.
+                traceCount = 0;
                 for (int i = 0; i < traceCount; i++)
                 {
                     traceMethods[i] = NULL;
@@ -1543,7 +1545,7 @@ extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcall
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
     if ((traceCount > 0) || (traceDropped > 0))
     {
-        ArenaReportStoreEscapes(trace, traceMethods, traceOffsets, traceCount, traceDropped);
+        ArenaReportStoreEscapes(trace, traceMethods, traceOffsets, traceCount, traceDropped, 0);
     }
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
 
@@ -1566,6 +1568,13 @@ FCIMPL1(INT32, GC__ArenaFlowSwitch, UINT32 token)
 }
 FCIMPLEND
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+// t3/arena-measure: the trace sequence number at each flow's begin, by token. The close prints
+// the entries since then (exact only when one flow is open at a time).
+#define ARENA_FLOW_SEQ_SLOTS 4096
+static int64_t s_arenaFlowBeginSeq[ARENA_FLOW_SEQ_SLOTS];
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
 extern "C" UINT32 QCALLTYPE GCInterface_ArenaFlowBegin(INT64 sizeHint, QCallExceptionStatus* qcallError)
 {
     QCALL_CONTRACT;
@@ -1580,6 +1589,12 @@ extern "C" UINT32 QCALLTYPE GCInterface_ArenaFlowBegin(INT64 sizeHint, QCallExce
         ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
         token = GCHeapUtilities::GetGCHeap()->ArenaFlowBegin(&pEEAllocContext->m_GCAllocContext, (sizeHint > 0) ? (size_t)sizeHint : 0);
         pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+        if ((token != 0) && (g_arena_escape_trace != 0))
+        {
+            VolatileStore(&s_arenaFlowBeginSeq[token % ARENA_FLOW_SEQ_SLOTS], ArenaEscapeTraceSeq());
+        }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
     }
 
     END_QCALL;
@@ -1622,6 +1637,14 @@ extern "C" int QCALLTYPE GCInterface_ArenaFlowClose(UINT32 token, INT64* bytes, 
 
     BEGIN_QCALL;
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    NewArrayHolder<ArenaEscapeTraceEntry> trace;
+    NewArrayHolder<MethodDesc*> traceMethods;
+    NewArrayHolder<DWORD> traceOffsets;
+    int traceCount = 0;
+    int traceDropped = 0;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+    {
     GCX_COOP();
     if (GCHeapUtilities::IsArenaScopeSupported())
     {
@@ -1636,7 +1659,34 @@ extern "C" int QCALLTYPE GCInterface_ArenaFlowClose(UINT32 token, INT64* bytes, 
         result = GCHeapUtilities::GetGCHeap()->ArenaFlowClose(pGCAllocContext, token, flags, &flowBytes);
         *bytes = (INT64)flowBytes;
         pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+        if ((g_arena_escape_trace != 0) && (result != 0))
+        {
+            trace = new ArenaEscapeTraceEntry[ARENA_ESCAPE_FLOW_MAX];
+            traceMethods = new MethodDesc*[ARENA_ESCAPE_FLOW_MAX];
+            traceOffsets = new DWORD[ARENA_ESCAPE_FLOW_MAX];
+            traceCount = ArenaEscapeTraceTake(trace, ARENA_ESCAPE_FLOW_MAX,
+                VolatileLoad(&s_arenaFlowBeginSeq[token % ARENA_FLOW_SEQ_SLOTS]), &traceDropped);
+            for (int i = 0; i < traceCount; i++)
+            {
+                EECodeInfo codeInfo((PCODE)trace[i].ret);
+                traceMethods[i] = (trace[i].path == ARENA_TRACE_PATH_JIT) && codeInfo.IsValid() ? codeInfo.GetMethodDesc() : NULL;
+                traceOffsets[i] = (traceMethods[i] != NULL) ? codeInfo.GetRelOffset() : 0;
+            }
+        }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
     }
+    }
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    if ((g_arena_escape_trace != 0) && (result != 0))
+    {
+        ArenaReportStoreEscapes(trace, traceMethods, traceOffsets, traceCount, 0, token);
+        fprintf(stderr, "ARENA FLOW-CLOSE token=%u reset=%d attached=%d maxattached=%d bytes=%lld escapes=%d lost=%d\n",
+            (unsigned)token, (result >> 1) & 1, (result >> 8) & 0xFF, (result >> 16) & 0xFF, (long long)*bytes, traceCount, traceDropped);
+        fflush(stderr);
+    }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+    result &= 1;
 
     END_QCALL;
 
