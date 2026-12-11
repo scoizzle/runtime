@@ -1439,9 +1439,9 @@ namespace
                 dst = genName;
             }
             SString line;
-            line.Printf("ARENA STORE-ESCAPE token=%u seq=%lld thread=%u path=%s first=%d method=%s stored=%s dst=%s\n",
+            line.Printf("ARENA STORE-ESCAPE token=%u seq=%lld thread=%u path=%s first=%d method=%s stored=%s dst=%s ref=%p dstaddr=%p\n",
                 (unsigned)token, (long long)e->seq, (unsigned)e->thread, paths[e->path & 3], (e->oldEscape == GC_ARENA_ESC_CLEAN) ? 1 : 0,
-                where.GetUTF8(), stored.GetUTF8(), dst);
+                where.GetUTF8(), stored.GetUTF8(), dst, e->ref, e->dst);
             const UTF8* text = line.GetUTF8();
             fwrite(text, 1, strlen(text), stderr);
         }
