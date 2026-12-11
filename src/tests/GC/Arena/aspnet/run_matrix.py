@@ -177,6 +177,17 @@ for _mb in (16, 24, 32, 48, 64, 96, 128, 192, 256, 288, 320, 352, 384, 448, 512,
     _g = {"DOTNET_GCgen0size": hex(_mb << 20), "DOTNET_GCgen0MaxBudget": hex(_mb << 20)}
     FLOW_CONFIGS["FGw%d" % _mb] = ("arena", dict(WKS, **_g), ["/heavy-work"], [64], {"isServerGC": False, "concurrent": False})
     FLOW_CONFIGS["FGs%d" % _mb] = ("arena", dict(SVR, **_g), ["/heavy-work"], [64], {"isServerGC": True, "concurrent": False})
+# Pause against memory (t3/arena-measure, 11 December): flows with the pending budget lowered to
+# <MB> (GCArenaFlowPendingBudget; GCArenaFlowPendingRegions raised so that the bytes decide), so that
+# they collect more often and hold less; FPw workstation, FPs server GC; -s0: private regions only.
+for _mb in (1, 2, 4, 6, 8, 12, 16, 20, 24, 32, 36, 40, 44, 48, 56, 64, 96, 128):
+    _p = {"DOTNET_GCArenaFlowPendingBudget": hex(_mb << 20), "DOTNET_GCArenaFlowPendingRegions": "0x2000"}
+    FLOW_CONFIGS["FPw%d" % _mb] = ("arena", dict(WKS, **UXS, **FLOW, **_p), ["/heavy-work-flow"], [64], {"isServerGC": False, "concurrent": False})
+    FLOW_CONFIGS["FPs%d" % _mb] = ("arena", dict(SVR, **UXS, **FLOW, **_p), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
+    FLOW_CONFIGS["FPw%ds0" % _mb] = ("arena", dict(WKS, **UXS, **FLOW, **_p, DOTNET_GCArenaFlowShared="0"), ["/heavy-work-flow"], [64], {"isServerGC": False, "concurrent": False})
+    FLOW_CONFIGS["FPs%ds0" % _mb] = ("arena", dict(SVR, **UXS, **FLOW, **_p, DOTNET_GCArenaFlowShared="0"), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
+FLOW_CONFIGS["FW4s0x"] = ("arena", dict(WKS, **UXS, **FLOW, DOTNET_GCArenaFlowShared="0"), ["/heavy-work-flow"], [64], {"isServerGC": False, "concurrent": False})
+FLOW_CONFIGS["FW5s0x"] = ("arena", dict(SVR, **UXS, **FLOW, DOTNET_GCArenaFlowShared="0"), ["/heavy-work-flow"], [64], {"isServerGC": True, "concurrent": False})
 FLOW_DEFAULT = "FW1,FW2,FW3,FW4"
 HEAVY_SAFETY_ENDPOINTS = ["/heavy-sync-scoped", "/heavy-json-scoped", "/json-scoped", "/sync-scoped"]
 
