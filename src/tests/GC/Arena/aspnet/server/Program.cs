@@ -114,6 +114,7 @@ app.MapGet("/file-flow", static async () => { var held = new int[8]; byte[] b = 
 app.MapGet("/tcs-flow", static async () => { var held = new int[8]; int r = await Measure.CompleteElsewhere(); return held.Length + r; });
 app.MapGet("/whenall-flow", static async () => { var held = new int[8]; await Task.WhenAll(Task.Delay(1), Task.Delay(1), Task.Delay(1), Task.Delay(1)); return held.Length; });
 app.MapPost("/body-flow", static (HttpContext ctx) => Measure.Echo(ctx));
+app.MapGet("/heavy-late-flow", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.WorkLate(ctx, log));
 app.MapGet("/heavy-work-old-flow", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.WorkOld(ctx, log));
 app.MapGet("/fire-flow", static () => { var held = new int[8]; _ = Measure.Background(held); return held.Length; });
 app.MapGet("/heavy-sync", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: false));
@@ -385,6 +386,20 @@ static class Heavy
         LogBuilt(log, order);
         bool slow = SlowEvery > 0 && (Interlocked.Increment(ref s_requests) % SlowEvery) == 0;
         await Task.Delay(slow ? SlowMs : 5);
+        long checksum = Touch(order);
+        LogReserved(log, order);
+        byte[] buf = ArrayPool<byte>.Shared.Rent(SummaryBufferSize);
+        int len = Summarise(buf, order, checksum);
+        await Buffered.Write(ctx, buf, len);
+    }
+
+    // /heavy-late-flow (store-and-restore check): the I/O first (Task.Delay(1)), then the same work as
+    // /heavy-work, built after the resume.
+    public static async Task WorkLate(HttpContext ctx, ILogger<OrderService> log)
+    {
+        await Task.Delay(1);
+        var order = Build(customerId: 42);
+        LogBuilt(log, order);
         long checksum = Touch(order);
         LogReserved(log, order);
         byte[] buf = ArrayPool<byte>.Shared.Rent(SummaryBufferSize);
