@@ -3,5 +3,13 @@
     <TargetFramework>net12.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <DefaultItemExcludes>$(DefaultItemExcludes);bin/**;obj/**;bin-ra/**;obj-ra/**</DefaultItemExcludes>
+  </PropertyGroup>
+  <!-- RUNTIME_ASYNC=1 (t3/arena-measure): compile async methods as runtime-async methods, in a
+       separate output directory (pass -p:BaseIntermediateOutputPath=obj-ra/ -p:BaseOutputPath=bin-ra/);
+       the default build keeps compiler state machines as before. -->
+  <PropertyGroup Condition="'$(RUNTIME_ASYNC)' == '1'">
+    <Features>$(Features);runtime-async=on</Features>
+    <DefineConstants>$(DefineConstants);RUNTIME_ASYNC</DefineConstants>
   </PropertyGroup>
 </Project>

@@ -104,6 +104,18 @@ app.MapGet("/work-flow", static async (OrderService svc, ILogger<OrderService> l
     log.LogInformation("Reserved inventory for order {OrderId} total {Total}", order.OrderId, order.Total);
     return order;
 });
+// Escape measurement (t3/arena-measure): each endpoint awaits one kind of operation inside the
+// flow FlowMiddleware begins (the path ends in -flow); a small array allocated before the await
+// is used after it, so the suspended frame holds a flow object.
+Measure.Init();
+app.MapGet("/delay-flow", static async () => { var held = new int[8]; await Task.Delay(1); return held.Length; });
+app.MapGet("/http-flow", static async () => { var held = new int[8]; string s = await Measure.Http.GetStringAsync("/ctl/ping"); return held.Length + s.Length; });
+app.MapGet("/file-flow", static async () => { var held = new int[8]; byte[] b = await File.ReadAllBytesAsync(Measure.FilePath); return held.Length + b.Length; });
+app.MapGet("/tcs-flow", static async () => { var held = new int[8]; int r = await Measure.CompleteElsewhere(); return held.Length + r; });
+app.MapGet("/whenall-flow", static async () => { var held = new int[8]; await Task.WhenAll(Task.Delay(1), Task.Delay(1), Task.Delay(1), Task.Delay(1)); return held.Length; });
+app.MapPost("/body-flow", static (HttpContext ctx) => Measure.Echo(ctx));
+app.MapGet("/heavy-work-old-flow", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.WorkOld(ctx, log));
+app.MapGet("/fire-flow", static () => { var held = new int[8]; _ = Measure.Background(held); return held.Length; });
 app.MapGet("/heavy-sync", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: false));
 app.MapGet("/heavy-sync-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: true));
 app.MapGet("/heavy-json", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: false));
@@ -123,6 +135,68 @@ public sealed record Item(int Id, string Name, double Value, bool Flag);
 // non-inlined frame, so when the scope closes no local of the closing thread refers into it;
 // only the pooled array and the byte count cross the boundary; the response is written after the
 // scope has closed. Nothing is awaited while a scope is open.
+// Escape measurement helpers (t3/arena-measure). Everything here is created at startup, outside
+// any flow, so that a flow's escapes are its own.
+static class Measure
+{
+    public static HttpClient Http = null!;
+    public static string FilePath = null!;
+    static readonly System.Collections.Concurrent.BlockingCollection<TaskCompletionSource<int>> s_pending = new();
+
+    public static void Init()
+    {
+        string url = (Environment.GetEnvironmentVariable("ASPNETCORE_URLS") ?? "http://127.0.0.1:5077").Split(';')[0];
+        Http = new HttpClient { BaseAddress = new Uri(url) };
+        FilePath = Path.Combine(Path.GetTempPath(), "arena-measure-" + Environment.ProcessId + ".txt");
+        File.WriteAllBytes(FilePath, new byte[2048]);
+        var t = new Thread(Complete) { IsBackground = true, Name = "tcs completer" };
+        t.Start();
+    }
+
+    // Completes each pending source on this thread about 1 ms after it was queued.
+    static void Complete()
+    {
+        while (true)
+        {
+            var tcs = s_pending.Take();
+            Thread.Sleep(1);
+            tcs.SetResult(1);
+            while (s_pending.TryTake(out tcs)) tcs.SetResult(1);
+        }
+    }
+
+    public static Task<int> CompleteElsewhere()
+    {
+        var tcs = new TaskCompletionSource<int>();
+        s_pending.Add(tcs);
+        return tcs.Task;
+    }
+
+    // /body-flow: read the whole request body from Kestrel's pipe, write its length back through it.
+    public static async Task Echo(HttpContext ctx)
+    {
+        long n = 0;
+        while (true)
+        {
+            var r = await ctx.Request.BodyReader.ReadAsync();
+            n += r.Buffer.Length;
+            ctx.Request.BodyReader.AdvanceTo(r.Buffer.End);
+            if (r.IsCompleted) break;
+        }
+        var w = ctx.Response.BodyWriter;
+        System.Buffers.Text.Utf8Formatter.TryFormat(n, w.GetSpan(32), out int len);
+        w.Advance(len);
+        await w.FlushAsync();
+    }
+
+    // /fire-flow: started inside the flow and not awaited; still suspended when the flow closes.
+    public static async Task Background(int[] held)
+    {
+        await Task.Delay(5);
+        held[0]++;
+    }
+}
+
 static class Buffered
 {
     public const int BufferSize = 16 * 1024; // responses are about 2.5-3.5 KB
@@ -318,6 +392,21 @@ static class Heavy
         await Buffered.Write(ctx, buf, len);
     }
 
+    // /heavy-work-old-flow: Work compiled as a compiler state machine even when the project
+    // builds runtime-async methods (RUNTIME_ASYNC=1).
+    [System.Runtime.CompilerServices.RuntimeAsyncMethodGeneration(false)]
+    public static async Task WorkOld(HttpContext ctx, ILogger<OrderService> log)
+    {
+        var order = Build(customerId: 42);
+        LogBuilt(log, order);
+        await Task.Delay(5);
+        long checksum = Touch(order);
+        LogReserved(log, order);
+        byte[] buf = ArrayPool<byte>.Shared.Rent(SummaryBufferSize);
+        int len = Summarise(buf, order, checksum);
+        await Buffered.Write(ctx, buf, len);
+    }
+
     public static Task Sync(HttpContext ctx, ILogger<OrderService> log, bool scoped)
     {
         byte[] buf = ArrayPool<byte>.Shared.Rent(SummaryBufferSize);
@@ -458,11 +547,21 @@ static class FlowMiddleware
         // Created before the flow begins: the request's Task, held by Kestrel and Hosting frames
         // that outlive the flow, is not one of its objects.
         var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+#if RUNTIME_ASYNC
+        _ = RunInFlow(ctx, next, done);
+#else
         RunInFlow(ctx, next, done);
+#endif
         return done.Task;
     }
 
+    // RUNTIME_ASYNC: async void has no runtime-async form, so the method that owns the flow is
+    // async Task there (its Task is discarded; it never throws).
+#if RUNTIME_ASYNC
+    static async Task RunInFlow(HttpContext ctx, RequestDelegate next, TaskCompletionSource done)
+#else
     static async void RunInFlow(HttpContext ctx, RequestDelegate next, TaskCompletionSource done)
+#endif
     {
         Exception? error = null;
         string path = ctx.Request.Path.Value ?? "";
@@ -1198,5 +1297,16 @@ static class Instr
         if (sorted.Length == 0) return 0;
         int i = (int)Math.Ceiling(q * sorted.Length) - 1;
         return sorted[Math.Clamp(i, 0, sorted.Length - 1)];
+    }
+}
+
+namespace System.Runtime.CompilerServices
+{
+    // The compiler's opt-out from runtime-async generation, for /heavy-work-old-flow. CoreLib's
+    // copy is internal; the compiler recognises the attribute by name.
+    [AttributeUsage(AttributeTargets.Method)]
+    sealed class RuntimeAsyncMethodGenerationAttribute(bool runtimeAsync) : Attribute
+    {
+        public bool RuntimeAsync { get; } = runtimeAsync;
     }
 }

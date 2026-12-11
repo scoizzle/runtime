@@ -1,5 +1,6 @@
 // Closed-loop HTTP/1.1 keep-alive load generator.
 // Usage: Client --url http://127.0.0.1:5077 --path /json --conc 8 --warmup 10 --duration 20 --out run.json
+//        [--count N: measure N requests instead of a duration] [--body N: POST N bytes instead of GET]
 using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
@@ -13,6 +14,8 @@ int conc = int.Parse(opts.GetValueOrDefault("conc", "8"));
 double warmup = double.Parse(opts.GetValueOrDefault("warmup", "10"));
 double duration = double.Parse(opts.GetValueOrDefault("duration", "20"));
 string? outFile = opts.GetValueOrDefault("out");
+long count = long.Parse(opts.GetValueOrDefault("count", "0"));
+byte[]? body = int.TryParse(opts.GetValueOrDefault("body"), out int bodyBytes) && bodyBytes > 0 ? new byte[bodyBytes] : null;
 
 HttpClient MakeClient(int maxConn) => new(new SocketsHttpHandler
 {
@@ -48,7 +51,10 @@ async Task Worker(int w)
         long t0 = Stopwatch.GetTimestamp();
         try
         {
-            using var resp = await load.GetAsync(path, HttpCompletionOption.ResponseContentRead);
+            if (count > 0 && Volatile.Read(ref phase) == 1 && Interlocked.Read(ref measuredCount) >= count) { await Task.Delay(1); continue; }
+            using var resp = body is null
+                ? await load.GetAsync(path, HttpCompletionOption.ResponseContentRead)
+                : await load.PostAsync(path, new ByteArrayContent(body));
             if (resp.StatusCode != HttpStatusCode.OK) Interlocked.Increment(ref non200);
         }
         catch (Exception) { Interlocked.Increment(ref errors); continue; }
@@ -68,7 +74,10 @@ await Task.Delay(TimeSpan.FromSeconds(warmup));
 var cpu0 = Environment.CpuUsage.TotalTime;
 long ts0 = Stopwatch.GetTimestamp();
 Volatile.Write(ref phase, 1);
-await Task.Delay(TimeSpan.FromSeconds(duration));
+if (count > 0)
+    while (Interlocked.Read(ref measuredCount) < count) await Task.Delay(10);
+else
+    await Task.Delay(TimeSpan.FromSeconds(duration));
 string dump = await ctl.GetStringAsync("/ctl/dump");
 Volatile.Write(ref phase, 2);
 double wall = Stopwatch.GetElapsedTime(ts0).TotalSeconds;
