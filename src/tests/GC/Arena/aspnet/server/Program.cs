@@ -119,6 +119,8 @@ app.MapGet("/heavy-work-old-flow", static (HttpContext ctx, ILogger<OrderService
 app.MapGet("/fire-flow", static () => { var held = new int[8]; _ = Measure.Background(held); return held.Length; });
 app.MapGet("/heavy-sync", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: false));
 app.MapGet("/heavy-sync-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: true));
+app.MapGet("/heavy-late", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Late(ctx, log, scoped: false));
+app.MapGet("/heavy-late-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Late(ctx, log, scoped: true));
 app.MapGet("/heavy-json", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: false));
 app.MapGet("/heavy-json-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: true));
 
@@ -437,6 +439,14 @@ static class Heavy
             len = SyncBody(buf, log);
         }
         return Buffered.Write(ctx, buf, len);
+    }
+
+    // /heavy-late, /heavy-late-scoped (final campaign): the I/O first (Task.Delay(1)), then /heavy-sync's
+    // work after the resume. The scope opens after the resume, so it is a serial scope.
+    public static async Task Late(HttpContext ctx, ILogger<OrderService> log, bool scoped)
+    {
+        await Task.Delay(1);
+        await Sync(ctx, log, scoped);
     }
 
     public static Task Json(HttpContext ctx, ILogger<OrderService> log, bool scoped)
