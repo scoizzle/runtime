@@ -740,8 +740,14 @@ DWORD SyncBlockCache::NewSyncBlockSlot(Object *obj)
     SyncTableEntry::GetSyncTableEntry() [indexNewEntry].m_Object = obj;
 
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
-    // The sync table refers to obj from now on: an escape if it is in an arena scope.
-    ArenaNoteSyncBlockEntry(obj);
+    // The sync table refers to obj from now on: an escape if it is in an arena
+    // scope. The table test is inlined here: with the feature off the path
+    // costs one load of an init-only pointer and one predictable branch, and
+    // no call at all (STRIP-NOTES (b) 7).
+    if (g_arena_escape_table != nullptr)
+    {
+        ArenaNoteSyncBlockEntry(obj);
+    }
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
 
     _ASSERTE(indexNewEntry != 0);

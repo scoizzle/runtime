@@ -261,6 +261,15 @@ namespace System.Runtime.CompilerServices
                 // Therefore we do not need to worry about IsFlowSuppressed
                 StackState->LeafExecutionContext = curThread._executionContext;
                 StackState->LeafSynchronizationContext = curThread._synchronizationContext;
+
+                // An arena scope opened in this activation does not outlive its suspension
+                // (System.Runtime.ArenaScope, rule O3). The suspension of another activation (a call that
+                // was not awaited) leaves the opener's scope alone. One load and a branch when the thread
+                // has no scope.
+                if (curThread._arenaScopeActive && (curThread._arenaScopeActivation == (nint)StackState))
+                {
+                    System.Runtime.ArenaScope.SpillAtSuspension(curThread);
+                }
             }
 
             // At the start of an async chain (task-returning thunk or DispatchContinuations) this function
@@ -314,6 +323,9 @@ namespace System.Runtime.CompilerServices
 
         [ThreadStatic]
         private static RuntimeAsyncAwaitState t_runtimeAsyncAwaitState;
+
+        // The runtime-async activation current on this thread (a RuntimeAsyncStackState*), 0 outside any.
+        internal static unsafe nint CurrentRuntimeAsyncActivation => (nint)t_runtimeAsyncAwaitState.StackState;
 
         internal static void ReturnTaskContinuation(RuntimeAsyncTaskContinuation continuation)
         {

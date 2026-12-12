@@ -284,6 +284,7 @@ static const Entry s_RuntimeHelpers[] =
     DllImportEntry(GCInterface_ReRegisterForFinalize)
     DllImportEntry(GCInterface_RefreshMemoryLimit)
     DllImportEntry(GCInterface_RegisterFrozenSegment)
+    DllImportEntry(GCInterface_SpillArenaScope)
     DllImportEntry(GCInterface_StartNoGCRegion)
     DllImportEntry(GCInterface_UnregisterFrozenSegment)
     DllImportEntry(GCInterface_WaitForFullGCApproach)

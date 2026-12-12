@@ -110,6 +110,10 @@ namespace System
         internal static safe partial void _ExitArenaScope();
 
         [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_SpillArenaScope")]
+        internal static safe partial void _SpillArenaScope();
+
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_GetArenaCounter")]
         internal static safe partial long _GetArenaCounter(int id);
 

@@ -257,7 +257,18 @@ internal static class Program
             // more than 2 of whose last 16 closes folded; every sub-test keeps at most 2 of 16
             // its closes folding, so no enter may have been made inert.
             s_test = "wrong-hint";
-            Check(C(WrongHintInert) == 0, $"the wrong-hint bound made {C(WrongHintInert)} enters inert (counter 74)");
+            if (s_stress)
+            {
+                // --stress (GC stress): a collection can run at any instruction and every collection folds
+                // the open scope if it holds objects, so the wrong-hint bound pauses the thread as a matter
+                // of course; how many scopes opened or reset says nothing there. Reported, not required.
+                Console.WriteLine($"STRESS: counter 74 (enters the wrong-hint bound made inert) {C(WrongHintInert)}, counter 85 (inert by a background GC) {C(85)}, " +
+                                  $"scopes opened (1) {C(ScopesOpened)}, closed (2) {C(ScopesClosed)}, reset (32) {C(RegionsResetAtClose)}, folded by a GC (8) {C(8)}");
+            }
+            else
+            {
+                Check(C(WrongHintInert) == 0, $"the wrong-hint bound made {C(WrongHintInert)} enters inert (counter 74)");
+            }
 
             if (s_verify)
             {
@@ -710,12 +721,14 @@ internal static class Program
                 string where = $"pass {h} byte[{length}]";
                 bool entered = Enter();
                 long sum = Graph(length, 20);
+                int gcs0 = GC.CollectionCount(0), gcs1 = GC.CollectionCount(1);
                 byte[] b = new byte[length];
                 int gen = GC.GetGeneration(b);
+                int during0 = GC.CollectionCount(0) - gcs0, during1 = GC.CollectionCount(1) - gcs1;
                 b[0] = (byte)length;
                 b[length - 1] = (byte)(length >> 8);
                 sum += Graph(length + 1, 20);
-                if (gen == 2)
+                if ((gen == 2) && (length >= lohMin))
                 {
                     kept[keptCount++] = b;
                 }
@@ -731,7 +744,12 @@ internal static class Program
                 }
                 else
                 {
-                    Check(gen != 2, $"{where}: a small object was allocated on the large object heap");
+                    // Under --stress (GC stress) collections run between the allocation and the look at
+                    // its generation the first time this code runs, and two of them, the second of gen1
+                    // or higher, promote a small object to generation 2 (seen: 17 collections, one of
+                    // them gen2, in between; never with fewer than two in 301 looks). Only then.
+                    Check((gen != 2) || (s_stress && (during0 >= 2) && (during1 >= 1)),
+                          $"{where}: a small object was allocated on the large object heap ({during0} collections, {during1} of gen1 or higher, between the allocation and the look)");
                 }
             }
         }
@@ -753,9 +771,22 @@ internal static class Program
     {
         for (int length = 84_900; length < 86_000; length++)
         {
-            if (GC.GetGeneration(new byte[length]) == 2)
+            // Only a look with no collection between the allocation and it counts: collections in
+            // between can promote a small array to generation 2 (GC stress: this returned 84,908 once,
+            // and the boundary test then took small arrays for large ones).
+            while (true)
             {
-                return length;
+                int gcs = GC.CollectionCount(0);
+                int gen = GC.GetGeneration(new byte[length]);
+                if (GC.CollectionCount(0) != gcs)
+                {
+                    continue;
+                }
+                if (gen == 2)
+                {
+                    return length;
+                }
+                break;
             }
         }
         return 84_976;
@@ -886,7 +917,11 @@ internal static class Program
         Check(mismatches == 0, $"{mismatches} of {Scopes} scopes had a wrong checksum");
         if (s_active)
         {
-            Check(C(ScopesOpened) - c1 == Scopes && C(ScopesClosed) - c2 == Scopes, "counters 1/2 did not grow by the scope count");
+            // Under --stress the wrong-hint bound may have made enters inert (see the end of Main):
+            // every scope that opened must still have closed.
+            long opened = C(ScopesOpened) - c1, closed = C(ScopesClosed) - c2;
+            Check(s_stress ? ((opened == closed) && (opened <= Scopes)) : ((opened == Scopes) && (closed == Scopes)),
+                  $"counters 1/2 did not grow by the scope count: {opened} opened, {closed} closed, {Scopes} scopes");
             // A ~100 KB scope takes about four 32 KB arena quanta
             // (the arena quantum) through the slow path.
             CheckReset(d34 <= Scopes * 5, $"counter 34 grew by {d34} over {Scopes} scopes");
@@ -898,7 +933,18 @@ internal static class Program
             CheckReset(d32 == Scopes, $"counter 32 grew by {d32}, expected {Scopes}");
             CheckReset(d33 >= Scopes * 80_000L, $"counter 33 grew by only {d33}");
             CheckReset(d6 == 0, $"counter 6 grew by {d6} in reuse mode");
-            CheckReset(cc0After == cc0, $"{cc0After - cc0} gen0 GCs during {Scopes} reused scopes");
+            // The reset budget starts ordinary gen0 GCs during a long reset
+            // loop (gc_heap::arena_update_reset_gc_budget: four gen0 budgets,
+            // clamped to at most 1 GB). They must not cost the cached region,
+            // which the region count above checks. A GC never folds these
+            // clean scopes (counter 6 above), so the count can only come from
+            // the budget; allow the rounding of a budget that moves at each GC.
+            long genBudget = (long)typeof(GC).GetMethod("GetGenerationBudget", Flags)!
+                .Invoke(null, new object[] { 0 })!;
+            long resetBudget = Math.Min(Math.Max(4 * genBudget, genBudget), 0x40000000);
+            long expectedGcs = resetBudget > 0 ? d33 / resetBudget : 0;
+            CheckReset(cc0After - cc0 <= expectedGcs + 2,
+                $"{cc0After - cc0} gen0 GCs during {Scopes} reused scopes, expected at most {expectedGcs + 2} from the reset budget of {resetBudget}");
         }
         else if (s_active)
         {

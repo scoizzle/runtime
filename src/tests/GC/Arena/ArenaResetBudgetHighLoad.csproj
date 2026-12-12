@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): the reset budget, case high-load (workstation GC, high memory load: one gen0 budget).
+       The arena switches are process-wide runtime configuration, so the test sets them here. -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+    <CLRTestExecutionArguments>--case high-load</CLRTestExecutionArguments>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaResetBudget.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaScopes" Value="1" />
+    <!-- High memory load at every GC: a 256 MB hard limit and the high memory load threshold at 1 percent. -->
+    <CLRTestEnvironmentVariable Include="DOTNET_GCHeapHardLimit" Value="0x10000000" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCHighMemPercent" Value="1" />
+    <!-- gen0 at 1 MB per heap, so the bound (20 gen0 budgets) is far below the 1 GB backstop. -->
+    <CLRTestEnvironmentVariable Include="DOTNET_GCgen0size" Value="0x100000" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCGen0MaxBudget" Value="0x100000" />
+  </ItemGroup>
+</Project>

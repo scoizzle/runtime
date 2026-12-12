@@ -108,8 +108,6 @@ EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionShrSrc();
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_EscapeTable();
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionToGeneration();
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionShrDest();
-EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_Lower();
-EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_Upper();
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_CardTable();
 #ifdef FEATURE_MANUALLY_MANAGED_CARD_BUNDLES
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_CardBundleTable();
@@ -322,6 +320,21 @@ int WriteBarrierManager::ChangeWriteBarrierTo(WriteBarrierType newWriteBarrier, 
     stompWBCompleteActions |= UpdateEphemeralBounds(true);
     stompWBCompleteActions |= UpdateWriteWatchAndCardTableLocations(true, false);
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    // Arena scope prototype (background GC stage 2a): publish to the GC
+    // whether the arena escape-recording flavour is now the installed barrier.
+    // This is the only place the JIT barrier changes, and the runtime is
+    // suspended here (suspended above when the caller had not). The GC checks
+    // it fatally on every successful enter and at both ends of a background
+    // GC. Barriers installed before the GC heap is published are never the
+    // arena flavour.
+    if (GCHeapUtilities::IsGCHeapInitialized())
+    {
+        GCHeapUtilities::GetGCHeap()->ArenaNoteBarrierFlavour(
+            m_currentWriteBarrier == WRITE_BARRIER_ARENA_REGIONS64);
+    }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
     return stompWBCompleteActions;
 }
 
@@ -533,9 +546,6 @@ int WriteBarrierManager::UpdateEphemeralBounds(bool isRuntimeSuspended)
         case WRITE_BARRIER_POSTGROW64:
         case WRITE_BARRIER_BYTE_REGIONS64:
         case WRITE_BARRIER_BIT_REGIONS64:
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
-        case WRITE_BARRIER_ARENA_REGIONS64:
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
         case WRITE_BARRIER_WRITE_WATCH_POSTGROW64:
         case WRITE_BARRIER_WRITE_WATCH_BYTE_REGIONS64:
@@ -558,6 +568,14 @@ int WriteBarrierManager::UpdateEphemeralBounds(bool isRuntimeSuspended)
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
             break;
 #endif // FEATURE_SVR_GC
+
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+        case WRITE_BARRIER_ARENA_REGIONS64:
+            // The arena barrier checks the heap bounds once (g_lowest_address,
+            // g_highest_address) and then compares region generations; it has
+            // no ephemeral lower/upper constant to patch.
+            break;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
 
         default:
             UNREACHABLE_MSG("unexpected m_currentWriteBarrier in UpdateEphemeralBounds");
@@ -706,6 +724,29 @@ int WriteBarrierManager::SwitchToWriteWatchBarrier(bool isRuntimeSuspended)
             newWriteBarrierType = WRITE_BARRIER_WRITE_WATCH_BIT_REGIONS64;
             break;
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+        case WRITE_BARRIER_ARENA_REGIONS64:
+            // Arena scope prototype (background GC stage 2a): no arena region
+            // exists during a background GC (the GC's gate), and the arena
+            // flavour records escapes but does not track writes for the
+            // background GC's mark. Use the stock write-watch region barrier
+            // for the background GC; SwitchToNonWriteWatchBarrier puts the
+            // arena flavour back at its final mark, before the gate clears.
+            //
+            // Test hook 3 (GCArenaBgcTest, Checked builds only): leave the
+            // arena flavour installed. The GC's check after EnableForGCHeap
+            // must stop the process ('arena write barrier still installed at
+            // a background GC start').
+            if (GCHeapUtilities::IsGCHeapInitialized() &&
+                (GCHeapUtilities::GetGCHeap()->GetArenaCounter(
+                    nullptr, GC_ARENA_BGC_TEST_HOOK) == 3))
+            {
+                return SWB_PASS;
+            }
+            newWriteBarrierType = WRITE_BARRIER_WRITE_WATCH_BIT_REGIONS64;
+            break;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
         default:
             UNREACHABLE();
     }
@@ -741,7 +782,17 @@ int WriteBarrierManager::SwitchToNonWriteWatchBarrier(bool isRuntimeSuspended)
             break;
 
         case WRITE_BARRIER_WRITE_WATCH_BIT_REGIONS64:
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+            // Arena scope prototype (background GC stage 2a): the escape
+            // table is still installed (this branch never disarms), so the
+            // arena flavour goes back at the background GC's final mark, long
+            // before the gate clears and a scope can open.
+            newWriteBarrierType = (g_arena_escape_table != nullptr)
+                ? WRITE_BARRIER_ARENA_REGIONS64
+                : WRITE_BARRIER_BIT_REGIONS64;
+#else
             newWriteBarrierType = WRITE_BARRIER_BIT_REGIONS64;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
             break;
 
         default:
@@ -864,8 +915,9 @@ void WriteBarrierManager::Validate()
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_HeapHigh, 2)) & 0x7) == 0);
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_EscapeTable, 2)) & 0x7) == 0);
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_RegionToGeneration, 2)) & 0x7) == 0);
-    _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_Lower, 2)) & 0x7) == 0);
-    _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_Upper, 2)) & 0x7) == 0);
+    // The arena barrier does not test the ephemeral bounds again: the heap
+    // bounds above already proved the reference addressable, and the region
+    // generations replace the ephemeral compare (see the .S).
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_CardTable, 2)) & 0x7) == 0);
 #ifdef FEATURE_MANUALLY_MANAGED_CARD_BUNDLES
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_CardBundleTable, 2)) & 0x7) == 0);
@@ -1056,8 +1108,6 @@ void WriteBarrierManager::UpdatePatchLocations(WriteBarrierType newWriteBarrier)
             m_pArenaEscapeTableImmediate = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_EscapeTable, 2);
             m_pRegionToGenTableImmediate = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_RegionToGeneration, 2);
             m_pRegionShrDest             = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_RegionShrDest, 3);
-            m_pLowerBoundImmediate       = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_Lower, 2);
-            m_pUpperBoundImmediate       = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_Upper, 2);
             m_pCardTableImmediate        = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_CardTable, 2);
             m_pArenaRegionShrSame        = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_RegionShrSame, 3);
 
@@ -1066,8 +1116,6 @@ void WriteBarrierManager::UpdatePatchLocations(WriteBarrierType newWriteBarrier)
             _ASSERTE_ALL_BUILDS(0xf0f0f0f0f0f0f0f0 == *(UINT64*)m_pArenaHeapHighImmediate);
             _ASSERTE_ALL_BUILDS(0xf0f0f0f0f0f0f0f0 == *(UINT64*)m_pArenaEscapeTableImmediate);
             _ASSERTE_ALL_BUILDS(0xf0f0f0f0f0f0f0f0 == *(UINT64*)m_pRegionToGenTableImmediate);
-            _ASSERTE_ALL_BUILDS(0xf0f0f0f0f0f0f0f0 == *(UINT64*)m_pLowerBoundImmediate);
-            _ASSERTE_ALL_BUILDS(0xf0f0f0f0f0f0f0f0 == *(UINT64*)m_pUpperBoundImmediate);
             _ASSERTE_ALL_BUILDS(0xf0f0f0f0f0f0f0f0 == *(UINT64*)m_pCardTableImmediate);
             _ASSERTE_ALL_BUILDS(              0x16 == *(UINT8 *)m_pRegionShrSrc);
             _ASSERTE_ALL_BUILDS(              0x16 == *(UINT8 *)m_pRegionShrDest);

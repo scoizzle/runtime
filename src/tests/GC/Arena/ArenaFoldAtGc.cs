@@ -61,6 +61,8 @@ internal static class Program
     private const int BytesReclaimedAtClose = 33;
     private const int SlowPathAllocs = 34;
     private const int WrongHintInert = 74;
+    private const int BgcStarts = 86;
+    private const int CollectionFolds = -12;   // this thread's scopes taken by a collection
 
     private const int Count = 4000;     // about 200 KB per graph
 
@@ -136,7 +138,7 @@ internal static class Program
     {
         long seed = how.GetHashCode() & 0xffff;
         GC.Collect();
-        long c6 = C(RegionsFoldedExit), c8 = C(RegionsFoldedGc);
+        long c6 = C(RegionsFoldedExit), c8 = C(RegionsFoldedGc), c86 = C(BgcStarts), taken = C(CollectionFolds);
         long c32 = C(RegionsResetAtClose), c33 = C(BytesReclaimedAtClose);
 
         bool entered = s_enter();
@@ -172,9 +174,25 @@ internal static class Program
                 // this frame at the close, so the close folds it (the close
                 // check finds the root).
                 Check(c8After == c8, $"a collection folded a scope that held nothing (counter 8); {counters}");
-                Check(c34Close > c34AfterGc, $"a scope that held nothing at the collection did not allocate from an arena after it (counter 34); {counters}");
-                Check((C(RegionsFoldedExit) > c6) && (C(RegionsResetAtClose) == c32),
-                    $"the close of a scope whose arena graph is still referenced did not fold it; {counters}");
+                // With background GC on the collection asked for can be carried out as a background GC (or
+                // one can start during the second graph). The scope held nothing, so it was not folded, but
+                // no scope takes a region while a background GC runs: its next allocation spilled it, and
+                // its close then folds and resets nothing. Accepted only when a background GC started
+                // inside the scope (counter 86) and the GC counted the scope as taken by a collection.
+                bool spilled = (C(BgcStarts) != c86) && (C(CollectionFolds) - taken == 1);
+                Check(C(RegionsResetAtClose) == c32, $"the close of a scope whose arena graph is still referenced reset it; {counters}");
+                if (spilled)
+                {
+                    Console.WriteLine($"{how}-empty-scope: a background GC started inside the scope and spilled it (by design); {counters}");
+                    Check(C(RegionsFoldedExit) == c6, $"the close folded regions of a scope a background GC had spilled; {counters}");
+                }
+                else
+                {
+                    Check(c34Close > c34AfterGc, $"a scope that held nothing at the collection did not allocate from an arena after it (counter 34); {counters}");
+                    Check(C(RegionsFoldedExit) > c6,
+                        $"the close of a scope whose arena graph is still referenced did not fold it, and no background GC spilled it " +
+                        $"(background GC starts +{C(BgcStarts) - c86}, scopes taken by a collection +{C(CollectionFolds) - taken}); {counters}");
+                }
             }
         }
         if (allocateBefore)

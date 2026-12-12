@@ -819,14 +819,6 @@ HRESULT gc_heap::initialize_gc (size_t soh_segment_size,
     hardware_write_watch_api_supported();
 #ifdef BACKGROUND_GC
     bool use_concurrent_gc_p = GCConfig::GetConcurrentGC();
-#ifdef ARENA_SCOPES
-    // Background GC is not supported together with arena scopes. With
-    // GCArenaScopes on, behave as if gcConcurrent=0.
-    if (GCConfig::GetGCArenaScopes())
-    {
-        use_concurrent_gc_p = false;
-    }
-#endif //ARENA_SCOPES
     if (can_use_write_watch_for_gc_heap() && use_concurrent_gc_p)
     {
         gc_can_use_concurrent = true;

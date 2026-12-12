@@ -376,9 +376,13 @@ LEAF_END_MARKED JIT_WriteBarrier_Bit_Region64, _TEXT
 // the store is an escape: the byte is set to GC_ARENA_ESC_STORE (3) if it was
 // GC_ARENA_ESC_CLEAN (1), and the destination's card is set whatever its
 // generation (an arena reads as gen2 to the generation compare below). This
-// check comes before the "destination is gen0" early exit. Patched constants:
-// HeapLow/HeapHigh (g_lowest_address/g_highest_address), EscapeTable, the
-// region shifts, and everything Bit_Region64 patches.
+// check comes before the "destination is gen0" early exit, because a
+// reference from an arena region stored into a gen0 holder would otherwise
+// lose its card and dangle after a reset. Patched constants: HeapLow/HeapHigh
+// (g_lowest_address/g_highest_address), EscapeTable, the region shifts and
+// the card table. The ephemeral lower/upper bounds are not patched: the heap
+// bounds above are the same check for this barrier, and the region generations
+// replace the ephemeral compare, so one bounds check serves the whole store.
         .balign 16
 LEAF_ENTRY JIT_WriteBarrier_Arena_Region64, _TEXT
 
@@ -417,7 +421,14 @@ PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_EscapeTable
         test    ecx, ecx
         jnz     LOCAL_LABEL(Arena_Arena_Region64)
 
+        // The reference is in the heap (checked above) but not in an arena
+        // region: the stock lower/upper bound check is the same check and is
+        // already done, so go straight to the destination generation test and
+        // the old-to-young compare. The common case therefore costs, beyond
+        // the stock barrier, the two heap bound compares and one escape-table
+        // load and test (audit finding 6).
         NOP_2_BYTE // padding for alignment of constant
+        .byte 0x0F, 0x1F, 0x40, 0x00 // four-byte NOP: keeps the region table immediate 8-byte aligned
 PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionToGeneration
         movabs  rax, 0xF0F0F0F0F0F0F0F0
 PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionShrDest
@@ -429,18 +440,6 @@ PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionShrDest
         ret
         NOP_3_BYTE // padding for alignment of constant
     LOCAL_LABEL(NotGen0_Arena_Region64):
-PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_Lower
-        movabs  r9, 0xF0F0F0F0F0F0F0F0
-        cmp     rsi, r9
-        jae     LOCAL_LABEL(NotLow_Arena_Region64)
-        ret
-    LOCAL_LABEL(NotLow_Arena_Region64):
-PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_Upper
-        movabs  r9, 0xF0F0F0F0F0F0F0F0
-        cmp     rsi, r9
-        jb      LOCAL_LABEL(NotHigh_Arena_Region64)
-        ret
-    LOCAL_LABEL(NotHigh_Arena_Region64):
         mov     cl, [rdx + rax]
         cmp     cl, [rdi + rax]
         jb      LOCAL_LABEL(IsOldToYoung_Arena_Region64)

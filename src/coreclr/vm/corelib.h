@@ -914,6 +914,10 @@ DEFINE_FIELD_U(_priority,                 ThreadBaseObject,   m_Priority)
 DEFINE_FIELD_U(_isDead,                   ThreadBaseObject,   m_IsDead)
 DEFINE_FIELD_U(_isThreadPool,             ThreadBaseObject,   m_IsThreadPool)
 DEFINE_FIELD_U(_executionContext,         ThreadBaseObject,   m_ExecutionContext)
+DEFINE_FIELD_U(_arenaScope,               ThreadBaseObject,   m_ArenaScope)
+DEFINE_FIELD_U(_arenaScopeActivation,     ThreadBaseObject,   m_ArenaScopeActivation)
+DEFINE_FIELD_U(_arenaScopeNext,           ThreadBaseObject,   m_ArenaScopeNext)
+DEFINE_FIELD_U(_arenaScopeActive,         ThreadBaseObject,   m_ArenaScopeActive)
 
 
 DEFINE_CLASS_U(Threading,             ExecutionContext,            ExecutionContextObject)

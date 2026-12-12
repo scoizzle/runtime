@@ -1399,8 +1399,12 @@ heap_segment* gc_heap::saved_loh_segment_no_gc = 0;
 
 #ifdef ARENA_SCOPES
 bool         gc_heap::arena_enabled_p = false;
+size_t       gc_heap::arena_reset_gc_budget = (size_t)0x40000000;
 int64_t      gc_heap::arena_reset_bytes_since_gc = 0;
 bool         gc_heap::arena_safe_p = false;
+VOLATILE(bool) gc_heap::arena_bgc_p = false;
+VOLATILE(bool) gc_heap::arena_barrier_installed_p = false;
+size_t       gc_heap::arena_scopes_folded_at_gc_start = 0;
 int64_t      gc_heap::arena_unlocked_alloc_bytes = 0;
 size_t       gc_heap::arena_region_gc_index = SIZE_MAX;
 int32_t      gc_heap::arena_busy_count = 0;
@@ -1430,6 +1434,11 @@ uint8_t*     gc_heap::arena_poison_base = nullptr;
 int32_t      gc_heap::arena_quarantine_lock = 0;
 #endif //MULTIPLE_HEAPS
 #endif //ARENA_CHECKER
+#ifdef _DEBUG
+int          gc_heap::arena_bgc_test_hook = 0;
+int          gc_heap::arena_test_gcs_before_enter_lock = 0;
+bool         gc_heap::arena_test_hook_skip_p = false;
+#endif //_DEBUG
 #endif //ARENA_SCOPES
 
 #ifndef MULTIPLE_HEAPS

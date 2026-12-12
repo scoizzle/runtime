@@ -87,10 +87,11 @@ With `GCArenaScopes` off, these per-operation paths still pay a load and a branc
 
 **A gap, not a cost:** `check_for_full_gc` (`gc/allocation.cpp:4005`) runs only after the arena branch, so an allocation the arena serves never checks for an approaching full GC, and `GC.RegisterForFullGCNotification` comes later than stock for a program that allocates mostly inside scopes. The arming layer must keep the check ahead of the arena branch.
 
-**Fix on this branch, part 2:** move the call ahead of the arena branch.
+**Fixed on this branch, part 2:** the call is ahead of the arena branch in `try_allocate_more_space` (`gc/allocation.cpp`).
 - It is safe: the function is the stock one, called with the same lock held as on the stock path. It only reads budgets and may set the approach event.
 - The arena branch then runs as before.
-- This is its own small commit in part 2.
+- Test: `ArenaFullGcNotify` (workstation and server projects). It gives gen2 a consumed budget and exhausts gen1's (64 KB cap), registers for the notification, and allocates the same batches with scopes on and off; the approach point in bytes allocated must agree within the stated tolerance. Two closes in sixteen keep their batch (the scopes fold and charge the gen0 budget); the other fourteen reset. A scope that reset charges nothing, and the stock check's 2 MB gen0 gate could not open, so the test states a tolerance that covers the gate's later opening (only one eighth of the bytes charge gen0). With the check after the arena branch the scopes-on child gets no notification inside the measured loop.
+- The first version of the test kept every batch, so every scope folded; the wrong-hint bound then paused the thread after three folds and the ordinary allocations that followed notified in both orders (green on the red build). The 2-of-16 schedule above keeps the scopes opening.
 
 **Not per operation** (per GC or per rare API), listed for completeness:
 - `arena_any_busy_p` tests in `fix_allocation_contexts`, `repair_allocation_contexts`, `garbage_collect` and `do_post_gc`;
@@ -201,11 +202,38 @@ What 1 GB can delay:
   - `GCMemoryInfo` and `AppContext` memory-load reactions see a new value only at a collection: the memory-load point above.
 - **`GC.WaitForPendingFinalizers` and `GC.Collect`.** Induced, so not affected.
 
-**Test.** `ArenaRouting`'s `reset-budget` sub-test checks today's rule. A program that allocates only inside clean scopes gets at least one gen0 collection per 1 GB reset (counter 33), and fold pacing does not run (counter 14). If the rule becomes a multiple of the gen0 budget, the test reads the budget (`GC.GetGenerationBudget`, as `TestPacing` does) instead of the constant.
+**Tried and measured (t3/arena-min-budget, merged at 07bbe97bad7):** 4 × the gen0 budget summed over heaps, clamped to [one gen0 budget, 1 GB], recomputed at every blocking GC's end. Against the same build with the fixed 1 GB (ed404d1590f, Release, 3 reps; `artifacts/arena/min/steps/budget/`):
 
-**Decided (manager, 2026-12-10):**
-- The rule above replaces the fixed 1 GB in part 2, as its own commit after the four design changes.
-- The commit's test: a loop of clean scopes that drops a finalizable object outside the scopes every so often must see each one finalized within a stated number of gen0 budgets of scope allocation.
+| Workload | 4 × gen0 | fixed 1 GB |
+|---|---|---|
+| scoped ASP.NET `/heavy-sync-scoped` at 256 in flight, workstation | 29,394 req/s, pause share 20.5 %, ~2,280 GCs per 20 s | 38,313 req/s, 2.1 %, ~155 GCs |
+| the same, server | 36,570 req/s, 6.8 % | 38,791 req/s, 0.95 % |
+| 12-thread 100 KB reset loop, workstation | 61-168 K scopes/s, 28-33 % | 610-632 K scopes/s, 2.1 % |
+| the same, server | 37 K/s, 28-30 % | 524 K/s, 1.4 % |
+
+- At this machine's gen0 budget, 4 gen0 budgets is 11 to 16 MB: one GC per few MB of resets at request rates. Every GC also folds every open scope, so the cost compounds.
+- A finalizable object dropped outside the scopes every 20 ms (the loop's finalizer probe): with 1 GB, p50 9-13 ms, p99 20-27 ms, max 36-45 ms, all finalized; nothing starved in these workloads, which collect often anyway.
+
+**Decided (manager, 2026-12-11), as implemented (`arena_update_reset_gc_budget`):** the reset budget is a **fixed 1 GB backstop**, and **one gen0 budget** (summed over heaps) at or above the high memory load threshold (or low memory). It is set at each blocking GC's end; the initial value is 1 GB.
+
+**Rejected:**
+- A collection whenever finalizable objects are pending: a real server creates them continuously (sockets, handles), so it would collect nearly as often as the rule above.
+- A time-based floor, or a larger multiple of the gen0 budget: tuning numbers with no principle behind them.
+
+**The reasoning:**
+- In stock .NET a collection is triggered by allocation that counts against the gen0 budget. A program that allocates little collects rarely and its finalizers wait accordingly; finalization timing is not a guarantee.
+- A reset scope's bytes are memory reused, not allocation that needs collecting, and everything allocated outside scopes still charges gen0 exactly as in stock.
+- So a program that allocates mostly inside resetting scopes behaves like a program that allocates less, which is the benefit, not a behaviour change.
+- The 1 GB backstop bounds the extreme (a program allocating only inside resetting scopes).
+- Under memory pressure a collection is what returns memory, hence one gen0 budget there.
+- This reverses the proposal at the top of this section (relate the budget to the gen0 budget), on measurement.
+
+**Tests:** `ArenaResetBudget`, one case per project:
+- `backstop` (workstation and server projects): a program allocating only inside resetting scopes gets a collection within 1 GB of resets, plus 64 MB of slack (a dropped finalizable object is finalized).
+- `high-load` (`ArenaResetBudgetHighLoad`, `...HighLoadServer`): a 256 MB hard limit, `GCHighMemPercent=1` and gen0 at 1 MB per heap. The object is finalized within 20 gen0 budgets, far below the backstop.
+- Both report the finalizer probe (MB reset and ms to the finalizer) as a number, not a bound.
+- `ArenaRouting`'s reset-budget sub-test expects at least one gen0 GC per 1 GB reset.
+- `ArenaFullGcNotify` (the `check_for_full_gc` move, which stays) is unchanged.
 
 ## (f) Rules of folding
 
@@ -234,6 +262,10 @@ What 1 GB can delay:
 - A close counts as folding if it folded at close, or if a GC or a spill folded at least one of the scope's regions.
 - A reset counts as a reset.
 - An empty close is not recorded: nothing allocated, or a spill that moved no region.
+  - "Nothing allocated" means the scope holds no object, whether or not it took its thread's cached region at enter (`gc_heap::arena_no_object_p`). Such a close folds nothing, charges nothing, leaves the region cached, and moves neither the fold nor the reset counters.
+  - Until `f5a723a910b` only a scope with no region closed empty. One that had taken the cached region (any scope after a reset) and allocated nothing was folded: its empty region went to gen0, charged, and the close counted as a fold in the history. The EE's check does not run for a scope with no object (`arena_get_close_ranges` returns no range), and the unchecked exit folded. So empty scopes after resets paused threads whose hints were right, and each cost a fold.
+  - Test: `ArenaEmptyClose` (fixed sequences of empty, resetting and folding scopes on one thread; every enter must open or be inert as the rule says with the empty scopes left out; an empty scope folds no region and keeps the cached one). Red at `f5a723a910b` in all four configurations ("an empty scope folded a region at its close").
+  - Not changed: a thread that exits with an empty scope open still folds its region (`arena_thread_detach`); that goes with the ownership step (O5).
 - A wrong hint (every scope folds) opens at most 3 scopes per 1,027 enters.
 - It is a share over a window and not a run of folds.
 - It replaces the EE's per-site enter back-off and the close check's per-site back-off. The close check now runs on every close that can reset.
@@ -253,8 +285,16 @@ What 1 GB can delay:
 **Tests.** No switch turns the bound off. Every test of fold mechanics keeps at most 2 of any 16 closes folding and requires counter 74 to be zero at its end, so a paused run fails instead of quietly exercising fewer cases.
 - **Control scopes:** each folding scope is paired with control scopes that reset. A control scope's objects must reach the heap: an array the JIT can allocate on the stack leaves the scope empty, and an empty close is not a reset. They are passed to a method that is not inlined.
 - **Deterministic single-thread sequences:** 1 fold per 7 resets, i.e. exactly 2 per 16; no GC can fold a control there. Applies to `ArenaBarrierCopyOff`/`On`, `ArenaStores`, `ArenaFoldPinned`, `ArenaRouting`'s pacing and between its sub-tests (15 after each sub-test), `ArenaReuse`'s zeroed-multi, and `ArenaCloseCheck`'s every-close-checked.
-- **Workloads whose GCs can fold an open control scope:** 1 fold per 15 resets, i.e. one fold per 16 closes with one GC fold of margin. Applies to `ArenaFoldPressure --mix alt`, `ArenaRouting`'s stress, `ArenaCloseCheck`'s site-tier, `ArenaFoldPinned`, and `ArenaRegionDemand`'s burst.
+- **Workloads whose GCs can fold an open control scope:** 1 fold per 15 resets, i.e. one fold per 16 closes with one GC fold of margin; `ArenaFoldPressure --mix alt` moved to 1 per 31 after the reset budget began starting gen0 GCs between its folds (two GC folds in one window). Applies to `ArenaRouting`'s stress, `ArenaCloseCheck`'s site-tier, `ArenaFoldPinned`, and `ArenaRegionDemand`'s burst.
   - `ArenaFoldPressure`'s oracle child needs 1 per 63: its large objects start a gen2 GC every few iterations, about 5,800 per run. Measured in Release: at 1 per 15 it paused 3 times a run, at 1 per 31 once in 3 runs, at 1 per 63 not in 3 runs.
+  - At `f5a723a910b` that child still paused a worker in 2 of 11 Release runs under workstation GC (1 of 12 when re-measured: one deliberate fold and two control scopes folded by collections within 16 closes). The mix stays at 1 per 63; the check became exact instead of "counter 74 = 0":
+    - Every worker of every scopes-on child keeps the bound's rule itself (`Bound` in `ArenaFoldPressure.cs`: 16 closes, more than 2 folded, 1,024 inert enters) from what it sees: whether each enter opened, and whether each close reset (`GC_ARENA_LAST_CLOSE_RESET`). **Every enter must open or be inert exactly as the rule says**, and counter 74 must equal the rule's total.
+    - The alternating scopes-on children (`--explained-pauses`: the oracle child, and since `9cac76d7bbd` the plain ones under server and workstation GC) may be paused, and then only with control scopes that did not reset in the tripping window (never on their deliberate folds alone), and for at most 1 % of their enters, so a run that mostly pauses still fails. "Counter 74 = 0" there was the approximation the model replaces. The reset-only child still requires counter 74 = 0.
+    - Why the plain alternating children too: at `9cac76d7bbd` one Release run of three paused both server alternating children (1 fold per 32; 2 pauses with DATAS, 1 without), each pause a deliberate fold followed at once by two control scopes that collections folded.
+    - **Unexplained:** the number of scopes collections caught open in the server alternating child (counter 8, same build, same machine, Release, DATAS on) varied from run to run: 418, 615 and 1,062 (the paused run), with 1,833, 1,459 and 1,283 gen0 collections; without DATAS 254, 180 and 704. The paused run caught about twice as many scopes with fewer collections.
+    - The model is exact only while no scope spills for lack of a region (counter 73; 0 in every recorded run): `GC_ARENA_LAST_CLOSE_RESET` cannot tell a spilled scope that held nothing (not recorded) from a fold. A failing enter prints counter 73.
+    - It prints each pause (`PAUSE worker ... last 16 closes ...`).
+    - Shown red: with the rule's pause set to 1,023 enters or its threshold to 3 in the test, the child fails at the first enter that differs.
 - **Random fold schedules became fixed ones:** a random 5 to 8 % puts 3 folds into some window of 16. `ArenaEscape` threads went to 1 in 20; `ArenaCloseCheck` threads, site-threads and site-threads-trace to 1 in 32.
 - **`ArenaCloseCheck`'s multi-thread sub-tests:** clustered gen2 GCs from other threads folded two open clean scopes of one thread inside one window. Their gen0 and gen1 GCs are now staggered per thread, with one gen2 GC per thread at its own point, and every thread waits for the others before its final full GC.
 - **`ArenaFoldPressure`** is the wrong-hint test (`--mix all`: at most 3 opens per 1,027 enters per thread, and the direct bound of 2x GCs + 2, 2x time + 100 ms, 2x memory + 32 MB against the median of three scopes-off runs). It is also the fold-mechanics test (`--mix alt`).
@@ -286,6 +326,211 @@ What 1 GB can delay:
   - `ArenaFoldPressure`'s server alternating child: deliberate folds every 16 closes, 7.7 M closes, about 1,450 collections. Collections caught 1 scope in about 7,200 on average (1,064 regions, the traced run), yet paused a thread about once in 6 runs, all through back-to-back pairs right after a deliberate fold.
   - At one deliberate fold per 32 closes (the test setting since 35098ffb6ef): 1 in 18,000 to 23,000 (666 and 843 of 15.4 M), server with DATAS off 1 in 63,000 to 79,000, workstation 1 in 26,000 to 28,000; no pause in 12 runs.
 - **To re-measure after T3 and T2**, which change the timing of enters, closes and collections: both shares above, and the alternating child's pause rate at one fold per 16 closes.
+
+## (o) T4: the first quantum at enter
+
+**Rule** (`gc_heap::arena_hand_first_quantum`, called by both paths of `arena_enter` that take the cached region): the scope's first quantum is handed out at the enter, in the cached region, without a lock. It is exactly what `arena_try_allocate` would hand out first there (the ordinary allocation quantum), cleared as `adjust_limit_clr` clears it (only below the region's `used` mark), and counted on the context and in `arena_unlocked_alloc_bytes`. So a scope that allocates less than a quantum takes no allocation slow path and no lock at all.
+- Not handed out: in a no-GC region, when the region is not committed that far, or when the thread has no cached region (its first scope, or after a fold or a GC released it). The first allocation then takes the slow path as before.
+- The other half of T4, the thread's retired gen0 span going back into its context at the close (`arena_take_back_gen0`), was already on the branch (part 2, step 4).
+- Why no lock is needed: the owning thread in cooperative mode, a region that is the state's alone (I1 of (j)).
+- An empty scope still closes empty: its handed quantum is trimmed back, `arena_no_object_p` reads the context's pointer.
+- Counter 75: scopes whose first quantum was handed out at the enter.
+
+**Test:** `ArenaEnterQuantum`: scopes under 1 KB take no arena slow path (counter 34) and get their quantum at the enter (75); every object reads zero as allocated although the scope before filled the same memory with 0xFF, also after scopes larger than a quantum and after a first object larger than the quantum or a large object; the thread's allocated bytes are the same inside a scope as outside, and 0 across an empty scope; a gen0 GC right after the enter leaves the scope open.
+
+**The allocation tick** (`gc_heap::arena_settle_enter_quantum`, `arena_report_tick_pending`). `GCAllocationTick` and `allocated_since_last_gc` are per-heap figures kept under the allocation lock by the slow path (`update_alloc_info`), which a scope within its first quantum never takes.
+- The bytes of first quanta are carried in the thread's state (`tick_pending`) and join the figures of the heap whose lock the thread next holds on a gen0 slow path; the allocation made there fires the tick with its own type, as stock does.
+- A quantum the scope outgrew counts whole, as stock counts quanta. One the scope stayed within counts what was used of it, settled wherever the context leaves the quantum without a slow path (reset, fold, a GC's fix of the context, a divert, thread detach). Leaving it unsettled is fatal in every build.
+- Once 100 KB (one tick) are waiting, the next enter hands out no quantum, so that scope's first allocation takes the slow path and reports them: one slow path per 100 KB of small scopes.
+- Dropped: what is still waiting when the thread dies (under one tick).
+- Before T4 a scope under one quantum reported a whole quantum each time, several times what it allocated; now it reports what it used.
+- Test: `ArenaAllocTick` (an `EventListener` sums the tick amounts fired on the allocating thread): the ticks must cover between half and twice the thread's allocated bytes, for 32 MB allocated in scopes of about 0.5 KB.
+
+## (p) Ownership: a token per scope (step 3)
+
+Design: `docs/ec-ownership-design.md` (copied from `t3/arena-async` `b55c85a22f9`). What is on the branch, one commit per rule:
+
+| Rule | Commit | What |
+|---|---|---|
+| O1 | `fafa511dbc1` | `ArenaScope` holds a token, (managed thread id << 32) \| a per-thread sequence number; `Thread._arenaScope`, `_arenaScopeSeq`, `_arenaScopeActive`, mirrored in `ThreadBaseObject` |
+| O2 | `5d9157ca731` | `Dispose` closes the thread's scope only when its token is the thread's |
+| O4b | `d6a253a704d` | an enter recycles an open scope that holds no object (counter 76) |
+| O4 | `6869580773c` | an enter recycles a spilled scope; a fold by a GC or a spill is recorded for the wrong-hint bound when it happens (H4), and `spill_folded` is gone |
+| O3 | `e330c5963cf` | `arena_spill` and its QCall; the hook in `ExecutionContext.CaptureForSuspension`; no GC started (H5); counters 77 and 84 |
+| O3, runtime async | `428694edc5f` | the hook in `RuntimeAsyncAwaitState.CaptureContexts`, only for a scope opened in the suspending activation (H1, H3); `Thread._arenaScopeActivation` |
+| fix | `520b9e196e1` | `ArenaScope.Open` reads `Thread.CurrentThread` and the activation before the enter |
+
+**Two defects found by running each rule's cases alone on its own build, both fixed:**
+- The first O3 commit (`cc18d70a58c`, replaced by `e330c5963cf`) added its QCall out of order in a table that is searched by binary search: Checked asserted "is not registered in the QCall entrypoint table", Release took a segmentation fault at the first suspension inside a scope.
+- `ArenaScope.Open` read its thread statics after the GC enter. A thread's first access to a thread static makes the runtime allocate its storage on the GC heap and keep it, so that object was the scope's and had escaped: a thread's first scope opened through `ArenaScope` was never empty and never reset. (A first guess, that the JIT's first compile of `Open` allocated in the scope, was wrong: a warm-up changed nothing.) This also explains the one close with a recorded escape that `ArenaPlumbing` showed with scopes on (its API section).
+
+**Evidence** (the tests as at the branch head, each rule's cases with `--only`, Release and Checked, workstation and server GC, one exclusive lock call per run, 90 s timeout; exit code on the build before the rule, then on the rule's build):
+
+| Rule | Cases | Before | Own build |
+|---|---|---|---|
+| O1 | `o1-token` | `84c69a9405c`: 1 x 4 | 100 x 4 |
+| O2 | `o2-other-thread`, `o2-stale`, `o2-spilled-once` | `fafa511dbc1`: 1 x 4 (3 of 3 fail) | 1 x 4: only `o2-other-thread`, by the `Open` defect; 100 x 4 from `520b9e196e1` |
+| O4b | `o4b-abandoned-empty` | `5d9157ca731`: 1 x 4 | 1 x 4, by the `Open` defect; 100 x 4 from `520b9e196e1` |
+| O4 | `o4-abandoned-spilled`; `ArenaAbandonedScope` | `d6a253a704d`: 1 x 4; 1 x 4 | 100 x 4; 100 x 4 |
+| O3 | `o3-suspend`, `o3-sync`, `o3-empty`, `o3-accounting` | `6869580773c`: 1 x 4 | `e330c5963cf`: 100 x 4 |
+| O3, runtime async | the same with runtime async state machines | `e330c5963cf`: 1 x 4 | `428694edc5f`: 1 x 4 by `o3-empty` alone (see below) |
+| the activation compare (H3) | `o3-not-awaited` | a scratch build of `428694edc5f` with the compare removed (never committed): 1 x 4, "the suspension of a call that was not awaited spilled the opener's scope (counter 84)" | `428694edc5f`: 100 x 4 |
+| `Open` reads before the enter | `first-scope`, `o2-other-thread`, `o4b-abandoned-empty`, `o3-empty` | `428694edc5f`: 1 x 4 (4 of 4 fail) | `520b9e196e1`: 100 x 4 (old-style) |
+
+**Known behaviour, runtime async:** a scope that suspends before it allocated anything folds one region. The `Suspend` helpers allocate the suspension's continuation objects and call `CaptureContexts` last, so those objects are the scope's when the spill runs. Old-style async captures first, and its empty scope gives its region back. `o3-empty` pins both. Moving the test to the top of each `Suspend` helper would remove it, at the price of five more edits to stock code; not done.
+
+**Deviations from the design's test table:**
+- No Checked-only hook breaks a rule: each rule's cases are shown red on the build before it, and the activation compare on a scratch build.
+- The "call not awaited" row expects the opener's scope to reset. It cannot: the unawaited call's continuation is allocated in the scope and registered with its awaited task, an escape. The case checks that the scope does not spill, still allocates from the arena, and closes at its `Dispose`.
+- The fatal `ARENA SCOPE WEDGED` check is not there: the enter recycles in the code path where it would have stood.
+- Not written: the two-continuations (`WhenAll`) row, the `ExecutionContext.Run` row, the thread-exit row (O5; thread detach is unchanged) and the H7 race row.
+
+**Semantic change (O4b):** an enter nested in an outer scope that has not allocated yet replaces it. `ArenaRouting` and `ArenaPlumbing` allocate in the outer scope before the nested enter.
+
+**The tests fail promptly:** every wait in `ArenaOwnership` and `ArenaAbandonedScope` is bounded at 20 s. Before that, a failing `o2-other-thread` left a foreground thread waiting and the process sat until the run's 600 s timeout, holding the machine lock.
+
+## (q) Integration of the lanes (step 4)
+
+**What was put together**, on T4 and ownership: lane C (`t3/arena-min-free` `3f851d61bc7`, 7 commits) and lane B (`t3/arena-min-bgc` `97455f1b1e1`, 6 commits), each commit picked in order.
+- Lane B's stock-code fix (a background GC that does not start releases the `last_bgc_info` slot it claimed, `collect.cpp`) is a commit of its own, ahead of lane B's first commit.
+- Counters: lane B's 75 to 77 became 85 to 87 (enters made inert by a background GC, barrier switches, scopes folded at a background GC's start); 75 to 77 and 84 are T4's and ownership's.
+- `arena_spill` (ownership O3) passes lane C's deferred-decommit list to its fold and runs the decommits after it leaves the lock.
+- Lane B's empty spill at the gate no longer sets `spill_folded` (removed by O4).
+
+**Found by the first table on the merged head** (`3484e2d6724`: 153 PASS, 16 FAIL of 169):
+- **Lane C, item 4, under server GC: a close ran its fold's decommits after the pacing GC.** That GC can already have returned the folded region to a free list or handed it on. Checked: asserts in the free-region and committed-bytes accounting; Release: segmentation faults (12 rows: `ArenaHeapCount`, `ArenaRouting`, `ArenaStores`, `ArenaCloseCheck`, `ArenaFoldPressure`'s server children, `ArenaBgc`, `ArenaBgcServer`). It reproduces on lane C's own head and build (`ArenaRouting`, server GC: Checked exit 134, Release 139) and not on the builds before the lanes or on lane B's. Fixed: the decommits run before the pacing GC, as on workstation GC.
+- **T4 and `ArenaNoGcRegion`** (4 rows): a scope's first small objects after a no-GC region starts are served from the quantum handed out at the enter, so that scope holds objects when it spills, and the spill folds a region (charging nothing, the region does not end early). The test's empty case now makes its first allocation larger than any first quantum; a new case pins the first-quantum behaviour.
+
+**The wrong-hint bound in the multi-thread stress sub-tests.** `ArenaRouting`'s `stress` and `ArenaCloseCheck`'s `threads`, `site-threads` and `site-threads-trace` required counter 74 = 0 where collections fold open scopes. Measured, `ArenaRouting` Checked workstation: 0, 3 and 7 failures in 10 runs on `1c9a1d32012`, `520b9e196e1` and `418116dfd3b`; with the `stress` sub-test alone 1 of 3 on `1c9a1d32012` too, and the same workload on every build (about 2.3 million closes, about 12,000 scopes folded by collections, 0 to 2 pauses a run). Their workers now keep the bound's rule themselves, as `ArenaFoldPressure`'s do (see (g)): each enter exactly as the rule says, counter 74 equal to the rule's total, at most 1 % of enters inert.
+- **Not explained:** why the whole `ArenaRouting` test failed more often on the later builds than on `1c9a1d32012` when the `stress` sub-test alone shows the same rate; the merged head runs about 30 % more gen2 collections in that sub-test (368 to 382 against 278 to 297).
+
+## (r) The campaign (`verify/acceptance.sh`), 12 Dec 2026
+
+Every row is one exclusive lock call. Both campaigns: Release and Checked, workstation and server GC, background GC off and on (the `ArenaBgc` projects only on), Checked again with `DOTNET_HeapVerify=1`, the store catalogue's directions, three GC-stress rounds, the repository GC tree in six configurations and the JIT tree in two against the upstream baseline `6d574553e55`.
+
+| | Campaign 1, `05f1533c22c` | Campaign 2, `ebb15534149` |
+|---|---|---|
+| All rows | 376 PASS, 124 FAIL of 500 | 460 PASS, 40 FAIL of 500 |
+| Plain rows (background GC off, no heap verification) | 148 PASS, 0 FAIL | 147 PASS, 1 FAIL |
+| Background GC on (no heap verification) | 139 PASS, 13 FAIL | 137 PASS, 15 FAIL |
+| Heap verification | 54 PASS, 90 FAIL | 136 PASS, 8 FAIL (all 8 are background-GC-on rows that fail without it too) |
+| Store catalogue with the barrier copy off | 0 of 4 | 0 of 4 |
+| GC-stress rounds | 0 of 9 | 0 of 9 |
+| Tree runs and comparisons | no tree ran (script fault); the comparisons passed with 0 tests | 8 of 8 ran; 5 of 8 comparisons pass |
+
+**Fixed between the two:**
+- **Heap verification:** `arena_take_back_gen0` put a span back into a context that heap verification had filled with 0xcc (a free object's contents), clearing only its header. Since `35659b8a19b`, so in the published phase 1 too; with scopes off it does not occur.
+- **The script:** the tree rows could not run from a prebuilt copy outside the runner's own directory, and a comparison of zero tests passed.
+
+**What still fails in campaign 2 (40 rows), by cause:**
+- **Background GC on, 23 rows (15 and their 8 heap-verification twins), all test assumptions, no crash:**
+  - `ArenaFullGcNotify` and `...Server`, 12 rows: "a child did not reach the notification"; its scopes-off child fails too, so the test assumes background GC off.
+  - `ArenaRouting`, 4 rows: its rule check cannot tell an enter the background-GC gate made inert from one the bound made inert (3 rows), and under heap verification 2 % of the enters were inert (1 row).
+  - `ArenaEnterQuantum`, 3 rows (server): "gc-after-enter: the scope was not reset".
+  - `ArenaHeapCount`, 3 rows (server): the bound paused a thread (2), "no arena state was re-homed" (1).
+  - `ArenaBgc`, 1 row: the bound paused a worker in its test 1 (about 1 run in 25); its other failures in that run cascade from the process-wide counter.
+- **Store catalogue with the barrier copy off, 4 rows:** the script expects exit 100, the test exits 1 ("not exercised: ... the plain control scope did not reset"): no scope opens there by design, and the two disagree about what that run should return.
+- **GC-stress rounds (`GCStress=0xC`), 9 rows:** `ArenaReuse` "counters 1/2 did not grow by the scope count", `ArenaEscape` "the scope did not open", `ArenaCloseCheck` "the wrong-hint bound made 18 (24) enters inert". Not looked into further.
+- **GC tree under server GC, 3 comparisons:** one test, `GC/API/GC/GetConfigurationVariables`, aborts on the Checked root with the DATAS assert `dynamic_heap_count_data.new_n_heaps != old_n_heaps` (`dynamic_heap_count.cpp:1029`), with scopes off, on, and on with background GC. It passes on the Release root and on the upstream Release root, and fails the same way on `f5a723a910b` and `520b9e196e1`. The baseline was recorded under workstation GC; whether upstream's own Checked build asserts there is not established (no upstream Checked root at hand).
+- **`ArenaCloseCheck` Checked server, 1 row:** "threads: the wrong-hint bound made 1024 of 10130 enters inert, more than 1 %". The pause itself was as the rule says; the 1 % floor was wrong for a sub-test of 10,000 enters, where one pause is 10 %. The floor is now 1 % or one pause, whichever is larger (also in `ArenaRouting`).
+
+**The trees, campaign 2:** GC tree, workstation GC: 112 tests, 112 pass, 0 regressions with scopes off, on, and on with background GC. JIT tree: 3,907 tests, 3,751 pass, 0 regressions against the baseline, scopes off and on.
+
+## (s) After campaign 2: the manager's decisions, the cross-family review, and what was found (12 Dec 2026)
+
+**The failing rows of campaign 2 (40), by decision:**
+- **`ArenaFullGcNotify`/`Server` with background GC on (12): not applicable.** Full-GC notification is not supported with concurrent GC in stock .NET; the test's scopes-off control child times out too. `acceptance.sh` gives the verdict N/A only when the row's own log shows that, and prints the reason. In one row of campaign 2 the scopes-on child got the notification and only the control timed out; that is N/A as well, and the reason says which case it was.
+- **`ArenaRouting` with background GC on (4): the test's copy of the rule could not tell an enter a background GC made inert from the bound's pause.** The GC now reports, per thread, how the last enter ended and how many folds and resets it recorded (`GC_ARENA_LAST_ENTER`, `GC_ARENA_NOTED_FOLDS`, `GC_ARENA_NOTED_RESETS`), and `ArenaRouting`, `ArenaCloseCheck` and `ArenaBgc` (all five tests) replay exactly those records. The bound itself is unchanged.
+- **Store catalogue with the barrier copy off (4): the script was right.** The test now checks the inert contract there and exits 100.
+- **GC-stress rounds (9): safety only**, with the reason in the script. `ArenaEscape`'s "the scope did not open" was the bound (counter 74 = 1, counter 85 = 0, no other inert enter).
+- **GC tree under server GC (3 comparisons, one test): stock.** `GC/API/GC/GetConfigurationVariables` asserts `dynamic_heap_count_data.new_n_heaps != old_n_heaps` (`dynamic_heap_count.cpp:1029`) on the upstream Checked root of `6d574553e55`, 3 runs of 3 under server GC, and passes 3 of 3 there under workstation GC. The comparison lists it as known stock for the server labels only.
+- **Runtime async spill position:** left as pinned (`o3-empty`). Follow-up for the async branch: with the spill check at the top of the five `Suspend` helpers an await-first scope would fold nothing.
+
+**Investigated, tests not changed (manager's decision pending):**
+- **`ArenaEnterQuantum` "gc-after-enter: the scope was not reset" (3 rows, server, background GC on): by design.** The test's forced gen0 collection was itself escalated to a background GC (the background GC's index equals the last GC's index, gen2 +1). The scope held no object, so it stayed active; its first allocation while the background GC ran spilled it (`arena_try_allocate` at the gate), and its close is then not a reset and records nothing. With background GC off: 0 of 200 such scopes.
+- **`ArenaHeapCount` "no arena state was re-homed" (1 row): chance.** A shrink re-homes only the states on the heaps going idle. In 6 runs 2 of 34 shrinks re-homed nothing; the failing run had 2 shrinks. The Checked asserts that every state is on a heap in service did not fire.
+- **`ArenaHeapCount` "the wrong-hint bound made 1024 enters inert" (2 rows, background GC on): by design.** At the pause, both paused workers of a probe run had, in their last 16 recorded closes, a fold at a background GC's start plus two more folds (another background GC's start, a blocking collection, or the scope's own escape). The 15 control scopes the test runs after a fold were inert while the background GC ran (80 to 221 enters) and record nothing, so they did not dilute the history. 1 run in 8.
+- **`ArenaRouting` Checked server with background GC on (2 rows on `21bbebe6c2d`): the same mechanism.** The rule holds exactly (counter 74 equals the rule's total, 28 and 13 pauses), but 2.0 % and 2.4 % of the enters were inert, over the 1 % floor; 195,400 and 61,779 enters were inert by a background GC. The floor is not loosened.
+
+**Cross-family review of `f5a723a910b..a518e9550e1` (DeepSeek), three findings:**
+1. **A fold's deferred decommit was not in its charge or its sparse test.** Fixed; `ArenaFoldCharge`. Before (runtime of `a518e9550e1`): 116 folds of 48 KB to the first collection, 34 % of a 16 MB gen0 budget, every fold counted sparse. After: 315 folds, 92 %, none sparse.
+2. **The ownership token repeated across threads** (managed thread ids are reused, the per-thread sequence restarted at 1). Fixed: tokens come from one process-wide 64-bit count, handed to threads in blocks of 2^20 (`Thread._arenaScopeNext`); this also removes the 32-bit per-thread sequence, which came round after 2^32 scopes. `ArenaOwnership` `o2-reused-thread-id` fails on the old runtime ("disposing a dead thread's scope value closed the first scope of the thread that got its managed thread id") and passes on the new one, 8 of 8.
+3. **Counter 87 went by a collection-index mark.** The start pass now counts the scopes it folds and the background GC's start reports that number. No failing run was found for the old count.
+- **Checked once, fine:** `WriteBarrierManager::Validate()` runs at every startup on x64 (`Initialize()`, `writebarriermanager.cpp`) and asserts in every build that the arena flavour's patch locations are 8-byte aligned; in the Checked object they are at offsets 8, 32, 48, 72 (`RegionToGeneration`), 112 and 152 from the function's start.
+
+**The extra gen2 collections in `ArenaRouting`'s stress sub-test are not explained by finding 1.** Checked, workstation, the sub-test alone, same test binary, 3 runs each: 251 to 266 on `520b9e196e1` (before the lanes), 343 to 356 on `3484e2d6724` (lanes merged), 340 to 351 on `b0aa4b1131f`, 337 to 342 on `21bbebe6c2d` (with the fix). The lanes brought it (also 7 % more collections in all and 6 % fewer iterations); which lane is open.
+
+**Under GC stress, a small array seen in generation 2 right after its allocation is promotion**, not a wrong answer: the one time it was seen, 17 collections (one of them gen2) had run between the allocation and the look; with none or one in between, 301 looks found generation 0.
+
+## (t) Campaign 3, the owner's rule for collection-forced folds, and what the cross-check found (12 Dec 2026)
+
+**Campaign 3 (`47444fecd50`): 494 PASS, 12 N/A, 7 FAIL of 513.** The 12 N/A are the full-GC notification rows with background GC on. The 7:
+- `ArenaEnterQuantum` with background GC on (3): by design, see (s); the test now excuses exactly that case.
+- `ArenaRouting` Checked server with background GC on (2): over the 1 % floor; gone with the owner's rule below.
+- `ArenaEnterQuantum` Checked workstation, background GC off (1): the runtime's cast cache, below.
+- GC tree, server GC, scopes on, background GC on (1): `GC/API/NoGCRegion/Callback`, below.
+
+**The runtime's cast cache can fold a scope.** When a cast misses the cache and the table is full, `CastCache::TryGrow` (and `CastCache.cs`) allocates a larger table on the calling thread and stores it in the static `CastHelpers.s_table`. Inside a scope that table is a scope object stored outside the scope: a real escape, recorded as a store (counter 43), and the scope folds. Safe, and counted as one fold in the thread's history.
+- Found from `ArenaEnterQuantum` "warm-up, scope 1: the scope was not reset" with no collection at all. A scratch build that prints what refers into an escaped scope at its close showed, in every failing run, slot 0 of the runtime's first statics array referring to an `int[102]` in the scope: 17 entries of 6 ints, the table grown from 8 to 16.
+- In 100 runs with the table's identity read before and after every scope, 4 failed, all 4 with the table replaced inside the failing scope, and no scope failed to reset without that.
+- Checked runtimes start the table at 8 entries (512 at most), Release at 128 (4,096 at most), so Checked rows show it. Whether it grows in a given scope depends on type addresses: 4 to 9 failures in 100 runs under every JIT setting tried.
+- The same holds for anything the runtime allocates for itself inside a scope and keeps (thread statics storage was the earlier case, (p)).
+- **Decided (manager, 12 Dec): known behaviour, no product change.** A runtime cache grown inside a scope escapes and folds it; it is safe and bounded by the wrong-hint rule, and other lazily grown runtime statics behave the same, so fixing one cache would not end it. In Release the cast table starts at 128 entries, so it is rare there. Follow-up only if benchmarks show folds from it. `ArenaEnterQuantum` excuses a scope during which the table was replaced, and nothing else.
+
+**`GC/API/NoGCRegion/Callback` under server GC with background GC on is flaky on stock.** The whole merged GC test binary, Checked: upstream `6d574553e55` fails it 2 of 8 times ("Test #5 failed: NoGCRegion mode must be set"); this branch 1 of 5 with scopes off and 4 of 5 with scopes on (twice "Test #7 failed: Allocated memory exceeds specified memory for NoGCRegion mode", not seen on stock so far). Alone, the test passes 5 of 5 either way.
+- **Settled: stock, not ours.** The merged binary runs it sixth, after five small tests, in one process. A reproducer that runs those six tests in one process fails as the tree does. 30 runs each, server GC, background GC on, Checked, arms interleaved, 4 at once (shared lock, load average 3 to 13 during the runs, the same for every arm):
+
+| | pass | Test #5 "mode must be set" | Test #7 "allocated memory exceeds" | Test #9 "allocated memory exceeds" |
+|---|---|---|---|---|
+| upstream `6d574553e55` | 14 | 8 | 6 | 2 |
+| ours, scopes off (`6ddb8bb015a`) | 15 | 3 | 6 | 6 |
+| ours, scopes on (`6ddb8bb015a`) | 12 | 6 | 6 | 6 |
+
+  "Test #7" shows on upstream as often as on either of ours, so it is the stock runtime's (the test races the finalizer thread that runs the no-GC region callback, and fails more the more the machine is loaded). The whole-tree samples earlier (1 or 2 failures in 2 to 8 runs) were too few to compare. No difference between the arms is resolved by 30 runs each (the largest, Test #5 8 against 3, is within chance). Listed as known stock in `acceptance.sh`'s tree comparison under the server background-GC label only, with these counts (manager's decision, 12 Dec).
+
+**The owner's rule (12 Dec): a fold forced by a collection is not a wrong hint.** Only a fold the scope causes itself is recorded in the thread's history: an escape found at its close, or its own spill. A fold at a collection's start (blocking or background) and a spill at a background GC's gate are not recorded, and the close after one records nothing. The GC counts them per thread (`GC_ARENA_COLLECTION_FOLDS`).
+- Why: with background GC on, the scopes a thread runs while a background GC is in progress are inert and record nothing, so they do not dilute the history; two background GC starts and one more fold within 16 recorded closes paused threads whose scopes were all correct ((s)).
+- `ArenaCollectionFolds`: 64 scopes each folded by a blocking gen0 collection started inside it, and 12 by background GCs (over 64 MB of live gen2 objects: with a small gen2 the GC runs every gen2 collection it is asked for as a blocking one): no pause, nothing recorded. Three scopes that escape at their close still pause the thread for exactly 1,024 enters. Before the rule: "scope 0: the wrong-hint history recorded 1 folds".
+- `ArenaRouting` Checked server with background GC on: 0 pauses (was 28 and 13 pauses, 2.0 % and 2.4 % of enters inert).
+- **Known cost:** a thread whose scopes always outlive a collection is no longer paused, and pays a fold per scope. Measured (Release, 10 s, median of 3, K iterations a second): a loop whose every scope allocates 1 KB, starts a gen0 collection inside itself and allocates 1 KB more, so every scope is folded by its collection.
+
+| | scopes off | scopes on, this rule (`6ddb8bb015a`) | scopes on, before (`47444fecd50`, paused) |
+|---|---|---|---|
+| Workstation, 1 thread | 8.06 | 7.37 (-9 %) | 7.43 of 7.81 (-5 %) |
+| Workstation, 12 threads | 2.55 | 2.38 (-7 %) | 2.51 of 2.51 (0 %) |
+| Server, 1 thread | 3.74 (3.50 to 3.97) | 4.74 (+27 %) | 3.97 of 3.39 (+17 %) |
+| Server, 12 threads | 2.06 | 1.94 (-6 %) | 2.07 of 2.04 (+1 %) |
+
+  - Before the rule the bound paused such a thread almost at once (counter 74 about equal to the iterations) and it ran as with scopes off. Now every scope opens and is folded (counter 8 equals the iterations): 6 to 9 % of a loop that is one collection per iteration, about 12 microseconds a scope on one workstation thread. Server GC with one thread is faster with scopes on in both builds and varies more; not explained.
+  - The 1 KB resetting loop is not touched by the rule (same figures on both builds). Scopes on against off, K scopes a second: workstation 1 thread 1,524 against 2,765; 12 threads 3,663 against 4,409; server 1 thread 1,532 against 2,431; 12 threads 4,415 against 2,907. Gen0 collections in 10 s: 159 against 7,269 on one workstation thread. A 1 KB scope costs more than the allocation it saves except on a loaded server ((g): the break-even is at 32 KB and more).
+
+**The tests' copy of the rule is fed by what the worker sees, and the GC's record is checked against it.** Per close: reset (`GC_ARENA_LAST_CLOSE_RESET`), folded at the close, taken by a collection (`GC_ARENA_COLLECTION_FOLDS`), or empty (the thread's allocated bytes did not move). The GC's record of the history (`GC_ARENA_NOTED_FOLDS`, `GC_ARENA_NOTED_RESETS`) must move by exactly one reset, one fold, or nothing. In `ArenaRouting`, `ArenaCloseCheck`, `ArenaBgc`, `ArenaFoldPressure`, `ArenaEmptyClose` and `ArenaHeapCount`.
+- **It found a recording defect at once** (Checked builds, `GCArenaVerifyClose`): a close that suspends the EE for the oracle did not look at the scope again after the suspension, so a scope a collection folded during that wait was recorded as a reset. `ArenaFoldPressure`'s oracle child, 8 of 8 Checked rows: "a scope closed not reset, 1 taken by a collection, and the GC recorded 0 folds and 1 resets". Fixed.
+
+**`ArenaHeapCount`:** every worker checks after every enter and exit that its arena state is on a heap in service (`GC_ARENA_STATE_HEAP_IN_SERVICE`); the run continues, up to three times its length, while nothing was re-homed, and fails as not exercised if nothing was by then (no rerun); the rule check replaces "counter 74 = 0".
+
+**The extra gen2 collections of `ArenaRouting`'s stress sub-test are explained: lane C's item 5 (128 KB commit chunks), now withdrawn.** A scope of about 106 KB kept a committed tail under `commit_min_th` (64 KB), which a fold charges and does not give back: 147.9 KB charged per fold against 112.0 KB with 32 KB commits; more allocation-triggered collections, more promotion, about 30 % more gen2. The bisect over lane C's picks (another worker, gen2 in the sub-test, Checked workstation): before 267 to 292, `a8f486c52ac` 289 to 303, `bc41db16e34` (item 5) 350 to 362, merged 347 to 362; the chunk at 32 KB on `3484e2d6724`: 273 to 286. Item 5's commit saving was never measured; it is withdrawn (manager, 12 Dec) pending a measured saving, and `arena_commit_chunk` is one quantum again. After the withdrawal (`8877dae3d02`) against before (`6ddb8bb015a`), the sub-test alone, Checked workstation, one test binary from current source, 3 exclusive runs each, interleaved, with a sampler that saw no other process above 20 % CPU during any run: gen2 263 to 270 against 316 to 344, all collections 2,605 to 2,663 against 2,720 to 2,803, iterations 144.8 K to 145.6 K against 136.5 K to 138.6 K; all 6 pass, no pause. (A first set of these runs used a test binary from before the owner's rule, whose copy of the bound counted collection-forced folds, and failed 3 of 6 on that; discarded.) What was measured here, before the bisect: Checked, workstation, the sub-test alone, one test binary, 3 runs each:
+
+| Build | gen2 | all collections | iterations |
+|---|---|---|---|
+| Lanes' base `f5a723a910b` | 273 to 286 | 2,727 to 2,765 | 138 K to 141 K |
+| Lane B `c5beecee0f2` | 257 to 270 | 2,589 to 2,732 | 127 K to 139 K |
+| Lane C `3f851d61bc7` | 346 to 361 | 2,967 to 3,022 | 130 K |
+| Before the lanes `520b9e196e1` | 280 to 289 | 2,660 to 2,667 | 146 K to 148 K |
+| Head `9f307c8c1af` | 347 to 352 | 2,813 to 2,838 | 140 K to 142 K |
+| Head with the chunk at 32 KB (scratch) | 297 to 312 | 2,677 to 2,715 | 145 K to 148 K |
+
+- This test's folding scope allocates 80 to 110 KB. With the 128 KB chunk it ends with 136 KB committed and a tail under 64 KB, which is neither given back nor left uncharged: the fold is charged 136 KB where 32 KB chunks charged about 104 KB.
+- Collections the GC starts for allocation: about 410 a run against about 235 with 32 KB chunks (GC start events by reason); the collector thread's own rounds are slightly fewer, so this is not the test going round faster. More of the gen1 collections it asks for become gen2 (230 to 255 against 144 to 176).
+- By the rule of folding the charge is right (the memory is held until the collection). On this workload the chunk costs collections and 4 % of the iterations; item 5's gain was one commit per 128 KB for larger scopes. About 20 gen2 of the increase are not attributed. The review's finding 1 (the deferred decommit in the charge) is not it: these folds have no tail to give back.
+
+**With one-quantum commits a 48 KB fold is still charged about 78 KB.** The fold charges what stays committed, and a committed tail under `commit_min_th` (64 KB) is kept, not given back: the same mechanism as item 5, smaller (`ArenaFoldCharge` on `8877dae3d02`: the first collection after 215 folds of 48 KB, 63 % of a 16 MB gen0 budget; 1 of 215 folds counted sparse, a region reused while still committed from its last use). An input to the follow-up the owner is considering: charge the bytes used, and leave commit and decommit to the GC's own policy. No product change now. `ArenaFoldCharge` now requires what the rule implies (at most the objects plus a kept tail under 64 KB: 43 % of the budget or more; at most one fold in 20 sparse) and still fails on the review's defect (34 %, every fold sparse).
+
+**`ArenaBulkCopyBench` moves with code layout.** 1,000-element reference copy, Release, scopes off, ns per copy: stock 144; `f5a723a910b` 172; lane B 166; lane C 170; `520b9e196e1` 173 to 183; `3484e2d6724`, `418116dfd3b`, `05f1533c22c` 168 to 177; `ebb15534149` 228 to 232; `b0aa4b1131f` 176 to 177; `21bbebe6c2d`, `47444fecd50` 232 to 239. `ebb15534149` and `b0aa4b1131f` differ only by per-thread counters in the GC. With scopes on and no scope open: 1,030 on the lanes' base and lane B, 170 on lane C (its item 1), 233 to 239 on the head. `ArenaStoreBench`: 3.7 ns a store on the head, 3.9 on stock. `ArenaOffSame.sh`: 3 of 3.
+
+**The 1 KB loop on `47444fecd50`** (K scopes a second, median of 3; T4 build `84c69a9405c` in brackets): workstation 1 thread 1,600 (1,577), 12 threads 3,726 (3,585); server 1 thread 1,601 (1,533), 12 threads 4,457 (4,242).
+
+**`acceptance.sh --jobs N`** (the machine rule of 12 Dec): rows that only say pass or fail run N at once under the shared lock; the rows whose verdict depends on collection timing run alone; a shared row that fails runs once more alone and both rows stay in the table.
 
 ## (h) Regions kept committed for scopes (server GC)
 

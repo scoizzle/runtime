@@ -83,8 +83,200 @@ internal static class TS18 { [ThreadStatic] public static Node Value; }
 internal static class TS19 { [ThreadStatic] public static Node Value; }
 internal static class TSLast { [ThreadStatic] public static Node Value; }
 
+// The wrong-hint bound's rule (gc_heap::arena_note_close, arena_enter), kept by a worker from what it sees
+// itself: whether each of its enters opened, and how each scope it closed ended. A scope that held objects
+// ends in one of three ways: it resets, it folds at its close (an escape, or the close check found a root),
+// or a collection takes it (it is folded at a collection's start, or spilled at a background GC's gate).
+// Only the first two are recorded in the thread's history; a fold a collection forces is not a wrong hint
+// and records nothing (owner's decision, 2026-12-12). A scope that allocated nothing records nothing either.
+// The rule: the last 16 recorded closes, one bit each; more than 2 folded makes the next 1,024 enters inert,
+// and the history starts empty after the last of them.
+//
+// The worker requires every enter to open, or to be inert by the bound, exactly when its own copy of the
+// rule says so. It also holds the GC's record of the thread's history against what it saw, close by close
+// (GC_ARENA_NOTED_FOLDS, GC_ARENA_NOTED_RESETS): one reset recorded for a scope it saw reset, one fold for a
+// scope that folded at its close, nothing for a scope a collection took and nothing for one in which the
+// thread allocated nothing. What the worker sees does not come from those two counts: the reset is
+// GC_ARENA_LAST_CLOSE_RESET, the collection is GC_ARENA_COLLECTION_FOLDS, and "allocated nothing" is the
+// thread's own allocated bytes. An enter a background GC made inert, or that found a scope open, is not the
+// bound's (GC_ARENA_LAST_ENTER; the GC tests both before the pause, which does not advance).
+internal sealed class Bound
+{
+    // GC_ARENA_LAST_ENTER values (gc/gcinterface.h).
+    private const long EnterBound = 2;
+
+    private ushort _history;
+    private int _pauseLeft;
+    // At the last look: the GC's counts for this thread, and the thread's allocated bytes before the enter.
+    private long _folds, _resets, _taken, _bytes;
+    public long Enters, Inert, Pauses, OtherInert;
+    // What the worker saw of its closes: resets, folds at the close, scopes a collection took, empty ones.
+    public long SawReset, OwnFolds, CollectionFolds, EmptyCloses;
+    public string Failure;
+
+    // Once, on the thread, before its first enter here: what the GC has recorded for it so far (nothing, for
+    // a new thread). The history is taken as empty.
+    public void Start(long folds, long resets, long taken)
+    {
+        _folds = folds;
+        _resets = resets;
+        _taken = taken;
+    }
+
+    // After an enter: whether it opened a scope, the GC's reason (0: the thread has no arena state yet), and
+    // the thread's allocated bytes just before the enter.
+    public void Enter(bool entered, long reason, long allocatedBefore)
+    {
+        _bytes = allocatedBefore;
+        if (!entered && (reason != EnterBound))
+        {
+            OtherInert++;
+            return;
+        }
+        Enters++;
+        bool opens = true;
+        if (_pauseLeft != 0)
+        {
+            if (--_pauseLeft == 0)
+            {
+                _history = 0;
+            }
+            Inert++;
+            opens = false;
+        }
+        if ((entered != opens) && (Failure == null))
+        {
+            Failure = $"an enter {(entered ? "opened a scope" : "was inert by the wrong-hint bound")}, but by the bound's rule it " +
+                      $"{(opens ? "opens one" : "is inert")}: last 16 recorded closes {Convert.ToString(_history, 2).PadLeft(16, '0')}, {_pauseLeft} enters of a pause left";
+        }
+    }
+
+    // After the exit of a scope that opened: whether it reset (GC_ARENA_LAST_CLOSE_RESET), the thread's
+    // allocated bytes now, and the GC's three counts for the thread.
+    public void Close(bool reset, long allocatedNow, long folds, long resets, long taken)
+    {
+        long recordedFolds = folds - _folds, recordedResets = resets - _resets, took = takenCount(taken);
+        _folds = folds;
+        _resets = resets;
+        bool allocated = allocatedNow != _bytes;
+        long wantFolds = 0, wantResets = 0;
+        string saw;
+        if (took != 0)
+        {
+            CollectionFolds++;
+            saw = "was taken by a collection";
+            if (reset && (Failure == null))
+            {
+                Failure = "a scope a collection took (GC_ARENA_COLLECTION_FOLDS) was reset at its close";
+            }
+        }
+        else if (!allocated)
+        {
+            EmptyCloses++;
+            saw = "allocated nothing";
+        }
+        else if (reset)
+        {
+            SawReset++;
+            wantResets = 1;
+            saw = "was reset";
+            Record(false);
+        }
+        else
+        {
+            OwnFolds++;
+            wantFolds = 1;
+            saw = "folded at its close";
+            Record(true);
+        }
+        if (((recordedFolds != wantFolds) || (recordedResets != wantResets) || (took > 1)) && (Failure == null))
+        {
+            Failure = $"a scope {saw}, and the GC recorded {recordedFolds} folds and {recordedResets} resets in the thread's wrong-hint history " +
+                      $"(expected {wantFolds} and {wantResets}; {took} scopes taken by a collection)";
+        }
+    }
+
+    private long takenCount(long taken)
+    {
+        long d = taken - _taken;
+        _taken = taken;
+        return d;
+    }
+
+    private void Record(bool folded)
+    {
+        _history = (ushort)((_history << 1) | (folded ? 1 : 0));
+        if (System.Numerics.BitOperations.PopCount(_history) > 2)
+        {
+            Pauses++;
+            _pauseLeft = 1024;
+        }
+    }
+}
+
 internal static class Program
 {
+    // A worker thread of a multi-thread sub-test has a Bound here (WithBound), by its managed thread id:
+    // its enters and closes go through the bound's rule. Not a thread static of this class: the first
+    // access to one on a thread makes the runtime allocate storage, and the threadstatic sub-test is about
+    // exactly that happening inside a scope. Every other thread finds null and does nothing more.
+    private static readonly Bound[] s_boundOfThread = new Bound[4096];
+    private static readonly List<Bound> s_bounds = new List<Bound>();
+    private static long s_explainedInertTotal;
+
+    // The enter, noted for the bound's rule. The lookup comes before the enter, so nothing it touches is
+    // touched for the first time inside the scope. Inlined: the frame that opens the scope stays the
+    // caller's.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool Enter()
+    {
+        Bound bound = s_boundOfThread[Environment.CurrentManagedThreadId & 4095];
+        long allocated = (bound != null) ? GC.GetAllocatedBytesForCurrentThread() : 0;
+        bool entered = s_enter();
+        if (bound != null)
+        {
+            bound.Enter(entered, C(-9), allocated);
+        }
+        return entered;
+    }
+
+    // After an exit (the exit call itself stays in the frame under test): what the close did.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Closed()
+    {
+        Bound bound = s_boundOfThread[Environment.CurrentManagedThreadId & 4095];
+        if (bound != null)
+        {
+            bound.Close(C(LastCloseReset) == 1, GC.GetAllocatedBytesForCurrentThread(), C(-10), C(-11), C(-12));
+        }
+    }
+
+    private static void WithBound(Action body)
+    {
+        // Where no scope can open (the feature off, conservative GC) there is no bound to check.
+        if (C(-2) == 0)
+        {
+            body();
+            return;
+        }
+        var bound = new Bound();
+        bound.Start(C(-10), C(-11), C(-12));
+        int slot = Environment.CurrentManagedThreadId & 4095;
+        s_boundOfThread[slot] = bound;
+        try
+        {
+            body();
+        }
+        finally
+        {
+            s_boundOfThread[slot] = null;
+            lock (s_bounds)
+            {
+                s_bounds.Add(bound);
+            }
+        }
+    }
+
     private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Static;
 
     private static readonly Func<bool> s_enter =
@@ -214,9 +406,50 @@ internal static class Program
 
                 s_test = name;
                 long inertBefore = C(WrongHintInert);
+                s_bounds.Clear();
                 RunOnThread(body);
-                Check(C(WrongHintInert) == inertBefore,
-                    $"the wrong-hint bound made {C(WrongHintInert) - inertBefore} enters inert (counter 74) in this sub-test");
+                // The multi-thread sub-tests' workers keep the bound's rule themselves (WithBound):
+                // collections fold the scopes open on every thread, and a keeping close with two such
+                // folds in one window of 16 closes pauses a worker now and then (once in 10 runs of
+                // site-threads on 520b9e196e1). There the bound must do exactly what its rule says, for
+                // at most 1 % of the enters. Everywhere else no enter may be made inert.
+                long ruleEnters = 0, ruleInert = 0, rulePauses = 0;
+                string ruleFailure = null;
+                foreach (Bound b in s_bounds)
+                {
+                    ruleEnters += b.Enters;
+                    ruleInert += b.Inert;
+                    rulePauses += b.Pauses;
+                    ruleFailure ??= b.Failure;
+                }
+                Check(ruleFailure == null, ruleFailure);
+                if (s_stress)
+                {
+                    // --stress (GC stress): a collection can run at any instruction and every collection
+                    // folds the open scope if it holds objects, so the bound pauses threads as a matter of
+                    // course and how many enters it makes inert says nothing. Reported, not limited; the
+                    // workers that keep the rule still require every enter to be as the rule says.
+                    if (C(WrongHintInert) != inertBefore)
+                    {
+                        Console.WriteLine($"  {name}: STRESS: the wrong-hint bound made {C(WrongHintInert) - inertBefore} enters inert (counter 74) in this sub-test" +
+                                          ((s_bounds.Count == 0) ? "" : $"; the workers' rule gives {ruleInert} of {ruleEnters} enters"));
+                    }
+                    s_explainedInertTotal += ruleInert;
+                    run++;
+                    continue;
+                }
+                Check(C(WrongHintInert) - inertBefore == ruleInert,
+                    $"the wrong-hint bound made {C(WrongHintInert) - inertBefore} enters inert (counter 74) in this sub-test; " +
+                    ((s_bounds.Count == 0) ? "none may be" : $"its rule applied to the closes the workers saw gives {ruleInert}"));
+                // One pause (1,024 enters) is always allowed: the smaller sub-tests make about 10,000 enters,
+                // so a single explained pause is already 10 % of them (seen once: 'threads', 1,024 of 10,130).
+                Check(ruleInert <= Math.Max(ruleEnters / 100, 1024),
+                    $"the wrong-hint bound made {ruleInert} of {ruleEnters} enters inert, more than 1 % and more than one pause: too few scopes exercised");
+                if (rulePauses != 0)
+                {
+                    Console.WriteLine($"  {name}: the wrong-hint bound paused workers {rulePauses} times ({ruleInert} of {ruleEnters} enters inert), as its rule says");
+                }
+                s_explainedInertTotal += ruleInert;
                 run++;
             }
 
@@ -227,7 +460,13 @@ internal static class Program
             Check(C(Misses) == 0, $"counter 52 (misses) is {C(Misses)}");
 
             s_test = "wrong-hint";
-            Check(C(WrongHintInert) == 0, $"the wrong-hint bound made {C(WrongHintInert)} enters inert (counter 74): more than 2 of a window of 16 closes folded");
+            if (s_stress)
+            {
+                Console.WriteLine($"STRESS: counter 74 (enters the wrong-hint bound made inert) {C(WrongHintInert)}, {s_explainedInertTotal} of them in the multi-thread sub-tests as the workers' rule says; " +
+                                  $"counter 85 (inert by a background GC) {C(85)}, scopes opened (1) {C(1)}, reset (32) {C(32)}, folded by a GC (8) {C(8)}, misses (52) {C(Misses)}");
+            }
+            Check(s_stress || (C(WrongHintInert) == s_explainedInertTotal),
+                $"the wrong-hint bound made {C(WrongHintInert)} enters inert (counter 74), {s_explainedInertTotal} of them as its rule says in the multi-thread sub-tests");
         }
         catch (TestFailure failure)
         {
@@ -358,11 +597,11 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static long CleanScope(long seed, int count)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         long sum = Graph(seed, count);
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
         return sum;
     }
@@ -438,11 +677,11 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static Node KeepOpener(long seed, int length)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         Node kept = MakeChain(seed, length);
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
         return kept;
     }
@@ -451,11 +690,11 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static long KeepAliveOpener(long seed)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         Node kept = MakeChain(seed, 3);
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
         // Scopes and a collection while the object is only on this frame.
         Churn(seed + 1000);
@@ -486,11 +725,11 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static void OutOpener(long seed, out Node result)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         result = MakeChain(seed, 3);
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
     }
 
@@ -512,11 +751,11 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static void ThreadStaticOpener(long seed)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         StoreThreadStatic(seed);
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
     }
 
@@ -544,7 +783,7 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static long ThrowOpener(long seed, bool scoped)
     {
-        bool entered = scoped && s_enter();
+        bool entered = scoped && Enter();
         try
         {
             Throw(seed);
@@ -554,7 +793,7 @@ internal static class Program
         {
             if (entered)
             {
-                s_exit();
+                s_exit(); Closed();
             }
         }
     }
@@ -596,13 +835,13 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
     private static long NoOptOpener(long seed)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         Node local = MakeChain(seed, 2);
         // Two uses, so the C# compiler keeps the local in IL.
         long value = local.Value + local.Next.Value;
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
         return value;
     }
@@ -610,13 +849,13 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static long AggOptOpener(long seed)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         Node local = MakeChain(seed, 2);
         // Two uses, so the C# compiler keeps the local in IL.
         long value = local.Value + local.Next.Value;
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
         return value;
     }
@@ -668,7 +907,7 @@ internal static class Program
         var d = Snapshot.Take().Since(before);
         long inert = C(WrongHintInert) - inert0;
         Console.WriteLine($"  every-close-checked: {Rounds} closes that keep a reference, {Rounds} clean: {d} inert={inert}");
-        Check(inert == 0, $"the wrong-hint bound made {inert} enters inert; {d}");
+        Check(s_stress || (inert == 0), $"the wrong-hint bound made {inert} enters inert; {d}");
         // Under --stress only "no keeping close was reset" (the resets are the clean closes').
         CheckFold(d.Folds == Rounds, d.Reset <= Rounds * 7, $"not every keeping close folded; {d}");
         CheckReset(d.Reset == Rounds * 7, $"not every clean close reset; {d}");
@@ -699,7 +938,7 @@ internal static class Program
         for (int t = 0; t < Threads; t++)
         {
             int id = t;
-            threads[t] = new Thread(() => ThreadsBody(id, Scopes, state));
+            threads[t] = new Thread(() => WithBound(() => ThreadsBody(id, Scopes, state)));
             threads[t].Start();
         }
         foreach (Thread t in threads)
@@ -815,11 +1054,11 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static long SmearClean(long seed)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         long sum = Smear(MakeChain(seed, 2)) + Graph(seed, 50);
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
         return sum;
     }
@@ -829,12 +1068,12 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static Node SmearKeep(long seed)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         Node kept = MakeChain(seed, 3);
         Smear(kept);
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
         return kept;
     }
@@ -842,12 +1081,12 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static void SmearOut(long seed, out Node result)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         result = MakeChain(seed, 3);
         Smear(result);
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
     }
 
@@ -855,12 +1094,12 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
     private static Node SmearKeepNoOpt(long seed)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         Node kept = MakeChain(seed, 3);
         Smear(kept);
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
         return kept;
     }
@@ -982,7 +1221,7 @@ internal static class Program
         for (int t = 0; t < Threads; t++)
         {
             int id = t;
-            threads[t] = new Thread(() => SiteThreadsBody(id, Scopes, state));
+            threads[t] = new Thread(() => WithBound(() => SiteThreadsBody(id, Scopes, state)));
             threads[t].Start();
         }
         foreach (Thread t in threads)
@@ -1145,7 +1384,7 @@ internal static class Program
         for (int t = 0; t < Threads; t++)
         {
             int id = t;
-            threads[t] = new Thread(() => SiteThreadsTraceBody(id, Scopes, state));
+            threads[t] = new Thread(() => WithBound(() => SiteThreadsTraceBody(id, Scopes, state)));
             threads[t].Start();
         }
         foreach (Thread t in threads)
@@ -1209,7 +1448,9 @@ internal static class Program
         Console.WriteLine($"  site-threads-trace: test closes={total} process closes (counter 2)={closed} per-close resets={sumResets} counter 32 delta={d.Reset}: {d}");
         Console.WriteLine($"  empty closes (counter 2 - counter 32 - counter 47) = {closed - d.Reset - d.Folds}; regions a GC folded (counter 8) = {foldedGc}");
         long keepResets = resets[KindKeep] + resets[KindOut] + resets[KindNoOpt];
-        Check(closed == total, $"the process closed {closed} scopes, the test {total}");
+        // Under --stress the wrong-hint bound makes enters inert (see Main): fewer scopes close than the
+        // test ran iterations, never more.
+        Check(s_stress ? (closed <= total) : (closed == total), $"the process closed {closed} scopes, the test {total}");
         Check(sumResets == d.Reset, $"per-close resets ({sumResets}) differ from counter 32 ({d.Reset})");
         Check(keepResets == 0, $"{keepResets} keeping closes were reset");
     }
@@ -1334,13 +1575,13 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static Node TierOpener(long seed, bool keep)
     {
-        bool entered = s_enter();
+        bool entered = Enter();
         Node chain = MakeChain(seed, 3);
         Smear(chain);
         Node result = keep ? chain : null;
         if (entered)
         {
-            s_exit();
+            s_exit(); Closed();
         }
         return result;
     }

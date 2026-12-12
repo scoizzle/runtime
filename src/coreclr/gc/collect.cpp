@@ -734,6 +734,11 @@ void gc_heap::gc1()
     recover_bgc_settings();
 #endif //BACKGROUND_GC
 #endif //MULTIPLE_HEAPS
+#ifdef ARENA_SCOPES
+    // The reset budget follows the gen0 budget this collection just set and
+    // the memory load it saw (arena_update_reset_gc_budget).
+    arena_update_reset_gc_budget();
+#endif //ARENA_SCOPES
 #ifdef USE_REGIONS
     if (!(settings.concurrent) && (settings.condemned_generation == max_generation))
     {
@@ -822,6 +827,7 @@ void gc_heap::garbage_collect_pm_full_gc()
 #endif //MULTIPLE_HEAPS
     {
         arena_reset_bytes_since_gc = 0;
+        arena_scopes_folded_at_gc_start = 0;
         if (arena_any_busy_p())
         {
             arena_on_gc_start();
@@ -980,9 +986,31 @@ void gc_heap::garbage_collect (int n)
         // The reset budget (arena_reset_gc_budget) counts from the start of
         // the last GC, whatever started it.
         arena_reset_bytes_since_gc = 0;
+#ifdef BACKGROUND_GC
+        // The gate implies a background GC really in progress: a GC start
+        // with it set is a foreground GC during that background GC. (The GC
+        // that starts a background GC sets the gate later, after this pass.)
+        if (arena_bgc_p && !background_running_p())
+        {
+            arena_bgc_fatal ("background GC flag set with no background GC running");
+        }
+        if (ARENA_BGC_HOOK (9) && (settings.condemned_generation == 1) && arena_enabled_p)
+        {
+            // Hook 9: the gate set with no background GC.
+            arena_bgc_p = true;
+        }
+#endif //BACKGROUND_GC
         // Decide what happens to open arenas before anything looks at the
         // region lists (heap verification, DiagGCStart walks, the GC proper).
-        if (arena_any_busy_p())
+        arena_scopes_folded_at_gc_start = 0;
+        if (arena_any_busy_p()
+#ifdef BACKGROUND_GC
+            // Hook 6: no fold for a would-be background GC; the start walk
+            // must abort the process.
+            && !(ARENA_BGC_HOOK (6) && (settings.condemned_generation == max_generation) &&
+                 gc_can_use_concurrent)
+#endif //BACKGROUND_GC
+            )
         {
             arena_on_gc_start();
         }
@@ -1223,9 +1251,33 @@ void gc_heap::garbage_collect (int n)
                 last_total_bgc_threads = total_bgc_threads;
 #endif //DYNAMIC_HEAP_COUNT
 
+#ifdef ARENA_SCOPES
+                // Scopes stand aside until the background GC has fully ended
+                // (arena_bgc_p): set here, with the EE suspended and, under
+                // server GC, in the joined section, after arena_on_gc_start
+                // folded every open scope and released every cached region,
+                // and before the write-watch barrier replaces the arena one.
+                if (arena_enabled_p)
+                {
+                    arena_bgc_start();
+                }
+#endif //ARENA_SCOPES
+
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
                 SoftwareWriteWatch::EnableForGCHeap();
 #endif //FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
+
+#if defined(ARENA_SCOPES) && defined(FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP)
+                // The arena flavour cannot track writes for the background
+                // GC's mark: the write-watch switch above must have replaced
+                // it. Checked after the switch, before the first background GC
+                // phase. Arena scopes exist only where software write watch
+                // does (x64 Unix).
+                if (arena_safe_p && arena_barrier_installed_p)
+                {
+                    arena_bgc_fatal ("arena write barrier still installed at a background GC start");
+                }
+#endif //ARENA_SCOPES && FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 
 #ifdef MULTIPLE_HEAPS
                 for (int i = 0; i < n_heaps; i++)
@@ -1286,6 +1338,20 @@ void gc_heap::garbage_collect (int n)
             }
             else
             {
+#ifdef BACKGROUND_GC
+                // A background GC that will not start (the BGC thread was
+                // not available) runs as a blocking GC below. do_pre_gc
+                // already claimed a last_bgc_info slot for it. Leave no
+                // phantom completed background GC: GetGCMemoryInfo
+                // (GCKind.Background) would otherwise report an entry whose
+                // condemned generation and concurrent flag are unset (a
+                // Checked assert), and a test's next BGC check would read it.
+                if (last_bgc_info[last_bgc_info_index].index != 0)
+                {
+                    last_bgc_info[last_bgc_info_index].index = 0;
+                    last_bgc_info_index = !last_bgc_info_index;
+                }
+#endif //BACKGROUND_GC
                 settings.compaction = TRUE;
                 c_write (settings.concurrent, FALSE);
             }

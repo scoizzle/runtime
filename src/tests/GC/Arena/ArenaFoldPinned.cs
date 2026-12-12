@@ -28,8 +28,10 @@
 // without the oracle (DOTNET_GCArenaVerifyClose=1), plain and trickle, each
 // with DOTNET_GCArenaScopes=1 and the explicit hard limit. A child fails if an allocation
 // throws, if the range was never used up (no scope went without a region: the
-// run proves nothing), if the after phase started more than MaxAfterGcs gen0
-// GCs, or if it took more than MaxAfterMs.
+// run proves nothing), if the after phase started more gen0 GCs than its bound
+// (the region shortage's own, at most 100, plus twice what the reset budget
+// starts for the phase's resets, plus 10; see MaxRegionShortageGcs), or if it
+// took more than MaxAfterMs.
 //
 // Args (parent): --fill N (scopes that pin, 2500), --after N (scopes after,
 // 3000), --only svr|wks. Exit 100 on success.
@@ -44,15 +46,31 @@ using System.Text;
 
 internal static class Program
 {
-    // The after phase allocates a few hundred KB in all, far below any gen0
-    // budget: a handful of GCs at most when scopes spill without one; one per
-    // scope (thousands) when every scope that finds no region starts a GC.
-    private const int MaxAfterGcs = 100;
+    // The after phase's bound on gen0 GCs: the region shortage's own GCs (a
+    // handful when scopes spill without one: at most 100), plus the GCs the
+    // reset budget starts for the phase's resets (its control scopes reset):
+    // twice the bytes reset over the smallest reset budget seen during the
+    // phase, plus 10 (gc_heap::arena_update_reset_gc_budget: four times the
+    // gen0 budget, clamped to [one gen0 budget, 1 GB]). The bound must stay
+    // below one GC per scope, the bug the guard was written for, or the run
+    // fails as proving nothing.
+    private const int MaxRegionShortageGcs = 100;
     private const long MaxAfterMs = 30_000;
     // 1 GB (GC settings are hexadecimal).
     private const string HardLimitHex = "0x40000000";
 
     private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Static;
+    private static Func<int, long> s_generationBudget;
+
+    // The reset budget the product uses (gc_heap::arena_update_reset_gc_budget), from the live
+    // gen0 budget: four times it, clamped to [one gen0 budget, 1 GB]. Under server GC
+    // GetGenerationBudget reads one heap's budget, the product sums them, so this is a lower bound
+    // there, which only widens the test's bound.
+    private static long ResetBudget()
+    {
+        long g = s_generationBudget(0);
+        return Math.Min(Math.Max(4 * g, g), 0x40000000);
+    }
     private static Func<bool> s_enter;
     private static Action s_exit;
     private static Func<int, long> s_counter;
@@ -62,6 +80,7 @@ internal static class Program
     private const int FoldedCap = 7;
     private const int FoldedGc = 8;
     private const int ResetAtClose = 32;
+    private const int BytesReclaimedAtClose = 33;
     private const int GcsNoRegion = 72;
     private const int SpillsNoRegion = 73;
     private const int WrongHintInert = 74;
@@ -107,6 +126,7 @@ internal static class Program
         MethodInfo enter = typeof(GC).GetMethod("_EnterArenaScope", Flags);
         MethodInfo exit = typeof(GC).GetMethod("_ExitArenaScope", Flags);
         MethodInfo counter = typeof(GC).GetMethod("_GetArenaCounter", Flags);
+        s_generationBudget = (Func<int, long>)typeof(GC).GetMethod("GetGenerationBudget", Flags)!.CreateDelegate(typeof(Func<int, long>));
         if ((enter == null) || (exit == null) || (counter == null))
         {
             Console.WriteLine("FAIL: arena scope API not found");
@@ -145,6 +165,8 @@ internal static class Program
             int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
             long c72 = C(GcsNoRegion), c73 = C(SpillsNoRegion);
             long closes1 = C(ScopesClosed), with1 = WithRegion();
+            long c33 = C(BytesReclaimedAtClose);
+            long minResetBudget = ResetBudget();
             int freed = 0;
             var sw = Stopwatch.StartNew();
             for (int j = 0; j < after; j++)
@@ -158,6 +180,10 @@ internal static class Program
                 {
                     s_exit();
                 }
+                if ((j & 255) == 0)
+                {
+                    minResetBudget = Math.Min(minResetBudget, ResetBudget());
+                }
                 if (trickle && ((j % 25) == 24) && (freed + 2 <= fill))
                 {
                     handles[freed++].Free();
@@ -166,13 +192,18 @@ internal static class Program
             }
             long ms = sw.ElapsedMilliseconds;
             int ag0 = GC.CollectionCount(0) - g0;
+            minResetBudget = Math.Min(minResetBudget, ResetBudget());
+            long resetBytes = C(BytesReclaimedAtClose) - c33;
+            long maxAfterGcs = MaxRegionShortageGcs + (2 * (resetBytes / Math.Max(1, minResetBudget))) + 10;
             long afterNoRegion = Math.Max(0, (C(ScopesClosed) - closes1) - (WithRegion() - with1));
             Console.WriteLine(string.Format(CultureInfo.InvariantCulture,
                 "STAT server={0} trickle={1} fill={2} fillNoRegion={3} after={4} afterNoRegion={5} afterMs={6} " +
-                "afterGcs={7}/{8}/{9} regionGcs(c72)={10} spillsNoRegion(c73)={11} committedMB={12} wrongHintInert(c74)={13}",
+                "afterGcs={7}/{8}/{9} regionGcs(c72)={10} spillsNoRegion(c73)={11} committedMB={12} wrongHintInert(c74)={13} " +
+                "resetMB={14} minResetBudgetMB={15} maxAfterGcs={16}",
                 System.Runtime.GCSettings.IsServerGC ? 1 : 0, trickle ? 1 : 0, fill, fillNoRegion, after, afterNoRegion, ms,
                 ag0, GC.CollectionCount(1) - g1, GC.CollectionCount(2) - g2, C(GcsNoRegion) - c72, C(SpillsNoRegion) - c73,
-                GC.GetGCMemoryInfo().TotalCommittedBytes >> 20, C(WrongHintInert)));
+                GC.GetGCMemoryInfo().TotalCommittedBytes >> 20, C(WrongHintInert),
+                resetBytes >> 20, minResetBudget >> 20, maxAfterGcs));
 
             string failure = null;
             if (C(WrongHintInert) != 0)
@@ -183,9 +214,13 @@ internal static class Program
             {
                 failure = "no scope went without a region: the range was never used up (raise --fill)";
             }
-            else if (ag0 > MaxAfterGcs)
+            else if (maxAfterGcs >= after)
             {
-                failure = $"{ag0} gen0 GCs in the after phase ({after} scopes), more than {MaxAfterGcs}";
+                failure = $"the bound on the after phase's GCs ({maxAfterGcs}) is not below one GC per scope ({after}): the run proves nothing";
+            }
+            else if (ag0 > maxAfterGcs)
+            {
+                failure = $"{ag0} gen0 GCs in the after phase ({after} scopes), more than {maxAfterGcs} (100 + 2 x {resetBytes} bytes reset / reset budget {minResetBudget} + 10)";
             }
             else if (ms > MaxAfterMs)
             {

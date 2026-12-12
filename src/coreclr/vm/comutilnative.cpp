@@ -765,6 +765,26 @@ extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcall
     END_QCALL;
 }
 
+// Ownership rule O3: the current thread's scope spills where the code that
+// opened it suspends (ArenaScope.SpillAtSuspension).
+extern "C" void QCALLTYPE GCInterface_SpillArenaScope(QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+    ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        GCHeapUtilities::GetGCHeap()->SpillArenaScope(&pEEAllocContext->m_GCAllocContext);
+    }
+    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+
+    END_QCALL;
+}
+
 extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionStatus* qcallError)
 {
     QCALL_CONTRACT;

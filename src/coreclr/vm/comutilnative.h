@@ -192,6 +192,7 @@ extern "C" int QCALLTYPE GCInterface_EndNoGCRegion(QCallExceptionStatus* qcallEr
 extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcallError);
 
 extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcallError);
+extern "C" void QCALLTYPE GCInterface_SpillArenaScope(QCallExceptionStatus* qcallError);
 
 extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionStatus* qcallError);
 

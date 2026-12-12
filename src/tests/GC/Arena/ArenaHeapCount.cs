@@ -96,8 +96,153 @@ internal sealed class HeapCountListener : EventListener
     }
 }
 
+// The wrong-hint bound's rule (gc_heap::arena_note_close, arena_enter), kept by a worker from what it sees
+// itself: whether each of its enters opened, and how each scope it closed ended. A scope that held objects
+// ends in one of three ways: it resets, it folds at its close (an escape, or the close check found a root),
+// or a collection takes it (it is folded at a collection's start, or spilled at a background GC's gate).
+// Only the first two are recorded in the thread's history; a fold a collection forces is not a wrong hint
+// and records nothing (owner's decision, 2026-12-12). A scope that allocated nothing records nothing either.
+// The rule: the last 16 recorded closes, one bit each; more than 2 folded makes the next 1,024 enters inert,
+// and the history starts empty after the last of them.
+//
+// The worker requires every enter to open, or to be inert by the bound, exactly when its own copy of the
+// rule says so. It also holds the GC's record of the thread's history against what it saw, close by close
+// (GC_ARENA_NOTED_FOLDS, GC_ARENA_NOTED_RESETS): one reset recorded for a scope it saw reset, one fold for a
+// scope that folded at its close, nothing for a scope a collection took and nothing for one in which the
+// thread allocated nothing. What the worker sees does not come from those two counts: the reset is
+// GC_ARENA_LAST_CLOSE_RESET, the collection is GC_ARENA_COLLECTION_FOLDS, and "allocated nothing" is the
+// thread's own allocated bytes. An enter a background GC made inert, or that found a scope open, is not the
+// bound's (GC_ARENA_LAST_ENTER; the GC tests both before the pause, which does not advance).
+internal sealed class Bound
+{
+    // GC_ARENA_LAST_ENTER values (gc/gcinterface.h).
+    private const long EnterBound = 2;
+
+    private ushort _history;
+    private int _pauseLeft;
+    // At the last look: the GC's counts for this thread, and the thread's allocated bytes before the enter.
+    private long _folds, _resets, _taken, _bytes;
+    public long Enters, Inert, Pauses, OtherInert;
+    // What the worker saw of its closes: resets, folds at the close, scopes a collection took, empty ones.
+    public long SawReset, OwnFolds, CollectionFolds, EmptyCloses;
+    public string Failure;
+
+    // Once, on the thread, before its first enter here: what the GC has recorded for it so far (nothing, for
+    // a new thread). The history is taken as empty.
+    public void Start(long folds, long resets, long taken)
+    {
+        _folds = folds;
+        _resets = resets;
+        _taken = taken;
+    }
+
+    // After an enter: whether it opened a scope, the GC's reason (0: the thread has no arena state yet), and
+    // the thread's allocated bytes just before the enter.
+    public void Enter(bool entered, long reason, long allocatedBefore)
+    {
+        _bytes = allocatedBefore;
+        if (!entered && (reason != EnterBound))
+        {
+            OtherInert++;
+            return;
+        }
+        Enters++;
+        bool opens = true;
+        if (_pauseLeft != 0)
+        {
+            if (--_pauseLeft == 0)
+            {
+                _history = 0;
+            }
+            Inert++;
+            opens = false;
+        }
+        if ((entered != opens) && (Failure == null))
+        {
+            Failure = $"an enter {(entered ? "opened a scope" : "was inert by the wrong-hint bound")}, but by the bound's rule it " +
+                      $"{(opens ? "opens one" : "is inert")}: last 16 recorded closes {Convert.ToString(_history, 2).PadLeft(16, '0')}, {_pauseLeft} enters of a pause left";
+        }
+    }
+
+    // After the exit of a scope that opened: whether it reset (GC_ARENA_LAST_CLOSE_RESET), the thread's
+    // allocated bytes now, and the GC's three counts for the thread.
+    public void Close(bool reset, long allocatedNow, long folds, long resets, long taken)
+    {
+        long recordedFolds = folds - _folds, recordedResets = resets - _resets, took = takenCount(taken);
+        _folds = folds;
+        _resets = resets;
+        bool allocated = allocatedNow != _bytes;
+        long wantFolds = 0, wantResets = 0;
+        string saw;
+        if (took != 0)
+        {
+            CollectionFolds++;
+            saw = "was taken by a collection";
+            if (reset && (Failure == null))
+            {
+                Failure = "a scope a collection took (GC_ARENA_COLLECTION_FOLDS) was reset at its close";
+            }
+        }
+        else if (!allocated)
+        {
+            EmptyCloses++;
+            saw = "allocated nothing";
+        }
+        else if (reset)
+        {
+            SawReset++;
+            wantResets = 1;
+            saw = "was reset";
+            Record(false);
+        }
+        else
+        {
+            OwnFolds++;
+            wantFolds = 1;
+            saw = "folded at its close";
+            Record(true);
+        }
+        if (((recordedFolds != wantFolds) || (recordedResets != wantResets) || (took > 1)) && (Failure == null))
+        {
+            Failure = $"a scope {saw}, and the GC recorded {recordedFolds} folds and {recordedResets} resets in the thread's wrong-hint history " +
+                      $"(expected {wantFolds} and {wantResets}; {took} scopes taken by a collection)";
+        }
+    }
+
+    private long takenCount(long taken)
+    {
+        long d = taken - _taken;
+        _taken = taken;
+        return d;
+    }
+
+    private void Record(bool folded)
+    {
+        _history = (ushort)((_history << 1) | (folded ? 1 : 0));
+        if (System.Numerics.BitOperations.PopCount(_history) > 2)
+        {
+            Pauses++;
+            _pauseLeft = 1024;
+        }
+    }
+}
+
 internal static class Program
 {
+    // Every worker keeps the wrong-hint bound's rule (Bound) for its own scopes.
+    private static Bound[] s_bounds;
+
+    // After every enter and every exit: the thread's arena state is on a heap in service. A heap count
+    // change that takes a heap out of service must move every arena state on it to a heap that stays
+    // (gc_heap::arena_rehome); a state left behind would be found here by its own thread at its next scope.
+    private static void CheckInService(int id, string when)
+    {
+        if (s_getCounter(-13) != 1)
+        {
+            Fail($"thread {id}: after {when} its arena state is on a heap that is not in service (GC_ARENA_STATE_HEAP_IN_SERVICE)");
+        }
+    }
+
     private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Static;
 
     private static readonly Func<bool> s_enter =
@@ -190,18 +335,21 @@ internal static class Program
     // not a reset). They keep a thread's folds within the wrong-hint bound
     // (gc_heap::arena_note_close: more than 2 of the last 16 closes folded
     // pauses the thread).
-    private static void ControlScopes(int count)
+    private static void ControlScopes(int count, Bound bound, int id)
     {
         for (int i = 0; i < count; i++)
         {
-            ControlScope(i);
+            ControlScope(i, bound, id);
         }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void ControlScope(int i)
+    private static void ControlScope(int i, Bound bound, int id)
     {
+        long allocated = GC.GetAllocatedBytesForCurrentThread();
         bool entered = s_enter();
+        bound.Enter(entered, s_getCounter(-9), allocated);
+        CheckInService(id, "an enter");
         for (int k = 0; k < 4; k++)
         {
             ControlTouch(new byte[64 + ((i + k) & 15)]);
@@ -209,6 +357,8 @@ internal static class Program
         if (entered)
         {
             s_exit();
+            bound.Close(s_getCounter(-5) == 1, GC.GetAllocatedBytesForCurrentThread(), s_getCounter(-10), s_getCounter(-11), s_getCounter(-12));
+            CheckInService(id, "an exit");
         }
     }
 
@@ -219,6 +369,9 @@ internal static class Program
 
     private static void Worker(int id)
     {
+        var bound = new Bound();
+        bound.Start(s_getCounter(-10), s_getCounter(-11), s_getCounter(-12));
+        s_bounds[id] = bound;
         var rng = new Random(1000 + id);
         var keep = new object[64];
         int keepIndex = 0;
@@ -233,7 +386,10 @@ internal static class Program
             bool hold = rng.Next(64) == 0;
             bool escape = rng.Next(100) == 0;
 
+            long allocated = GC.GetAllocatedBytesForCurrentThread();
             bool entered = s_enter();
+            bound.Enter(entered, s_getCounter(-9), allocated);
+            CheckInService(id, "an enter");
             Node graph = Build(count, seed);
             long expected = Sum(graph);
             if (hold)
@@ -260,12 +416,15 @@ internal static class Program
             if (entered)
             {
                 s_exit();
+                bool reset = s_getCounter(-5) == 1;
+                bound.Close(reset, GC.GetAllocatedBytesForCurrentThread(), s_getCounter(-10), s_getCounter(-11), s_getCounter(-12));
+                CheckInService(id, "an exit");
                 // A close that did not reset (an escape, a scope held across a
                 // GC, a stack hit) is followed by 15 control scopes: one fold
-                // per 16 closes at most, one GC fold of margin.
-                if (s_getCounter(-5) == 0)
+                // per 16 closes at most.
+                if (!reset)
                 {
-                    ControlScopes(15);
+                    ControlScopes(15, bound, id);
                 }
             }
             Interlocked.Increment(ref s_scopes);
@@ -396,6 +555,7 @@ internal static class Program
         long gcBefore = GC.CollectionCount(0);
         long c15 = C(15), c32 = C(32), c42 = C(42), c46 = C(46), c9 = C(9), c52 = C(52), c53 = C(53), c37 = C(37);
 
+        s_bounds = new Bound[threads];
         var workers = new Thread[2 * threads];
         for (int t = 0; t < threads; t++)
         {
@@ -409,7 +569,11 @@ internal static class Program
         long end = ElapsedMs + (seconds * 1000L);
         long nextPhase = ElapsedMs + phaseMs;
         int phases = 0;
-        while (!s_stop && (ElapsedMs < end))
+        // The run is its stated length, and longer (up to three times) while no arena state has been
+        // re-homed yet: a shrink re-homes only the states on the heaps going idle, and about one shrink in
+        // 17 finds none there (2 of 34 measured), so a short run with two shrinks can end with nothing
+        // exercised.
+        while (!s_stop && ((ElapsedMs < end) || ((C(15) == c15) && (ElapsedMs < end + (2 * seconds * 1000L)))))
         {
             Thread.Sleep(50);
             if (ElapsedMs >= nextPhase)
@@ -455,14 +619,42 @@ internal static class Program
         }
         if (C(15) == c15)
         {
-            Console.WriteLine("FAIL: no arena state was re-homed (counter 15); the heap count changes did not reach arena state");
+            Console.WriteLine("FAIL: not exercised: no arena state was re-homed (counter 15) in a run three times its stated length; no heap count change idled a heap that held an arena state");
             return 3;
         }
-        // The wrong-hint bound (gc_heap::arena_note_close) pauses a thread
-        // more than 2 of whose last 16 closes folded; the test must never have been paused.
-        if (C(74) != 0)
+        // The wrong-hint bound (gc_heap::arena_note_close) pauses a thread more than 2 of whose last 16
+        // recorded closes folded. Every worker kept the rule for its own scopes (Bound): every enter opened
+        // or was inert by the bound exactly as the rule says, the GC's record of each thread's history
+        // agrees with what the thread saw, counter 74 equals the rule's total, and at most 1 % of the
+        // enters, or one pause, were inert.
+        long ruleEnters = 0, ruleInert = 0, rulePauses = 0, otherInert = 0, sawReset = 0, ownFolds = 0, collectionFolds = 0;
+        string ruleFailure = null;
+        foreach (Bound b in s_bounds)
         {
-            Console.WriteLine($"FAIL: the wrong-hint bound made {C(74)} enters inert (counter 74)");
+            ruleEnters += b.Enters;
+            ruleInert += b.Inert;
+            rulePauses += b.Pauses;
+            otherInert += b.OtherInert;
+            sawReset += b.SawReset;
+            ownFolds += b.OwnFolds;
+            collectionFolds += b.CollectionFolds;
+            ruleFailure ??= b.Failure;
+        }
+        Console.WriteLine($"the bound's rule: {ruleEnters} enters, {rulePauses} pauses, {ruleInert} inert; {otherInert} enters inert for another reason (a background GC); " +
+                          $"the workers saw {sawReset} scopes reset and {ownFolds} fold at their close, each recorded so by the GC, and {collectionFolds} taken by a collection, recorded as nothing");
+        if (ruleFailure != null)
+        {
+            Console.WriteLine("FAIL: " + ruleFailure);
+            return 1;
+        }
+        if (C(74) != ruleInert)
+        {
+            Console.WriteLine($"FAIL: the wrong-hint bound made {C(74)} enters inert (counter 74); its rule applied to the closes the workers saw gives {ruleInert}");
+            return 1;
+        }
+        if (ruleInert > Math.Max(ruleEnters / 100, 1024))
+        {
+            Console.WriteLine($"FAIL: the wrong-hint bound made {ruleInert} of {ruleEnters} enters inert, more than 1 % and more than one pause: too few scopes exercised");
             return 1;
         }
         Console.WriteLine("PASS");

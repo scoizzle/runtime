@@ -10,8 +10,10 @@
 // the gen0 budget), and the product bounds that cost: more than 2 of a
 // thread's last 16 closes folded pauses its next 1,024 enters (the wrong-hint
 // bound, gc_heap::arena_note_close). The child checks the pause: every
-// thread opens at most 3 scopes per 1,027 enters, counter 74 counts exactly
-// the enters that did not open, and the whole loop finishes. The parent
+// thread opens at most 3 scopes per 1,027 enters (besides the scopes a
+// collection took before their own fold: those are not wrong hints and are
+// not recorded), counter 74 counts exactly the enters that did not open, and
+// the whole loop finishes. The parent
 // checks the agreed bound against the same loop without scopes (the median
 // of three runs): at most 2x the gen0 GCs plus 2, 2x the time plus 100 ms,
 // and 2x the peak committed bytes plus 32 MB. Before the bound this workload
@@ -54,9 +56,15 @@
 // oracle's suspensions made it retry (an OutOfMemoryException with nothing
 // near the limit).
 //
-// A child fails if an allocation throws, if a kept object is corrupt, if the
-// wrong-hint bound made any enter inert in the alternating workload (counter
-// 74), or (with scopes on) if scopes stop getting regions: a monitor samples
+// A child fails if an allocation throws, if a kept object is corrupt, if any
+// enter opened a scope or was inert against the wrong-hint bound's rule (each
+// worker keeps the rule itself from the closes it sees, class Bound; counter
+// 74 must equal the rule's total), if the bound made any enter inert in the
+// reset-only workload (counter 74), if in the alternating workload a pause
+// came on the deliberate folds alone (collections fold control scopes there:
+// a pause must have control scopes that did not reset in its window) or more
+// than 1 % of the enters were inert, or (with scopes on) if scopes stop
+// getting regions: a monitor samples
 // the GC's arena counters every 50 ms, and a window whose closes mostly
 // folded or reset no region is "starved"; more than --starved-ms of starved
 // windows in a row fails, and so do more than MaxNoRegionShare of all closes
@@ -123,6 +131,113 @@ internal sealed class Junk
     public Junk Next;
     public long Value;
     public byte[] Payload;
+}
+
+// The wrong-hint bound as the product states it (gc_heap::arena_note_close and
+// arena_enter), kept by each worker from what it sees itself: whether each of
+// its enters opened a scope, and whether each scope it closed was reset. The
+// last 16 closes, one bit each; more than 2 folded makes the next 1,024 enters
+// inert, and the history starts empty after the last of them. Every close of
+// this test's scopes is recorded by the product (each scope allocates, so none
+// closes empty) unless a scope spilled for lack of a region while it held
+// nothing (counter 73 counts the spills; none in any recorded run).
+internal sealed class Bound
+{
+    private const int MaxFolds = 2;
+    private const int PauseEnters = 1024;
+    public const int Noted = 4;
+
+    private ushort _history;
+    // Of the folds in _history, those the worker made on purpose (a stored
+    // object); the others are control scopes that did not reset.
+    private ushort _deliberate;
+    private int _pauseLeft;
+
+    public long Enters, Inert, Pauses, ControlFolds, DeliberateOnlyPauses;
+    // The first pauses: the iteration and the two histories that tripped.
+    public readonly long[] NotedAt = new long[Noted];
+    public readonly ushort[] NotedHistory = new ushort[Noted];
+    public readonly ushort[] NotedDeliberate = new ushort[Noted];
+
+    // Whether the next enter opens a scope.
+    public bool EnterOpens()
+    {
+        Enters++;
+        if (_pauseLeft != 0)
+        {
+            if (--_pauseLeft == 0)
+            {
+                _history = 0;
+                _deliberate = 0;
+            }
+            Inert++;
+            return false;
+        }
+        return true;
+    }
+
+    // The GC's counts for this thread at the last look: folds and resets recorded in its wrong-hint history
+    // (GC_ARENA_NOTED_FOLDS, GC_ARENA_NOTED_RESETS) and scopes a collection took (GC_ARENA_COLLECTION_FOLDS).
+    private long _notedFolds, _notedResets, _taken;
+    public long CollectionFolds;
+
+    // After the exit of a scope (every scope here allocates). What the worker saw goes into its copy of the
+    // rule: a reset, or a fold at the close; a scope a collection took (folded at a collection's start, or
+    // spilled at a background GC's gate) records nothing: it is not a wrong hint. The GC's own record of
+    // the thread's history must say the same, close by close. Returns what is wrong, or null.
+    public string Closed(bool reset, bool deliberate, long at, long notedFolds, long notedResets, long taken)
+    {
+        long folds = notedFolds - _notedFolds, resets = notedResets - _notedResets, took = taken - _taken;
+        _notedFolds = notedFolds;
+        _notedResets = notedResets;
+        _taken = taken;
+        long wantFolds = 0, wantResets = 0;
+        if (took != 0)
+        {
+            CollectionFolds++;
+        }
+        else
+        {
+            Close(!reset, deliberate, at);
+            wantFolds = reset ? 0 : 1;
+            wantResets = reset ? 1 : 0;
+        }
+        if ((folds != wantFolds) || (resets != wantResets) || (took > 1) || ((took != 0) && reset))
+        {
+            return $"a scope closed {(reset ? "reset" : "not reset")}, {took} taken by a collection, and the GC recorded {folds} folds and {resets} resets " +
+                   $"in the thread's wrong-hint history; expected {wantFolds} and {wantResets}";
+        }
+        return null;
+    }
+
+    public void Close(bool folded, bool deliberate, long at)
+    {
+        _history = (ushort)((_history << 1) | (folded ? 1 : 0));
+        _deliberate = (ushort)((_deliberate << 1) | ((folded && deliberate) ? 1 : 0));
+        if (folded && !deliberate)
+        {
+            ControlFolds++;
+        }
+        if (System.Numerics.BitOperations.PopCount(_history) > MaxFolds)
+        {
+            if (Pauses < Noted)
+            {
+                NotedAt[Pauses] = at;
+                NotedHistory[Pauses] = _history;
+                NotedDeliberate[Pauses] = _deliberate;
+            }
+            Pauses++;
+            if (_deliberate == _history)
+            {
+                DeliberateOnlyPauses++;
+            }
+            _pauseLeft = PauseEnters;
+        }
+    }
+
+    public string Describe() =>
+        $"history {Convert.ToString(_history, 2).PadLeft(16, '0')} ({System.Numerics.BitOperations.PopCount(_history)} folds, " +
+        $"{System.Numerics.BitOperations.PopCount(_deliberate)} deliberate), {_pauseLeft} enters of a pause left";
 }
 
 internal static class Program
@@ -201,7 +316,8 @@ internal static class Program
 
     // The wrong-hint bound (gc_heap::arena_note_close): more than 2 of a
     // thread's last 16 closes folded pauses its next 1,024 enters, so where
-    // every scope folds a thread opens at most 3 scopes per 1,027 enters.
+    // every scope folds a thread opens at most 3 scopes per 1,027 enters
+    // (besides the scopes a collection took: those are not recorded).
     private const int WrongHintOpens = 3;
     private const int WrongHintCycle = 1027;
     // The agreed bound on a wrong hint, against the median of three
@@ -222,6 +338,17 @@ internal static class Program
     private static bool s_resetOnly;
     private static long[] s_enters;
     private static long[] s_opened;
+    // Scopes can open in this child: the workers check every enter against
+    // the bound's rule (Bound).
+    private static bool s_active;
+    private static Bound[] s_bounds;
+    // --explained-pauses (the alternating children with scopes on): the bound
+    // may make enters inert where collections folded control scopes; see Child.
+    private static bool s_explainedPauses;
+    // With --explained-pauses: the largest share of enters the bound may make
+    // inert, so that a run that mostly pauses fails instead of exercising few
+    // scopes. One pause is 1,024 of the oracle child's 15 million enters.
+    private const double MaxInertShare = 0.01;
 
     private static volatile bool s_stop;
     private static volatile string s_failure;
@@ -277,32 +404,60 @@ internal static class Program
     // scope that holds objects). Returns true when it opened and did not
     // reset.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static bool ControlScope(Random rng, long value)
+    private static bool ControlScope(Random rng, long value, Bound bound, int id, long at)
     {
-        bool entered = (s_enter != null) && s_enter();
+        bool entered = Enter(bound, id, at);
         long v = Churn(rng, value);
-        if (entered)
-        {
-            s_exit();
-        }
+        bool reset = entered && Exit(bound, false, at);
         if (v < 0)
         {
             Fail("unreachable");
         }
-        return entered && (C(LastCloseReset) == 0);
+        return entered && !reset;
+    }
+
+    // An enter, checked against the bound's rule: it opens a scope exactly
+    // when the rule, applied to this worker's closes so far, says so.
+    private static bool Enter(Bound bound, int id, long at)
+    {
+        bool entered = (s_enter != null) && s_enter();
+        if (s_active)
+        {
+            bool opens = bound.EnterOpens();
+            if (entered != opens)
+            {
+                Fail($"worker {id} iteration {at}: an enter {(entered ? "opened a scope" : "was inert")}, but by the wrong-hint bound's rule it " +
+                     $"{(opens ? "opens one" : "is inert")}: {bound.Describe()}; spills for lack of a region (counter 73) {C(SpillsNoRegion)}");
+            }
+        }
+        return entered;
+    }
+
+    // An exit; true when the scope was reset. What the product recorded for
+    // the bound goes into the worker's model of it.
+    private static bool Exit(Bound bound, bool deliberate, long at)
+    {
+        s_exit();
+        bool reset = C(LastCloseReset) == 1;
+        string wrong = bound.Closed(reset, deliberate, at, C(-10), C(-11), C(-12));
+        if (wrong != null)
+        {
+            Fail($"iteration {at}: {wrong}");
+        }
+        return reset;
     }
 
     // count control scopes, and at least 15 more after any of them that a GC
     // folded: this loop's GCs come every few milliseconds, and two of them
     // catching control scopes next to a deliberate fold put 3 folds in a
     // window of 16 closes (the wrong-hint bound pauses the thread).
-    private static void ControlScopes(Random rng, long value, int count)
+    private static void ControlScopes(Random rng, long value, int count, Bound bound, int id, long at)
     {
         int left = count;
         for (int k = 0; left > 0; k++)
         {
             left--;
-            if (ControlScope(rng, value + k))
+            if (ControlScope(rng, value + k, bound, id, at))
             {
                 left = Math.Max(left, 15);
             }
@@ -328,6 +483,7 @@ internal static class Program
     private static void Worker(int id, int iters, int phase, long deadline)
     {
         var rng = new Random(7100 + id);
+        Bound bound = s_bounds[id];
         Kept[] slice = s_live[id];
         long[] values = s_liveValue[id];
         int full = slice.Length;
@@ -368,7 +524,7 @@ internal static class Program
 
                 if (s_resetOnly)
                 {
-                    ControlScopes(rng, value, s_controls);
+                    ControlScopes(rng, value, s_controls, bound, id, i);
                     if ((i & 7) == 0)
                     {
                         GC.KeepAlive(new byte[64 + rng.Next(512)]);
@@ -377,7 +533,7 @@ internal static class Program
                     continue;
                 }
 
-                bool entered = (s_enter != null) && s_enter();
+                bool entered = Enter(bound, id, i);
                 s_enters[id]++;
                 if (entered)
                 {
@@ -400,13 +556,14 @@ internal static class Program
                     Fail("unreachable");
                 }
                 junk = null;
-                if (entered)
+                if (entered && Exit(bound, true, i))
                 {
-                    s_exit();
+                    Fail($"worker {id} iteration {i}: a scope that stored its object into an older array was reset");
+                    return;
                 }
                 if (s_alternate)
                 {
-                    ControlScopes(rng, value, s_controls);
+                    ControlScopes(rng, value, s_controls, bound, id, i);
                 }
 
                 // A little ordinary allocation outside scopes.
@@ -441,6 +598,12 @@ internal static class Program
             s_exit();
         }
 
+        s_active = active;
+        s_bounds = new Bound[threads];
+        for (int t = 0; t < threads; t++)
+        {
+            s_bounds[t] = new Bound();
+        }
         s_enters = new long[threads];
         s_opened = new long[threads];
         long inert0 = C(WrongHintInert);
@@ -543,9 +706,50 @@ internal static class Program
             Fail($"{noRegionTotal} of {allCloses} closes had no region (limit {MaxNoRegionShare:P0})");
         }
         long enters = s_enters.Sum(), opened = s_opened.Sum(), inert = C(WrongHintInert) - inert0;
+        // The bound against its rule, in every child with scopes on: each
+        // worker checked each of its enters (Enter); here the total.
+        long ruleEnters = s_bounds.Sum(b => b.Enters), ruleInert = s_bounds.Sum(b => b.Inert), pauses = s_bounds.Sum(b => b.Pauses);
+        long controlFolds = s_bounds.Sum(b => b.ControlFolds), deliberateOnly = s_bounds.Sum(b => b.DeliberateOnlyPauses);
+        if (active && (s_failure == null) && (inert != ruleInert))
+        {
+            Fail($"the wrong-hint bound made {inert} enters inert (counter 74); its rule applied to the closes the workers saw gives {ruleInert}");
+        }
+        // Where every scope folds the pauses are the expected outcome; elsewhere
+        // each one is worth a line.
+        for (int t = 0; active && (s_alternate || s_resetOnly) && (t < threads); t++)
+        {
+            Bound b = s_bounds[t];
+            for (int k = 0; k < Math.Min(b.Pauses, Bound.Noted); k++)
+            {
+                int folds = System.Numerics.BitOperations.PopCount(b.NotedHistory[k]);
+                int deliberate = System.Numerics.BitOperations.PopCount(b.NotedDeliberate[k]);
+                Console.WriteLine($"PAUSE worker {t} iteration {b.NotedAt[k]}: last 16 closes {Convert.ToString(b.NotedHistory[k], 2).PadLeft(16, '0')}: " +
+                                  $"{folds} folds, {deliberate} deliberate, {folds - deliberate} control scopes that did not reset");
+            }
+        }
         if (active && s_alternate && (inert != 0))
         {
-            Fail($"one fold and {s_controls} resets per iteration, yet the wrong-hint bound made {inert} enters inert");
+            if (!s_explainedPauses)
+            {
+                Fail($"one fold and {s_controls} resets per iteration, yet the wrong-hint bound made {inert} enters inert");
+            }
+            // The alternating children with scopes on: every GC folds the
+            // control scopes open on every thread, and those folds count for
+            // the bound like any other (STRIP-NOTES (g)). The oracle child's
+            // large objects start a gen2 GC every few iterations; under
+            // server GC fold pacing starts collections back to back. So the
+            // bound may pause a worker here, but only as its rule says
+            // (checked at every enter and in total above), never on the
+            // deliberate folds alone (one per s_controls + 1 closes), and not
+            // for much of the run.
+            else if (deliberateOnly != 0)
+            {
+                Fail($"{deliberateOnly} pauses on deliberate folds alone, at one fold per {s_controls + 1} closes");
+            }
+            else if (ruleInert > MaxInertShare * ruleEnters)
+            {
+                Fail($"the wrong-hint bound made {ruleInert} of {ruleEnters} enters inert ({pauses} pauses), more than {MaxInertShare:P0}: too few scopes exercised");
+            }
         }
         if (active && s_resetOnly && (inert != 0))
         {
@@ -563,10 +767,13 @@ internal static class Program
             }
             for (int t = 0; t < threads; t++)
             {
+                // A scope a collection took before its own fold is not recorded (it is not a wrong hint),
+                // so the thread opens one more scope for each of those.
                 long cycles = (s_enters[t] + WrongHintCycle - 1) / WrongHintCycle;
-                if (s_opened[t] > WrongHintOpens * cycles)
+                long taken = s_bounds[t].CollectionFolds;
+                if (s_opened[t] - taken > WrongHintOpens * cycles)
                 {
-                    Fail($"worker {t} opened {s_opened[t]} scopes in {s_enters[t]} enters (at most {WrongHintOpens} per {WrongHintCycle})");
+                    Fail($"worker {t} opened {s_opened[t]} scopes in {s_enters[t]} enters, {taken} of them taken by a collection (at most {WrongHintOpens} per {WrongHintCycle} besides those)");
                 }
             }
         }
@@ -581,7 +788,7 @@ internal static class Program
             "closes={8} noRegion={9} starvedWindows={10}/{11} starvedMaxMs={12} heaps={13} allocFailures={14} spillsNoRegion(c73)={15} " +
             "sparseFolds(c78)={16} sparseCompactions(c79)={17} sparseLeftOlder(c80)={18} sparseLeftMax(c81)={19} " +
             "mix={20} enters={21} opened={22} wrongHintInert(c74)={23} foldedExit(c6)={24} foldedGc(c8)={25} resets(c32)={26} controls={27} " +
-            "peakResidentMB={28} regionsKept(c82)={29} datas={30}",
+            "peakResidentMB={28} regionsKept(c82)={29} datas={30} allEnters={31} ruleInert={32} pauses={33} controlFolds={34}",
             active ? 1 : 0, System.Runtime.GCSettings.IsServerGC ? 1 : 0, iterations, sw.ElapsedMilliseconds,
             GC.CollectionCount(0) - g0, GC.CollectionCount(1) - g1, GC.CollectionCount(2) - g2,
             peakCommitted >> 20, C(ScopesClosed) - closes0, noRegionTotal, starvedWindows, windows, starvedMax,
@@ -589,7 +796,8 @@ internal static class Program
             C(SparseFolds), C(SparseFoldCompactions), C(SparseLeftOlder), C(SparseLeftOlderMax),
             s_alternate ? "alt" : (s_resetOnly ? "reset" : "all"), enters, opened, inert, C(FoldedExit), C(FoldedGc), C(ResetAtClose),
             (s_alternate || s_resetOnly) ? s_controls : 0, PeakResidentMB(), C(RegionsKept),
-            Environment.GetEnvironmentVariable("DOTNET_GCDynamicAdaptationMode") == "0" ? 0 : 1));
+            Environment.GetEnvironmentVariable("DOTNET_GCDynamicAdaptationMode") == "0" ? 0 : 1,
+            ruleEnters, ruleInert, pauses, controlFolds));
         GC.KeepAlive(info);
 
         if (s_failure != null)
@@ -685,6 +893,7 @@ internal static class Program
             else if ((a == "--loh-every") && (i + 1 < args.Length)) { s_lohEvery = Math.Max(0, int.Parse(args[++i], CultureInfo.InvariantCulture)); }
             else if ((a == "--mix") && (i + 1 < args.Length)) { string m = args[++i]; s_alternate = (m == "alt"); s_resetOnly = (m == "reset"); }
             else if ((a == "--controls") && (i + 1 < args.Length)) { s_controls = int.Parse(args[++i], CultureInfo.InvariantCulture); }
+            else if (a == "--explained-pauses") { s_explainedPauses = true; }
             else
             {
                 Console.WriteLine("FAIL: args: unknown argument " + a);
@@ -759,13 +968,20 @@ internal static class Program
                 // each caught one of the two control scopes after a deliberate
                 // fold: 3 folds in 16 closes, about once in 6 runs at one per
                 // 16 (traced at 35659b8a19b).
-                string controls = (mix == "alt") ? ((on == 2) ? " --controls 63" : " --controls 31") : "";
+                // At one per 64 the oracle child still paused a worker in 2 of
+                // 11 Release runs (f5a723a910b, workstation GC), and at one per
+                // 32 both server alternating children were paused in one run
+                // of three (9cac76d7bbd). The mixes stay; the check of every
+                // alternating scopes-on child is exact instead
+                // (--explained-pauses, see Child).
+                string controls = (mix == "alt") ? ((on == 2) ? " --controls 63" : " --controls 31") + ((on >= 1) ? " --explained-pauses" : "") : "";
                 string args1 = childArgs + $" --mix {mix}" + controls + ((on == 2) ? " --loh-every 2" : " --loh-every 0");
                 var (exit, output) = RunChild(args1, env, (seconds + 120) * 1000);
                 string label = $"{gc} {mix} scopes-{(on == 2 ? "on-oracle" : (on == 1 ? "on" : "off"))}" + ((on == 0) ? $" #{run}" : "");
                 foreach (string line in output.Split('\n'))
                 {
-                    if (line.StartsWith("STAT ", StringComparison.Ordinal) || line.StartsWith("FAIL", StringComparison.Ordinal))
+                    if (line.StartsWith("STAT ", StringComparison.Ordinal) || line.StartsWith("FAIL", StringComparison.Ordinal) ||
+                        line.StartsWith("PAUSE ", StringComparison.Ordinal))
                     {
                         Console.WriteLine($"  {label}: {line.Trim()}");
                     }

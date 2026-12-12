@@ -1626,7 +1626,13 @@ enum arena_scope_state : uint8_t
     arena_spilled = 2
 };
 
-struct arena_state
+// Principle: a thread's arena state is written on every scope enter and close
+// by its owner, and read by a GC with the EE suspended. Two threads' states
+// must never share a cache line: an unrelated thread's enter would otherwise
+// invalidate the owner's line on every scope (audit finding 4). aligned(128)
+// makes new allocate on a 128-byte boundary, and sizeof becomes a multiple of
+// 128, so no two states share even a 64-byte line or a 128-byte prefetch pair.
+struct alignas(128) arena_state
 {
 #ifdef MULTIPLE_HEAPS
     // Server GC: gc_reserved_1 is the context's alloc heap, so a context with
@@ -1746,15 +1752,32 @@ struct arena_state
     uint8_t* gen0_hole_ptr;
     uint8_t* gen0_hole_limit;
     size_t gen0_hole_gc_index;
+    // The allocation tick (see gc_heap::arena_settle_enter_quantum): the
+    // open scope's first quantum handed out at enter, while the context is
+    // still in it and its bytes are not accounted (null otherwise), and the
+    // bytes of such quanta not yet in a heap's allocation figures. Owning
+    // thread, or the EE suspended.
+    uint8_t* enter_quantum_start;
+    size_t enter_quantum_bytes;
+    size_t tick_pending;
     // The wrong-hint bound (see gc_heap::arena_note_close): the last 16
     // closes that reset or folded, newest in bit 0, 1 = folded; and the
     // enters the current pause still makes inert.
     uint16_t close_history;
     uint16_t pause_left;
-    // The open scope was spilled by a GC or for lack of a region, and that
-    // fold moved at least one region (a scope that held nothing spills
-    // empty, and its close counts as empty for the wrong-hint bound).
-    bool spill_folded;
+    // For the tests' own copy of the wrong-hint rule: how the context's last
+    // enter ended (a GC_ARENA_ENTER_* value; 0 before the first), and how
+    // many folds and resets arena_note_close has recorded for this thread.
+    // The tests cannot tell these from outside: an enter can be inert by the
+    // bound, by a background GC or because a scope is open, and a close can
+    // be a fold, a reset or nothing recorded (an empty close or spill).
+    uint8_t last_enter;
+    uint32_t noted_folds;
+    uint32_t noted_resets;
+    // Scopes of this thread that a collection took: folded at a collection's
+    // start, or spilled empty at a background GC's gate. Not in the wrong-hint
+    // history; the tests count them apart (GC_ARENA_COLLECTION_FOLDS).
+    uint32_t noted_collection_folds;
     // The scope started a GC because no free region was left for it
     // (arena_try_allocate); cleared when it gets a region. A second failure
     // while set spills the scope, so a scope starts at most one such GC per
@@ -1767,6 +1790,37 @@ struct arena_state
     uint64_t os_thread;
 #endif //ARENA_CHECKER
 };
+// The alignment above pads sizeof to a multiple of 128; check it in every
+// build so a later field cannot undo the isolation.
+static_assert((sizeof (arena_state) & 127) == 0, "arena_state must occupy whole 128-byte lines");
+
+// Principle: a fold runs under more_space_lock_soh, and a decommit syscall
+// there makes every allocator on the heap wait for the kernel (audit finding
+// 8). A fold records the region tails it would decommit here, and the caller
+// runs them after releasing the lock. The array is small on purpose: a scope
+// normally has a handful of regions, and an overflow decommits in place (still
+// correct, only the lock hold returns for that region).
+struct arena_decommit_entry
+{
+    heap_segment* region;
+    uint8_t* new_committed;
+};
+
+struct arena_decommit_list
+{
+    enum { capacity = 8 };
+    int count;
+    arena_decommit_entry entries[capacity];
+};
+
+// Background GC test hooks (GCArenaBgcTest, Checked builds only): true when
+// hook n breaks its rule on purpose (bgc-stage2a-design.md section 7). Always
+// false in other builds, so no rule can be switched off there.
+#ifdef _DEBUG
+#define ARENA_BGC_HOOK(n) (gc_heap::arena_bgc_test_hook == (n))
+#else
+#define ARENA_BGC_HOOK(n) false
+#endif //_DEBUG
 
 // Ids of the arena counters, read by the tests (src/tests/GC/Arena) through
 // GetArenaCounter. Removed ids stay unused, so the others keep their numbers.
@@ -1842,7 +1896,15 @@ enum arena_counter_id
     arena_cnt_spills_no_region = 73,
     // The wrong-hint bound (see arena_note_close): enters it made inert.
     arena_cnt_wrong_hint_inert = 74,
-    // 75 to 77 are reserved (part 2).
+    // Scopes whose first quantum was handed out at enter, in the cached
+    // region, without the slow path (arena_hand_first_quantum).
+    arena_cnt_enter_quanta = 75,
+    // Enters that found the thread's scope still open, closed it and opened
+    // a new one (ownership rules O4b and O4).
+    arena_cnt_recycled_enters = 76,
+    // Regions folded when a scope spilled at a suspension (ownership rule
+    // O3, arena_spill).
+    arena_cnt_regions_folded_suspend = 77,
     // The rule of folding (see arena_fold): regions folded sparse; GCs (per
     // heap) that compacted only because of them; sparse folded regions a GC
     // still left in gen1 or gen2 (total, and the most one heap left in one
@@ -1856,7 +1918,17 @@ enum arena_counter_id
     // last GC.
     arena_cnt_regions_kept = 82,
     arena_cnt_regions_kept_now = 83,
-    arena_cnt_count = 84
+    // Scopes spilled at a suspension (arena_spill), with or without objects.
+    arena_cnt_suspend_spills = 84,
+    // Background GC (stage 2a, see arena_bgc_gate_p): enters made inert
+    // because a background GC was in progress, background GC starts whose
+    // arena write-barrier flavour was replaced by the write-watch one, and
+    // scopes folded at a background GC's start. (85 to 87: they were 75 to
+    // 77 on t3/arena-min-bgc, numbers T4 and ownership took.)
+    arena_cnt_bgc_inert_enters = 85,
+    arena_cnt_bgc_barrier_switches = 86,
+    arena_cnt_bgc_folded_scopes = 87,
+    arena_cnt_count = 88
 };
 
 // Outcome of gc_heap::arena_exit.
@@ -2800,9 +2872,11 @@ private:
     // the end padding): its free space must never hold a large object.
     PER_HEAP_ISOLATED_METHOD size_t arena_context_cap ();
     PER_HEAP_ISOLATED_METHOD int arena_exit (alloc_context* acontext, bool checked_reset_p = false);
+    PER_HEAP_ISOLATED_METHOD bool arena_no_object_p (arena_state* arena, alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_spill (alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD size_t arena_get_close_ranges (alloc_context* acontext, uint8_t** ranges, size_t max_ranges);
     PER_HEAP_ISOLATED_METHOD void arena_exit_checked (alloc_context* acontext, uint32_t flags);
-    PER_HEAP_METHOD bool arena_exit_locked (arena_state* arena, alloc_context* acontext, bool reuse_p);
+    PER_HEAP_METHOD bool arena_exit_locked (arena_state* arena, alloc_context* acontext, bool reuse_p, arena_decommit_list* deferred);
     PER_HEAP_METHOD void arena_reset_scope (arena_state* arena, alloc_context* acontext);
     // Returns an arena region to the free list. arena: the state that held
     // it (null: none, a quarantined region); suspended_p: the EE is suspended
@@ -2820,7 +2894,10 @@ private:
     PER_HEAP_METHOD void arena_fix_context (arena_state* arena, alloc_context* acontext, BOOL for_gc_p, BOOL record_ac_p);
     PER_HEAP_ISOLATED_METHOD bool arena_fix_thread_context (alloc_context* acontext, BOOL for_gc_p);
     PER_HEAP_METHOD void arena_trim_quantum (uint8_t* point, uint8_t* limit);
-    PER_HEAP_METHOD size_t arena_fold (arena_state* arena, bool during_gc_p);
+    PER_HEAP_METHOD size_t arena_fold (arena_state* arena, bool during_gc_p, arena_decommit_list* deferred);
+    // Runs the tails an arena fold recorded while it could not (see
+    // arena_decommit_list): after the caller has released more_space_lock_soh.
+    PER_HEAP_METHOD void arena_decommit_deferred (arena_decommit_list* deferred);
     // After this heap's plan phase: counts sparse folded regions left in an
     // older generation and clears arena_sparse_fold_p (see arena_fold).
     PER_HEAP_METHOD void arena_check_sparse_left ();
@@ -2828,6 +2905,9 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_end_divert (alloc_context* acontext, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_retire_gen0_quantum (arena_state* arena, alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_take_back_gen0 (arena_state* arena, alloc_context* acontext);
+    PER_HEAP_METHOD void arena_hand_first_quantum (arena_state* arena, alloc_context* acontext);
+    PER_HEAP_ISOLATED_METHOD void arena_settle_enter_quantum (arena_state* arena, alloc_context* acontext);
+    PER_HEAP_METHOD void arena_report_tick_pending (arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_on_gc_start ();
 #ifdef ARENA_CHECKER
     PER_HEAP_ISOLATED_METHOD bool arena_owns_p (arena_state* arena, uint8_t* o);
@@ -2847,6 +2927,7 @@ private:
     PER_HEAP_METHOD bool arena_trigger_gen0 ();
     PER_HEAP_METHOD void arena_gc_for_region ();
     PER_HEAP_ISOLATED_METHOD bool arena_reset_budget_reached_p ();
+    PER_HEAP_ISOLATED_METHOD void arena_update_reset_gc_budget ();
     PER_HEAP_METHOD void arena_pace_reset_budget ();
     PER_HEAP_ISOLATED_METHOD size_t arena_open_used_bytes ();
     // True when some arena state is not idle (see arena_busy_count), or
@@ -2857,6 +2938,21 @@ private:
 #else
     PER_HEAP_ISOLATED_METHOD bool arena_any_busy_p () { return (arena_busy_count != 0); }
 #endif //ARENA_CHECKER
+    // Background GC (stage 2a): true while a background GC is in progress,
+    // from its confirmation to the end of its concurrent sweep (see
+    // arena_bgc_p). This is the one test every place that could open a scope
+    // or hand out a region calls, so that the merge with the entry/first-
+    // allocation work changes one line per place and never a different rule.
+    PER_HEAP_ISOLATED_METHOD bool arena_bgc_gate_p () { return arena_bgc_p; }
+    PER_HEAP_ISOLATED_METHOD void arena_bgc_start ();
+    PER_HEAP_ISOLATED_METHOD void arena_bgc_end ();
+    PER_HEAP_ISOLATED_METHOD void arena_note_barrier_flavour (bool arena_flavour_p);
+    // The fatal checks on an enter that is about to succeed (both paths of
+    // arena_enter, after which no GC can run before the return).
+    PER_HEAP_ISOLATED_METHOD void arena_check_enter_ok ();
+    // A broken background GC rule stops the process in every build, after one
+    // line on stderr that the tests match (ArenaBgc.cs).
+    PER_HEAP_ISOLATED_METHOD void arena_bgc_fatal (const char* what);
     PER_HEAP_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
     // Escape tracking (see arena_state).
     PER_HEAP_ISOLATED_METHOD bool arena_initialize_escape_table ();
@@ -2928,6 +3024,15 @@ private:
     // allocation quantum when that is larger), because every trip through the
     // allocation slow path takes a lock (see arena_try_allocate).
     static constexpr size_t arena_quantum = 0x8000;
+    // An arena region's pages are committed one quantum at a time (lane C's
+    // item 5 had committed them 128 KB at a time; withdrawn, see
+    // arena_try_allocate). Principle of item 5: in chunks of at least
+    // this many bytes (or what is left of the region), not one 32 KB quantum
+    // at a time: each commit is a global-lock mprotect and up to eight first
+    // touch faults under more_space_lock_soh (audit finding 3). The first
+    // quantum of a region still commits only itself, so a scope that
+    // allocates little keeps the first-quantum rule of folding (f).
+    static constexpr size_t arena_commit_chunk = arena_quantum;
 #ifdef ARENA_CHECKER
     // GCArenaVerifyClose: check each close decided to reset for references into the scope.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_close_p;
@@ -2958,11 +3063,16 @@ private:
     // Arena states on arena_open_list that are not idle (a scope open, or an
     // idle cached region). With none, the per-GC arena loops are skipped.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_busy_count;
-    // Fixed rule (the reset budget): a close that brings
-    // arena_reset_bytes_since_gc to 1 GB starts a gen0 GC. A reset charges
-    // nothing to the gen0 budget, so without it a thread whose scopes all
-    // reset never starts a GC.
-    static constexpr size_t arena_reset_gc_budget = 0x40000000;
+    // The reset budget: a close that brings arena_reset_bytes_since_gc to this
+    // many bytes starts a gen0 GC. A fixed 1 GB backstop, and one gen0 budget
+    // summed over heaps at or above the high memory load threshold; set at each
+    // blocking GC's end (arena_update_reset_gc_budget, which says why it is not
+    // smaller). A reset charges nothing to the gen0
+    // budget, so without it a thread whose scopes all reset never starts a GC.
+    // P3: only the close path reads it, so nothing changes while scopes are
+    // unused. P4: one process-wide figure, like the count it is compared with;
+    // server GC sums its per-heap gen0 budgets when it is set.
+    static size_t arena_reset_gc_budget;
     // Bytes of scope objects reset at close since the last GC began (added
     // without more_space_lock_soh by the lock-free reset; cleared with the EE
     // suspended at the start of every GC).
@@ -2978,6 +3088,23 @@ private:
     // without more_space_lock_soh. total_alloc_bytes_soh is only changed under
     // that lock, so these are kept apart and added to GetTotalAllocatedBytes.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_unlocked_alloc_bytes;
+    // Background GC (stage 2a): set at a background GC's confirmation
+    // (collect.cpp, with the EE suspended, joined under server GC) and cleared
+    // at its end (background.cpp, under gc_lock, after gc_background_running
+    // is FALSE). One process-wide copy in workstation and server builds. While
+    // it is set no arena region exists and none is created: enters are inert
+    // and a region hand-out spills the scope (arena_bgc_gate_p).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED VOLATILE(bool) arena_bgc_p;
+    // The EE's fact (arena_note_barrier_flavour): the arena escape-recording
+    // flavour is the installed JIT write barrier. Published by
+    // WriteBarrierManager::ChangeWriteBarrierTo, always with the runtime
+    // suspended; checked fatally on every successful enter and at both ends of
+    // a background GC.
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED VOLATILE(bool) arena_barrier_installed_p;
+    // The scopes the current collection's start pass folded
+    // (arena_on_gc_start); 0 before every collection. A background GC's start
+    // reports it as counter 87 (arena_bgc_start).
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED size_t arena_scopes_folded_at_gc_start;
     // Open (active or spilled) scopes. See arena_state for the locking rules.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_state* arena_open_list;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_counters[arena_cnt_count];
@@ -3001,6 +3128,16 @@ private:
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int32_t arena_quarantine_lock;
 #endif //ARENA_CHECKER
 #endif //MULTIPLE_HEAPS
+#ifdef _DEBUG
+    // Test hook GCArenaBgcTest (see ARENA_BGC_HOOK): the background GC rule
+    // broken on purpose, 0 for none.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY int arena_bgc_test_hook;
+    // Test hook GCArenaTestGCsBeforeEnterLock (see arena_enter): GCs started
+    // before every other locked enter, and whether the last one skipped them;
+    // -1 starts one non-blocking gen2 GC (a background GC) instead.
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY int arena_test_gcs_before_enter_lock;
+    PER_HEAP_ISOLATED_FIELD_MAINTAINED bool arena_test_hook_skip_p;
+#endif //_DEBUG
 #endif //ARENA_SCOPES
     PER_HEAP_METHOD void fix_older_allocation_area (generation* older_gen);
     PER_HEAP_METHOD void set_allocation_heap_segment (generation* gen);

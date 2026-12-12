@@ -87,6 +87,15 @@ namespace System.Threading
         {
             Debug.Assert(Thread.CurrentThread == currentThread);
 
+#if CORECLR
+            // An arena scope open on this thread does not outlive the suspension of the code that
+            // opened it (System.Runtime.ArenaScope, rule O3). One load and a branch when there is none.
+            if (currentThread._arenaScopeActive)
+            {
+                System.Runtime.ArenaScope.SpillAtSuspension(currentThread);
+            }
+#endif
+
             ExecutionContext? executionContext = currentThread._executionContext;
             if (executionContext?.m_isFlowSuppressed == true)
             {

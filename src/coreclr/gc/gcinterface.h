@@ -1128,6 +1128,18 @@ public:
     // with GC_ARENA_CLOSE_FOLD the scope is folded into gen0 instead of being
     // reset; the others only record what the check saw.
     virtual void ExitArenaScopeChecked(gc_alloc_context* acontext, uint32_t flags) PURE_VIRTUAL
+    // Spills the context's open scope where the code that opened it suspends:
+    // its objects fold into gen0 (or its empty region is given back) and the
+    // thread allocates from gen0 until the scope is closed or recycled. Called
+    // on the owning thread in cooperative mode. Starts no GC.
+    virtual void SpillArenaScope(gc_alloc_context* acontext) PURE_VIRTUAL
+
+    // Background GC (stage 2a): the EE tells the GC, on every change of the
+    // JIT write barrier (always with the runtime suspended), whether the arena
+    // escape-recording flavour is now the installed barrier. The GC checks it
+    // fatally on every successful enter and at both ends of a background GC
+    // (GetArenaCounter GC_ARENA_BARRIER_INSTALLED).
+    virtual void ArenaNoteBarrierFlavour(bool arenaFlavour) PURE_VIRTUAL
 };
 
 // GetArenaCounter id -3 is retired (it was the unused bytes of a parked quantum;
@@ -1143,6 +1155,38 @@ public:
 // poison mode (GCArenaPoisonReset) are compiled in (Checked and Debug builds).
 // Read by the tests, which expect their effects only then.
 #define GC_ARENA_CHECKER_BUILT (-6)
+// GetArenaCounter id (not a counter): 1 if the EE reports the arena
+// escape-recording write barrier flavour as the installed JIT barrier
+// (ArenaNoteBarrierFlavour). Background GC stage 2a: 1 before a background GC,
+// 0 while its write-watch barrier is on, 1 again after its final mark.
+#define GC_ARENA_BARRIER_INSTALLED (-7)
+// GetArenaCounter id (not a counter): the background GC test hook in effect
+// (GCArenaBgcTest, Checked builds only), 0 for none.
+#define GC_ARENA_BGC_TEST_HOOK (-8)
+
+// GetArenaCounter ids (not counters), per context, read by the tests that keep
+// their own copy of the wrong-hint rule. GC_ARENA_LAST_ENTER: how the
+// context's last enter ended, one of the GC_ARENA_ENTER_* values below, 0 when
+// the context has no arena state yet (it never opened a scope; an enter that
+// a background GC made inert before that leaves none). GC_ARENA_NOTED_FOLDS
+// and GC_ARENA_NOTED_RESETS: the folds and resets recorded so far in the
+// context's wrong-hint history (gc_heap::arena_note_close).
+// GC_ARENA_COLLECTION_FOLDS: the context's scopes that a collection took
+// (folded at a collection's start, or spilled empty at a background GC's
+// gate); those are not in the history, and their closes record nothing.
+#define GC_ARENA_LAST_ENTER (-9)
+#define GC_ARENA_NOTED_FOLDS (-10)
+#define GC_ARENA_NOTED_RESETS (-11)
+#define GC_ARENA_COLLECTION_FOLDS (-12)
+// GetArenaCounter id (not a counter), per context, for ArenaHeapCount: 1 when
+// the context's arena state is on a heap in service (or it has none), 0 when a
+// heap count change left it on a heap it took out of service. Always 1 under
+// workstation GC.
+#define GC_ARENA_STATE_HEAP_IN_SERVICE (-13)
+#define GC_ARENA_ENTER_OPENED 1   // a scope opened
+#define GC_ARENA_ENTER_BOUND  2   // inert: the wrong-hint bound's pause
+#define GC_ARENA_ENTER_BGC    3   // inert: a background GC is in progress
+#define GC_ARENA_ENTER_OTHER  4   // inert: a scope is already open, or a no-GC region
 
 // Flags of IGCHeap::ExitArenaScopeChecked.
 #define GC_ARENA_CLOSE_FOLD           0x1   // fold instead of resetting

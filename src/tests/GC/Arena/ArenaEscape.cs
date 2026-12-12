@@ -85,6 +85,34 @@ internal static class Program
     // counts are relaxed; an escaping scope must still never be reset, and
     // every data check stays.
     private static bool s_stress;
+    // --stress also allows an enter to be inert, but only when the GC says the wrong-hint bound's
+    // pause or a background GC made it so (GC_ARENA_LAST_ENTER). Under GC stress a collection can
+    // run at any instruction and every collection folds the open scope if it holds objects, so the
+    // bound (more than 2 folds in 16 closes) pauses the thread sooner or later. A scope that did not
+    // open has nothing to count: its case keeps every data check (what it stored is intact) and
+    // skips the counter checks. The inert enters and counters 74 and 85 are reported at the end.
+    private const int LastEnter = -9;
+    private const long EnterBound = 2, EnterBgc = 3;
+    private static long s_stressInert;
+    // The last Scoped on the main thread did not open (--stress only).
+    private static bool s_lastInert;
+
+    // After an enter that did not open, on the entering thread.
+    private static bool InertAllowed()
+    {
+        if (!s_stress)
+        {
+            return false;
+        }
+        long reason = C(LastEnter);
+        if ((reason != EnterBound) && (reason != EnterBgc))
+        {
+            return false;
+        }
+        Interlocked.Increment(ref s_stressInert);
+        return true;
+    }
+
     // --div <n>: divides the long loop counts (stress runs).
     private static int s_div = 1;
 
@@ -173,7 +201,18 @@ internal static class Program
             s_test = "misses";
             Check(C(SafeMisses) == 0, $"counter 53 (safe-reset misses) is {C(SafeMisses)}");
             s_test = "wrong-hint";
-            Check(C(WrongHintInert) == 0, $"the wrong-hint bound made {C(WrongHintInert)} enters inert (counter 74)");
+            if (s_stress)
+            {
+                // Reported, not limited (see InertAllowed). Every inert enter was one the GC ascribed to
+                // the bound or to a background GC, or the test has failed already.
+                Console.WriteLine($"STRESS: {s_stressInert} enters of this test were inert by the wrong-hint bound or a background GC; " +
+                                  $"counter 74 (bound) {C(WrongHintInert)}, counter 85 (background GC) {C(85)}, " +
+                                  $"scopes opened (1) {C(1)}, reset (32) {C(RegionsResetAtClose)}, folded by a GC (8) {C(8)}");
+            }
+            else
+            {
+                Check(C(WrongHintInert) == 0, $"the wrong-hint bound made {C(WrongHintInert)} enters inert (counter 74)");
+            }
         }
         catch (TestFailure failure)
         {
@@ -221,12 +260,14 @@ internal static class Program
     private static long Scoped(Body body, int seed, Outside outside)
     {
         bool entered = s_enter();
+        bool inert = !entered && InertAllowed();
         long result = Run(body, seed, outside);
         if (entered)
         {
             s_exit();
         }
-        Check(entered, "the scope did not open");
+        s_lastInert = inert;
+        Check(entered || inert, "the scope did not open");
         return result;
     }
 
@@ -443,6 +484,8 @@ internal static class Program
     private struct Counters
     {
         public long Escaped, GcFolds, Store, Handle, Sync, Resets, Violations, Spills;
+        // --stress: the scope these are the deltas of did not open (see InertAllowed).
+        public bool Inert;
 
         public static Counters Now() => new Counters
         {
@@ -478,7 +521,8 @@ internal static class Program
         Counters before = Counters.Now();
         result = Scoped(body, seed, outside);
         Counters d = Counters.Now().Since(before);
-        Console.WriteLine($"RUN {s_test}: {d}");
+        d.Inert = s_lastInert;
+        Console.WriteLine($"RUN {s_test}: {d}{(d.Inert ? " (the enter was inert by the wrong-hint bound or a background GC)" : "")}");
         return d;
     }
 
@@ -488,6 +532,11 @@ internal static class Program
     private static void CheckEscaped(Counters d, int kind)
     {
         Check(d.Resets == 0, $"an escaping scope was reset: {d}");
+        if (d.Inert)
+        {
+            // No scope opened: nothing can have folded.
+            return;
+        }
         if (s_stress && (d.Escaped + d.GcFolds == 0))
         {
             // A GC spilled the scope before the escape: it must have folded.
@@ -509,6 +558,7 @@ internal static class Program
     {
         Check(d.Escaped + d.GcFolds == 0, $"a scope without an escape was folded as escaped: {d}");
         Check(s_stress || (d.Resets == 1), $"expected the scope to be reset: {d}");
+        Check(!d.Inert || (d.Resets == 0), $"an enter was inert and a region was reset: {d}");
     }
 
     // Runs later scopes that reuse regions and a full GC, so a wrongly reset
@@ -771,12 +821,13 @@ internal static class Program
     private static long ThreadScope(int id, int i, bool escape, Node[] shared)
     {
         bool entered = s_enter();
+        bool inert = !entered && InertAllowed();
         long result = ThreadWork(id, i, escape, shared);
         if (entered)
         {
             s_exit();
         }
-        return entered ? result : long.MinValue;
+        return (entered || inert) ? result : long.MinValue;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]

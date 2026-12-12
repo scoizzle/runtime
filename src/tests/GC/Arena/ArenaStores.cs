@@ -32,13 +32,14 @@
 // tests use (ids in src/coreclr/gc/gcpriv.h):
 //
 //   d-in-arena  The scope entry returned true, counter 0 (open on context) is
-//               1, and counter 34 (allocations served by the arena slow path)
-//               grew while the arena object was created. Entry hands out no
-//               block, so the first allocation in the scope is always served by
-//               arena_try_allocate: counter 34 moving for that allocation is
-//               the proof that the object came from the scope's region. With
-//               scopes inert (the control run) counter 34 never moves, so
-//               those lines print d-in-arena=no.
+//               1, and the arena object's memory came from the scope: either
+//               the enter handed out the scope's first quantum in its cached
+//               region (counter 75 grew across the enter; the arena object is
+//               the scope's first allocation, well within that quantum), or
+//               counter 34 (allocations served by the arena slow path) grew
+//               while the arena object was created (an enter with no cached
+//               region hands out nothing). With scopes inert (the control
+//               run) neither moves, so those lines print d-in-arena=no.
 //   gc-folded   Counter 8 (regions folded at a GC) grew across two rounds of
 //               GC.Collect(0) followed by GC.Collect(1, Forced, blocking,
 //               compacting) with the scope still open: every GC folds every
@@ -87,6 +88,13 @@
 // Exit code is 100 when every selected case behaved as required and every
 // precondition held (or, with scopes inert, when every case read back
 // correctly).
+//
+// Scopes on with DOTNET_UseGCWriteBarrierCopy=0: the runtime opens no scope by
+// design (the reference-store helpers then in use do not record escapes). A
+// case "not exercised" is a failure only when scopes are supposed to be
+// active; here the run checks the inert contract instead: the GC reports that
+// no scope can open, every enter was inert, nothing came from an arena region,
+// nothing was reset or folded, and every store read back intact.
 
 using System;
 using System.Buffers;
@@ -447,6 +455,10 @@ internal static class Program
     private const int RegionsResetAtClose = 32;
     private const int WrongHintInert = 74;
     private const int SlowPathAllocs = 34;
+    // Scopes whose first quantum was handed out at enter (no slow path).
+    private const int EnterQuanta = 75;
+    // The enter just before the body handed out the scope's first quantum.
+    private static bool s_enterQuantum;
     private const int ViolatingCloses = 37;
     private const int EscapedCloses = 42;
     private const int EscapedGcFolds = 46;
@@ -466,6 +478,24 @@ internal static class Program
         C(CheckFolds) + C(RootFolds);
 
     private static bool s_active;
+    // Scopes are on (DOTNET_GCArenaScopes=1) but the runtime is configured so that none may open
+    // (DOTNET_UseGCWriteBarrierCopy=0: the reference-store helpers that stay in use do not record
+    // escapes). The run then checks the inert contract: see Main.
+    private static bool s_inertByDesign;
+    // Every enter this program made, and those that opened a scope.
+    private static long s_enters, s_opened;
+
+    private static bool Enter()
+    {
+        bool e = s_enter();
+        Interlocked.Increment(ref s_enters);
+        if (e)
+        {
+            Interlocked.Increment(ref s_opened);
+        }
+        return e;
+    }
+
     private static bool s_server;
     private static bool s_poison;
     private static bool s_walkReliable;
@@ -2144,8 +2174,12 @@ internal static class Program
             return 1;
         }
 
-        s_active =
-            Environment.GetEnvironmentVariable("DOTNET_GCArenaScopes") == "1";
+        // Scopes are supposed to be active when they are switched on and nothing in the configuration
+        // makes them inert by design. That is decided from the configuration, not from what the GC
+        // reports, so a runtime that wrongly opens no scope still fails as "not exercised".
+        bool scopesOn = Environment.GetEnvironmentVariable("DOTNET_GCArenaScopes") == "1";
+        s_inertByDesign = scopesOn && (Environment.GetEnvironmentVariable("DOTNET_UseGCWriteBarrierCopy") == "0");
+        s_active = scopesOn && !s_inertByDesign;
         s_server = Environment.GetEnvironmentVariable("DOTNET_gcServer") == "1";
         // Counter 8 is reliable under server GC too.
         s_walkReliable = true;
@@ -2285,6 +2319,34 @@ internal static class Program
         if (s_active && (C(WrongHintInert) != 0))
         {
             Console.WriteLine($"FAIL: the wrong-hint bound made {C(WrongHintInert)} enters inert (counter 74): more than 2 of a window of 16 closes folded");
+            return 1;
+        }
+
+        if (s_inertByDesign)
+        {
+            // The inert contract: the GC says no scope can open (id -2), every enter of this run was
+            // inert (none opened; the GC counted each one, counter 3), nothing was allocated from an
+            // arena region, nothing was reset or folded, and every store read back intact.
+            long scopesEnabled = C(-2), opened = C(1), inert = C(3), bytes = C(BytesAllocated);
+            long resets = C(RegionsResetAtClose), folds = C(RegionsFoldedExit) + C(RegionsFoldedCap) + C(RegionsFoldedGc);
+            Console.WriteLine($"INERT BY DESIGN (DOTNET_UseGCWriteBarrierCopy=0): scopes enabled (id -2) {scopesEnabled}, enters {s_enters}, " +
+                              $"opened {s_opened} (counter 1: {opened}), inert (counter 3) {inert}, arena bytes (counter 4) {bytes}, " +
+                              $"resets (counter 32) {resets}, folds (counters 6+7+8) {folds}, cases read back wrong {wrong}");
+            string broken =
+                (scopesEnabled != 0) ? "the GC reports that scopes can open (id -2)" :
+                (s_enters == 0) ? "no enter was made" :
+                ((s_opened != 0) || (opened != 0)) ? $"{Math.Max(s_opened, opened)} enters opened a scope" :
+                (inert != s_enters) ? $"the GC counted {inert} inert enters (counter 3) for {s_enters} enters" :
+                (bytes != 0) ? $"{bytes} bytes were allocated from arena regions (counter 4)" :
+                (resets != 0) ? $"{resets} regions were reset (counter 32)" :
+                (folds != 0) ? $"{folds} regions were folded (counters 6, 7, 8)" :
+                ((wrong != 0) || (notExercised != 0)) ? $"{wrong} cases read back wrong ({notExercised} not run)" : null;
+            if (broken == null)
+            {
+                Console.WriteLine("PASS (scopes inert by design: every enter inert, nothing reset, every store read back intact)");
+                return 100;
+            }
+            Console.WriteLine("FAIL: scopes are inert by design (DOTNET_UseGCWriteBarrierCopy=0), but " + broken);
             return 1;
         }
 
@@ -2640,7 +2702,9 @@ internal static class Program
         long e0 = C(EscapedGcFolds) + C(EscapedCloses);
         long b0 = C(BytesAllocated);
         long es0 = C(43), eh0 = C(44), ey0 = C(45);
-        bool e = s_enter();
+        long q0 = C(EnterQuanta);
+        bool e = Enter();
+        s_enterQuantum = C(EnterQuanta) > q0;
         s_entered = e;
         YoungBody(c, seed, measure);
         if (e)
@@ -2677,7 +2741,7 @@ internal static class Program
             d = c.YoungDest(seed);
         }
 
-        s_dInArena = C(OpenOnContext) == 1 && (C(SlowPathAllocs) - c34) >= 1;
+        s_dInArena = C(OpenOnContext) == 1 && (s_enterQuantum || ((C(SlowPathAllocs) - c34) >= 1));
 
         if (c.Fill == null)
         {
@@ -2851,7 +2915,9 @@ internal static class Program
     {
         long r0 = C(RegionsResetAtClose);
         long f0 = FoldSum();
-        bool e = s_enter();
+        long q0 = C(EnterQuanta);
+        bool e = Enter();
+        s_enterQuantum = C(EnterQuanta) > q0;
         s_entered = e;
         OutsideBody(c, seed, dest, staticVariant, measure);
         if (e)
@@ -2870,7 +2936,7 @@ internal static class Program
 
         long c34 = C(SlowPathAllocs);
         object a = c.Value(seed);
-        s_dInArena = C(OpenOnContext) == 1 && (C(SlowPathAllocs) - c34) >= 1;
+        s_dInArena = C(OpenOnContext) == 1 && (s_enterQuantum || ((C(SlowPathAllocs) - c34) >= 1));
 
         s_controlReadOk = false;
         if (c.Control)
@@ -2914,7 +2980,7 @@ internal static class Program
         int count = globalWarm ? 1 : ChurnScopes;
         for (int i = 0; i < count; i++)
         {
-            bool e = s_enter();
+            bool e = Enter();
             ChurnBody(i);
             if (e)
             {
@@ -2940,7 +3006,7 @@ internal static class Program
         for (int i = 0; i < 20; i++)
         {
             long r0 = C(RegionsResetAtClose);
-            bool e = s_enter();
+            bool e = Enter();
             long f0 = FoldSum();
             ControlBody(i);
             if (e)
@@ -2968,7 +3034,7 @@ internal static class Program
     {
         for (int k = 0; k < 7; k++)
         {
-            bool e = s_enter();
+            bool e = Enter();
             ControlBody(i + k);
             if (e)
             {
@@ -2995,7 +3061,7 @@ internal static class Program
         // optimized before any measured churn.
         for (int i = 0; i < 300; i++)
         {
-            bool e = s_enter();
+            bool e = Enter();
             ChurnBody(i);
             if (e)
             {

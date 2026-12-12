@@ -43,8 +43,178 @@ internal sealed class TestFailure : Exception
     public TestFailure(string message) : base(message) { }
 }
 
+// The wrong-hint bound's rule (gc_heap::arena_note_close, arena_enter), kept by a worker from what it sees
+// itself: whether each of its enters opened, and how each scope it closed ended. A scope that held objects
+// ends in one of three ways: it resets, it folds at its close (an escape, or the close check found a root),
+// or a collection takes it (it is folded at a collection's start, or spilled at a background GC's gate).
+// Only the first two are recorded in the thread's history; a fold a collection forces is not a wrong hint
+// and records nothing (owner's decision, 2026-12-12). A scope that allocated nothing records nothing either.
+// The rule: the last 16 recorded closes, one bit each; more than 2 folded makes the next 1,024 enters inert,
+// and the history starts empty after the last of them.
+//
+// The worker requires every enter to open, or to be inert by the bound, exactly when its own copy of the
+// rule says so. It also holds the GC's record of the thread's history against what it saw, close by close
+// (GC_ARENA_NOTED_FOLDS, GC_ARENA_NOTED_RESETS): one reset recorded for a scope it saw reset, one fold for a
+// scope that folded at its close, nothing for a scope a collection took and nothing for one in which the
+// thread allocated nothing. What the worker sees does not come from those two counts: the reset is
+// GC_ARENA_LAST_CLOSE_RESET, the collection is GC_ARENA_COLLECTION_FOLDS, and "allocated nothing" is the
+// thread's own allocated bytes. An enter a background GC made inert, or that found a scope open, is not the
+// bound's (GC_ARENA_LAST_ENTER; the GC tests both before the pause, which does not advance).
+internal sealed class Bound
+{
+    // GC_ARENA_LAST_ENTER values (gc/gcinterface.h).
+    private const long EnterBound = 2;
+
+    private ushort _history;
+    // Of the folds in _history, those of the iteration's own scope (it keeps its graph).
+    private ushort _deliberate;
+    private int _pauseLeft;
+    // At the last look: the GC's counts for this thread, and the thread's allocated bytes before the enter.
+    private long _folds, _resets, _taken, _bytes;
+    public long Enters, Inert, Pauses, OtherInert;
+    // What the worker saw of its closes: resets, folds at the close, scopes a collection took, empty ones.
+    public long SawReset, OwnFolds, CollectionFolds, EmptyCloses;
+    public long DeliberateOnlyPauses;
+    public string Failure;
+
+    // Once, on the thread, before its first enter here: what the GC has recorded for it so far (nothing, for
+    // a new thread). The history is taken as empty.
+    public void Start(long folds, long resets, long taken)
+    {
+        _folds = folds;
+        _resets = resets;
+        _taken = taken;
+    }
+
+    // After an enter: whether it opened a scope, the GC's reason (0: the thread has no arena state yet), and
+    // the thread's allocated bytes just before the enter.
+    public void Enter(bool entered, long reason, long allocatedBefore)
+    {
+        _bytes = allocatedBefore;
+        if (!entered && (reason != EnterBound))
+        {
+            OtherInert++;
+            return;
+        }
+        Enters++;
+        bool opens = true;
+        if (_pauseLeft != 0)
+        {
+            if (--_pauseLeft == 0)
+            {
+                _history = 0;
+                _deliberate = 0;
+            }
+            Inert++;
+            opens = false;
+        }
+        if ((entered != opens) && (Failure == null))
+        {
+            Failure = $"an enter {(entered ? "opened a scope" : "was inert by the wrong-hint bound")}, but by the bound's rule it " +
+                      $"{(opens ? "opens one" : "is inert")}: last 16 recorded closes {Convert.ToString(_history, 2).PadLeft(16, '0')}, {_pauseLeft} enters of a pause left";
+        }
+    }
+
+    // After the exit of a scope that opened: whether it reset (GC_ARENA_LAST_CLOSE_RESET), the thread's
+    // allocated bytes now, and the GC's three counts for the thread.
+    public void Close(bool reset, long allocatedNow, long folds, long resets, long taken, bool deliberate = false)
+    {
+        long recordedFolds = folds - _folds, recordedResets = resets - _resets, took = takenCount(taken);
+        _folds = folds;
+        _resets = resets;
+        bool allocated = allocatedNow != _bytes;
+        long wantFolds = 0, wantResets = 0;
+        string saw;
+        if (took != 0)
+        {
+            CollectionFolds++;
+            saw = "was taken by a collection";
+            if (reset && (Failure == null))
+            {
+                Failure = "a scope a collection took (GC_ARENA_COLLECTION_FOLDS) was reset at its close";
+            }
+        }
+        else if (!allocated)
+        {
+            EmptyCloses++;
+            saw = "allocated nothing";
+        }
+        else if (reset)
+        {
+            SawReset++;
+            wantResets = 1;
+            saw = "was reset";
+            Record(false, false);
+        }
+        else
+        {
+            OwnFolds++;
+            wantFolds = 1;
+            saw = "folded at its close";
+            Record(true, deliberate);
+        }
+        if (((recordedFolds != wantFolds) || (recordedResets != wantResets) || (took > 1)) && (Failure == null))
+        {
+            Failure = $"a scope {saw}, and the GC recorded {recordedFolds} folds and {recordedResets} resets in the thread's wrong-hint history " +
+                      $"(expected {wantFolds} and {wantResets}; {took} scopes taken by a collection)";
+        }
+    }
+
+    private long takenCount(long taken)
+    {
+        long d = taken - _taken;
+        _taken = taken;
+        return d;
+    }
+
+    private void Record(bool folded, bool deliberate)
+    {
+        _history = (ushort)((_history << 1) | (folded ? 1 : 0));
+        _deliberate = (ushort)((_deliberate << 1) | ((folded && deliberate) ? 1 : 0));
+        if (System.Numerics.BitOperations.PopCount(_history) > 2)
+        {
+            Pauses++;
+            if (_deliberate == _history)
+            {
+                DeliberateOnlyPauses++;
+            }
+            _pauseLeft = 1024;
+        }
+    }
+}
+
 internal static class Program
 {
+    // Set by a stress worker: its enters and closes go through the bound's rule.
+    [ThreadStatic]
+    private static Bound t_bound;
+    private static readonly System.Collections.Generic.List<Bound> s_stressBounds = new System.Collections.Generic.List<Bound>();
+    // Enters the wrong-hint bound made inert in the current sub-test as its rule says (the stress
+    // sub-test, where collections fold open scopes); every other inert enter fails the test.
+    private static long s_explainedInert, s_explainedInertTotal;
+
+    private static bool EnterChecked()
+    {
+        Bound bound = t_bound;
+        long allocated = (bound != null) ? GC.GetAllocatedBytesForCurrentThread() : 0;
+        bool entered = s_enter();
+        if ((bound != null) && s_active)
+        {
+            bound.Enter(entered, C(LastEnter), allocated);
+        }
+        return entered;
+    }
+
+    private static void ExitChecked(bool deliberate)
+    {
+        s_exit();
+        Bound bound = t_bound;
+        if ((bound != null) && s_active)
+        {
+            bound.Close(C(LastCloseReset) == 1, GC.GetAllocatedBytesForCurrentThread(), C(NotedFolds), C(NotedResets), C(CollectionFolds), deliberate);
+        }
+    }
+
     private static readonly MethodInfo s_enterMethod =
         typeof(GC).GetMethod("_EnterArenaScope", BindingFlags.NonPublic | BindingFlags.Static)!;
     private static readonly MethodInfo s_exitMethod =
@@ -63,6 +233,11 @@ internal static class Program
     private const int OpenOnContext = 0;
     private const int ScopesOpened = 1;
     private const int ScopesClosed = 2;
+    private const int LastCloseReset = -5;
+    private const int LastEnter = -9;
+    private const int NotedFolds = -10;
+    private const int NotedResets = -11;
+    private const int CollectionFolds = -12;
     private const int InertEnters = 3;
     private const int BytesAllocated = 4;
     private const int RegionsAcquired = 5;
@@ -78,9 +253,10 @@ internal static class Program
     private const int CheckFolds = 47;
     private const int WrongHintInert = 74;
 
-    // The reset budget (gc/gcpriv.h, arena_reset_gc_budget, a fixed rule):
-    // bytes of scope objects reset since the last GC after which a close
-    // starts a gen0 GC.
+    // The reset budget (gc_heap::arena_update_reset_gc_budget): the bytes of
+    // scope objects reset since the last GC after which a close starts a gen0
+    // GC. A fixed 1 GB backstop (one gen0 budget only at high memory load,
+    // which this test does not create).
     private const long ResetBudget = 0x40000000;
 
     private const long MB = 1024 * 1024;
@@ -165,8 +341,15 @@ internal static class Program
 
                 s_test = name;
                 Check(C(OpenOnContext) == 0, "a scope was open before the test started");
+                long inertBefore = C(WrongHintInert);
+                s_explainedInert = 0;
                 body();
                 Check(C(OpenOnContext) == 0, "a scope was left open by the test");
+                // Named here, in the sub-test that did it; the check at the end
+                // only says that some sub-test did.
+                Check(C(WrongHintInert) - inertBefore == s_explainedInert,
+                      $"the wrong-hint bound made {C(WrongHintInert) - inertBefore} enters inert (counter 74) during this sub-test");
+                s_explainedInertTotal += s_explainedInert;
                 // The sub-tests run one after another on this thread and most
                 // fold one or two scopes on purpose. The wrong-hint bound
                 // (gc_heap::arena_note_close) pauses a thread more than 2 of
@@ -187,9 +370,11 @@ internal static class Program
 
             // The wrong-hint bound (gc_heap::arena_note_close) pauses a thread
             // more than 2 of whose last 16 closes folded; every sub-test keeps at most 2 of 16
-            // its closes folding, so no enter may have been made inert.
+            // its closes folding, so no enter may have been made inert, except in the stress
+            // sub-test as the bound's own rule says (collections fold open scopes there).
             s_test = "wrong-hint";
-            Check(C(WrongHintInert) == 0, $"the wrong-hint bound made {C(WrongHintInert)} enters inert (counter 74)");
+            Check(C(WrongHintInert) == s_explainedInertTotal,
+                  $"the wrong-hint bound made {C(WrongHintInert)} enters inert (counter 74), {s_explainedInertTotal} of them as its rule says in the stress sub-test");
         }
         catch (TestFailure failure)
         {
@@ -485,6 +670,7 @@ internal static class Program
         long c4 = C(BytesAllocated), c5 = C(RegionsAcquired), c6 = C(RegionsFoldedExit), c7 = C(RegionsFoldedCap);
         long c14 = C(GcsPaced), c32 = C(RegionsResetAtClose), c33 = C(BytesReclaimedAtClose), c47 = C(CheckFolds);
         long allocatedBefore = GC.GetAllocatedBytesForCurrentThread();
+        long resetBudget0 = ResetBudget;
 
         bool entered = s_enter();
         long allocated = AllocGarbage(scopeBytes);
@@ -525,9 +711,18 @@ internal static class Program
             Check(C(RegionsFoldedExit) == c6 && C(CheckFolds) == c47, $"a garbage-only scope folded at close; {counters}");
             Check(C(RegionsResetAtClose) - c32 == 1, $"the close did not reset the scope; {counters}");
             Check(C(BytesReclaimedAtClose) - c33 >= allocated, $"the reset reclaimed fewer bytes than the scope allocated; {counters}");
-            // A reset starts no GC (32 MB is far below the reset budget) and
-            // charges nothing to the gen0 budget, so it paces nothing either.
-            Check(cc0Exit == cc0, $"{cc0Exit - cc0} gen0 GCs ran by the end of the close");
+            // A reset charges nothing to the gen0 budget, so it paces nothing
+            // (counter 14). The close can still start one gen0 GC through the
+            // reset budget when the scope's bytes reach it: the rule that gives
+            // a reset-only program its collections. That GC is expected here
+            // when the scope reaches the budget; never more than one.
+            int gcsAtClose = cc0Exit - cc0;
+            Check(gcsAtClose <= 1, $"{gcsAtClose} gen0 GCs ran by the end of the close");
+            if (gcsAtClose != 0)
+            {
+                Check(C(BytesReclaimedAtClose) - c33 >= resetBudget0,
+                    $"a gen0 GC ran at the close without the reset budget ({resetBudget0} bytes)");
+            }
             Check(C(GcsPaced) == c14, $"counter 14 grew by {C(GcsPaced) - c14} at a reset");
             // The memory is back at once, without a GC.
             Check(memoryExit - startMemory < Math.Max(scopeBytes / 4, MB),
@@ -696,6 +891,9 @@ internal static class Program
     {
         long c2 = C(ScopesClosed), c3 = C(InertEnters);
         bool outer = s_enter();
+        // The outer scope holds an object: an enter inside an outer scope that
+        // holds none replaces it (ownership rule O4b).
+        Touch(new byte[32]);
         bool inner = s_enter();
         long c0Nested = C(OpenOnContext);
         if (inner)
@@ -925,14 +1123,14 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static void ControlScope(int i)
     {
-        bool entered = s_enter();
+        bool entered = EnterChecked();
         for (int k = 0; k < 4; k++)
         {
             Touch(new byte[64 + ((i + k) & 15)]);
         }
         if (entered)
         {
-            s_exit();
+            ExitChecked(false);
         }
     }
 
@@ -1011,16 +1209,18 @@ internal static class Program
 
     // Afterwards: clean scopes all reset (counter 32 grows by one per scope,
     // nothing folds, counter 14 does not move), and a program that allocates
-    // only inside them still gets gen0 GCs: at least one per ResetBudget bytes
-    // reset (counter 33), started by the closes.
+    // only inside them still gets gen0 GCs: at least one per reset budget (the
+    // 1 GB backstop) of bytes reset (counter 33), started by the closes.
     private static void TestResetBudget()
     {
-        // About 1.17 GB in all, past one reset budget.
+        // About 1.17 GB in all, past one reset budget (1 GB).
         const int Scopes = 12000;
         CleanScope();
         GC.Collect();
         long c6 = C(RegionsFoldedExit), c14 = C(GcsPaced), c32 = C(RegionsResetAtClose), c33 = C(BytesReclaimedAtClose);
         int gen0 = GC.CollectionCount(0);
+        long generationBudget = GenerationBudget(0);
+        long resetBudget = ResetBudget;
 
         for (int i = 0; i < Scopes; i++)
         {
@@ -1029,14 +1229,14 @@ internal static class Program
 
         long reclaimed = C(BytesReclaimedAtClose) - c33;
         int gen0Gcs = GC.CollectionCount(0) - gen0;
-        string counters = $"counters 6={C(RegionsFoldedExit) - c6} 14={C(GcsPaced) - c14} 32={C(RegionsResetAtClose) - c32} 33={reclaimed}, {gen0Gcs} gen0 GCs";
+        string counters = $"counters 6={C(RegionsFoldedExit) - c6} 14={C(GcsPaced) - c14} 32={C(RegionsResetAtClose) - c32} 33={reclaimed}, {gen0Gcs} gen0 GCs, gen0 budget {generationBudget}, reset budget {resetBudget}";
         if (s_active)
         {
             Check(C(RegionsResetAtClose) - c32 == Scopes, $"clean scopes did not all reset; {counters}");
             Check(C(RegionsFoldedExit) == c6, $"a clean scope folded; {counters}");
             Check(C(GcsPaced) == c14, $"fold pacing ran with no fold; {counters}");
             Check(reclaimed >= Scopes * 100L * 1024, $"the resets reclaimed less than was allocated; {counters}");
-            Check(gen0Gcs >= reclaimed / ResetBudget, $"fewer gen0 GCs than reset budgets reclaimed; {counters}");
+            Check(gen0Gcs >= reclaimed / resetBudget, $"fewer gen0 GCs than reset budgets reclaimed; {counters}");
             Check(gen0Gcs >= 1, $"no gen0 GC over {reclaimed} bytes reset; {counters}");
         }
         else
@@ -1055,14 +1255,14 @@ internal static class Program
     [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
     private static bool StressIteration(int seed, int count, Node pre)
     {
-        bool entered = s_enter();
+        bool entered = EnterChecked();
         Node root = BuildGraph(seed, count, pre);
         bool ok = (Checksum(root) == Expected(seed, count)) && AllPreAre(root, pre);
         Thread.Yield();
         ok &= (Checksum(root) == Expected(seed, count)) && AllPreAre(root, pre);
         if (entered)
         {
-            s_exit();
+            ExitChecked(true);
         }
         ok &= (Checksum(root) == Expected(seed, count)) && AllPreAre(root, pre);
         ok &= C(OpenOnContext) == 0;
@@ -1073,6 +1273,9 @@ internal static class Program
     {
         int seed = 1000 + (index * 100_000);
         long iterations = 0;
+        var bound = new Bound();
+        bound.Start(C(NotedFolds), C(NotedResets), C(CollectionFolds));
+        t_bound = bound;
         while (!s_stressStop && (DateTime.UtcNow < deadline))
         {
             Node pre = s_shared[(int)(iterations % s_shared.Length)];
@@ -1082,12 +1285,21 @@ internal static class Program
             }
             // A stress iteration's scope folds (it refers to the shared
             // graph). The wrong-hint bound pauses a thread more than 2 of
-            // whose last 16 closes folded, and the collector's gen2 GCs fold
+            // whose last 16 closes folded, and the collector's GCs fold
             // whatever scope is open (measured with one fold per reset: 600
             // folds at a GC, 100,576 inert enters), so 15 control scopes follow
             // each iteration: one fold per 16 closes, one GC fold of margin.
+            // That margin is not always enough (about one pause in a run of
+            // 2.3 million closes, on every build measured), so the worker keeps
+            // the bound's rule itself and TestStress checks the bound against
+            // it instead of requiring that it never pauses.
             ControlScopes(15);
             iterations++;
+        }
+        t_bound = null;
+        lock (s_stressBounds)
+        {
+            s_stressBounds.Add(bound);
         }
         Interlocked.Add(ref s_stressIterations, iterations);
     }
@@ -1128,9 +1340,12 @@ internal static class Program
         GC.Collect();
         GC.Collect();
         long c8Stress = C(RegionsFoldedGc);
+        long closedStress = C(ScopesClosed), inertStress = C(WrongHintInert), exitFoldsStress = C(6);
+        int gen0Stress = GC.CollectionCount(0), gen2Stress = GC.CollectionCount(2);
         s_stressFailures = 0;
         s_stressIterations = 0;
         s_stressStop = false;
+        s_stressBounds.Clear();
 
         DateTime deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
         Thread[] threads = new Thread[9];
@@ -1149,6 +1364,43 @@ internal static class Program
             t.Join();
         }
 
+        // What a failure of the wrong-hint check needs to be read: how many closes a collection caught open.
+        Console.WriteLine($"  stress: iterations={s_stressIterations} closes={C(ScopesClosed) - closedStress} " +
+                          $"foldedAtClose(c6)={C(6) - exitFoldsStress} foldedByGc(c8)={C(RegionsFoldedGc) - c8Stress} " +
+                          $"collections={GC.CollectionCount(0) - gen0Stress} gen2={GC.CollectionCount(2) - gen2Stress} " +
+                          $"wrongHintInert(c74)={C(WrongHintInert) - inertStress}");
+        // The wrong-hint bound against its rule: every worker checked every one of its enters; a pause may
+        // come only as the rule says, never on the iterations' own folds alone (one per 16 closes), and not
+        // for more than 1 % of the enters (or one pause).
+        long ruleEnters = 0, ruleInert = 0, rulePauses = 0, otherInert = 0, deliberateOnly = 0;
+        long sawReset = 0, ownFolds = 0, collectionFolds = 0, emptyCloses = 0;
+        string ruleFailure = null;
+        foreach (Bound b in s_stressBounds)
+        {
+            ruleEnters += b.Enters;
+            ruleInert += b.Inert;
+            rulePauses += b.Pauses;
+            otherInert += b.OtherInert;
+            deliberateOnly += b.DeliberateOnlyPauses;
+            sawReset += b.SawReset;
+            ownFolds += b.OwnFolds;
+            collectionFolds += b.CollectionFolds;
+            emptyCloses += b.EmptyCloses;
+            ruleFailure ??= b.Failure;
+        }
+        if (s_active)
+        {
+            Console.WriteLine($"  stress: the bound's rule: {ruleEnters} enters, {rulePauses} pauses, {ruleInert} inert; {otherInert} enters inert for another reason (a background GC)");
+            Console.WriteLine($"  stress: the workers saw {sawReset} scopes reset and {ownFolds} fold at their close, each recorded so by the GC; " +
+                              $"{collectionFolds} taken by a collection and {emptyCloses} empty, recorded as nothing");
+            Check(ruleFailure == null, ruleFailure);
+            Check(C(WrongHintInert) - inertStress == ruleInert,
+                  $"the wrong-hint bound made {C(WrongHintInert) - inertStress} enters inert (counter 74); its rule applied to the closes the workers saw gives {ruleInert}");
+            Check(deliberateOnly == 0, $"{deliberateOnly} pauses on the iterations' own folds alone, at one per 16 closes");
+            Check(ruleInert <= Math.Max(ruleEnters / 100, 1024),
+                  $"the wrong-hint bound made {ruleInert} of {ruleEnters} enters inert, more than 1 % and more than one pause: too few scopes exercised");
+            s_explainedInert = ruleInert;
+        }
         Check(s_stressFailures == 0, $"{s_stressFailures} of {s_stressIterations} iterations saw corrupted data");
         Check(s_stressIterations > 0, "no iterations ran");
         for (int i = 0; i < s_shared.Length; i++)

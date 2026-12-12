@@ -2922,4 +2922,22 @@ void GCHeap::ExitArenaScopeChecked(gc_alloc_context* acontext, uint32_t flags)
 #endif //ARENA_SCOPES
 }
 
+void GCHeap::SpillArenaScope(gc_alloc_context* acontext)
+{
+#ifdef ARENA_SCOPES
+    gc_heap::arena_spill (static_cast<alloc_context*>(acontext));
+#else
+    (void)acontext;
+#endif //ARENA_SCOPES
+}
+
+void GCHeap::ArenaNoteBarrierFlavour(bool arenaFlavour)
+{
+#ifdef ARENA_SCOPES
+    gc_heap::arena_note_barrier_flavour (arenaFlavour);
+#else
+    (void)arenaFlavour;
+#endif //ARENA_SCOPES
+}
+
 } // namespace SVR/WKS

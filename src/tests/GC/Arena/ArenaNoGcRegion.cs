@@ -24,12 +24,16 @@
 // allocating about 3 MB in small objects, reset), then:
 //   holding    a scope holds about 16 KB of reachable objects, the no-GC region starts (1 MB), and the
 //              scope allocates about 100 KB more (it spills); then the region ends;
-//   empty      a scope that allocated nothing is open when the region starts, then allocates about
-//              100 KB (it spills); then the region ends.
+//   empty      a scope that allocated nothing is open when the region starts; its first allocation is
+//              an array larger than the quantum handed out at the enter, so it takes the slow path with
+//              the scope still empty (it spills); then about 100 KB more; then the region ends.
+//   first-quantum  the same with small objects first: they are served from the quantum handed out at the
+//              enter, before the region started, so the scope holds objects when it spills.
 // Each case requires: the region started; no collection ran between its start and its end (gen0
 // collection count unchanged, latency mode still NoGCRegion); EndNoGCRegion did not throw; the scope's
 // data read back intact. The empty case also requires that the spill folded nothing (counter 7
-// unchanged): an empty scope's region is released, never folded.
+// unchanged): an empty scope's region is released, never folded. The first-quantum case requires one
+// folded region exactly when the enter handed out a quantum (counter 75), and none otherwise.
 //
 // Exits 100 when every case passed, 1 otherwise. --only <case> runs one case.
 
@@ -61,7 +65,7 @@ internal static class Program
         (Func<int, long>)typeof(GC).GetMethod("_GetArenaCounter", Flags)!.CreateDelegate(typeof(Func<int, long>));
 
     private const int ScopesEnabled = -2;
-    private const int BytesAllocated = 4;
+    private const int EnterQuanta = 75;
     private const int RegionsFoldedCap = 7;
     private const long NoGcSize = 1L << 20;
 
@@ -117,15 +121,29 @@ internal static class Program
         GC.KeepAlive(s);
     }
 
-    private static void RunCase(string name, bool holding)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static byte[] Big()
+    {
+        // Larger than any first quantum (at most 8 KB), smaller than a large object.
+        byte[] big = new byte[40_000];
+        big[0] = 1;
+        big[big.Length - 1] = 2;
+        return big;
+    }
+
+    private static void RunCase(string name, bool holding, bool bigFirst)
     {
         GC.Collect();
         WarmCachedRegion();
         WarmCachedRegion();
 
         long c7 = C(RegionsFoldedCap);
-        long c4 = C(BytesAllocated);
+        // What the thread allocated, not what the arena handed out: the scope's first quantum is handed
+        // out at the enter (counter 4 moves there), and an empty scope is one that allocated no object.
+        long allocated = GC.GetAllocatedBytesForCurrentThread();
+        long quanta = C(EnterQuanta);
         bool entered = s_enter();
+        long enterQuanta = C(EnterQuanta) - quanta;
         if (!entered)
         {
             // No message string is built inside the scope (it would be a scope object).
@@ -133,9 +151,10 @@ internal static class Program
         }
         NNode before = holding ? Build(1000, 64, 200) : null;
 
-        long arenaBytesBefore = C(BytesAllocated) - c4;
+        long arenaBytesBefore = GC.GetAllocatedBytesForCurrentThread() - allocated;
         bool started = GC.TryStartNoGCRegion(NoGcSize, disallowFullBlockingGC: true);
         int gcs = GC.CollectionCount(0);
+        byte[] big = bigFirst ? Big() : null;
         NNode after = Build(2000, 400, 200);
         bool stillNoGc = (GCSettings.LatencyMode == GCLatencyMode.NoGCRegion);
         int gcsInside = GC.CollectionCount(0) - gcs;
@@ -151,11 +170,12 @@ internal static class Program
                 ended = "threw " + e.Message;
             }
         }
-        bool intact = Intact(after, 2000, 400) && (!holding || Intact(before, 1000, 64));
+        bool intact = Intact(after, 2000, 400) && (!holding || Intact(before, 1000, 64)) &&
+                      ((big == null) || ((big[0] == 1) && (big[big.Length - 1] == 2)));
         long folded = C(RegionsFoldedCap) - c7;
         s_exit();
 
-        Console.WriteLine($"  {name}: arenaBytesBeforeRegion(c4)={arenaBytesBefore} started={started} gcsInside={gcsInside} stillNoGc={stillNoGc} end={ended} foldedAtSpill(c7)={folded}");
+        Console.WriteLine($"  {name}: allocatedBeforeRegion={arenaBytesBefore} started={started} gcsInside={gcsInside} stillNoGc={stillNoGc} end={ended} foldedAtSpill(c7)={folded}");
         Check(started, $"{name}: TryStartNoGCRegion returned false");
         Check(gcsInside == 0, $"{name}: {gcsInside} collections ran inside the no-GC region");
         Check(stillNoGc, $"{name}: the no-GC region ended early (latency mode {GCSettings.LatencyMode})");
@@ -164,7 +184,15 @@ internal static class Program
         if (!holding)
         {
             Check(arenaBytesBefore == 0, $"{name}: the scope allocated {arenaBytesBefore} bytes before the region started (not empty: the case proves nothing)");
-            Check(folded == 0, $"{name}: the spill of an empty scope folded {folded} regions (counter 7)");
+            if (bigFirst)
+            {
+                Check(folded == 0, $"{name}: the spill of an empty scope folded {folded} regions (counter 7)");
+            }
+            else
+            {
+                Check(folded == enterQuanta,
+                      $"{name}: the spill folded {folded} regions (counter 7); the enter handed out {enterQuanta} quanta (counter 75), whose objects are the scope's");
+            }
         }
     }
 
@@ -195,7 +223,7 @@ internal static class Program
         Intact(Build(0, 1, 8), 0, 1);
 
         int failed = 0, ran = 0;
-        foreach (var (name, holding) in new[] { ("holding", true), ("empty", false) })
+        foreach (var (name, holding, bigFirst) in new[] { ("holding", true, false), ("empty", false, true), ("first-quantum", false, false) })
         {
             if ((only != null) && (only != name))
             {
@@ -204,7 +232,7 @@ internal static class Program
             ran++;
             try
             {
-                RunCase(name, holding);
+                RunCase(name, holding, bigFirst);
             }
             catch (TestFailure e)
             {

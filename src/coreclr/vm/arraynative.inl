@@ -320,7 +320,7 @@ FORCEINLINE void InlinedMemmoveGCRefsHelper(void *dest, const void *src, size_t 
 
     if (!notInHeap)
     {
-        InlinedSetCardsAfterBulkCopyHelper((Object**)dest, len);
+        InlinedSetCardsAfterBulkCopyHelper((Object**)dest, src, len);
     }
 }
 
