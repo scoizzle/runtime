@@ -88,6 +88,51 @@ extern void ThrowOutOfMemoryDimensionsExceeded();
 
 void ErectWriteBarrier(OBJECTREF* dst, OBJECTREF ref);
 
+#if defined(TARGET_AMD64) && defined(TARGET_UNIX) && !defined(DACCESS_COMPILE)
+// Arena scope prototype (GCArenaSafeReset, see gcpriv.h): every store of a
+// reference to an object in an arena region into a location outside that
+// region is recorded in the GC's escape table. The JIT helpers do it in the
+// JIT_WriteBarrier_Arena_Region64 flavour; the C++ store paths use
+// ArenaNoteStore (gchelpers.inl) and ArenaNoteSyncBlockEntry.
+#define FEATURE_ARENA_ESCAPE_BARRIER
+// The escape table (skewed by g_region_shr like g_region_to_generation_table),
+// or null when the GC does not record escapes.
+extern "C" uint8_t* g_arena_escape_table;
+// The sync table now refers to obj.
+void ArenaNoteSyncBlockEntry(Object* obj);
+// Whether the installed JIT helpers record arena escapes (writebarriermanager.cpp).
+bool IsArenaEscapeBarrierInstalled(const char** uncovered);
+
+// Diagnostics (GCArenaEscapeTrace, off by default): escaping stores are
+// recorded per thread and printed by the arena exit QCall (comutilnative.cpp).
+// 1 records only the store that escaped a clean region, 2 every escaping store.
+extern int g_arena_escape_trace;
+int ArenaEscapeTraceConfig();
+// The path that recorded a store (byte 1 of ArenaEscapeTraceRecord's info).
+#define ARENA_TRACE_PATH_JIT        0
+#define ARENA_TRACE_PATH_ERECT      1
+#define ARENA_TRACE_PATH_BULK       2
+#define ARENA_TRACE_PATH_SYNCBLOCK  3
+struct ArenaEscapeTraceEntry
+{
+    void* dst;
+    void* refMT;
+    void* ret;
+    uint8_t oldEscape;   // the escape byte of the reference's region before the store
+    uint8_t path;        // ARENA_TRACE_PATH_*
+    uint8_t dstEscape;   // the escape byte of the destination's region (0: not an arena region)
+    uint8_t dstGen;      // the region table byte of the destination (0xFF: outside the heap)
+};
+#define ARENA_ESCAPE_TRACE_MAX 64
+// Called by the arena write barrier (only when GCArenaEscapeTrace patched it
+// in, every register saved) and the C++ store paths. info: byte 0 the old
+// escape byte, byte 1 the path. Allocates nothing and takes no lock.
+extern "C" void ArenaEscapeTraceRecord(Object** dst, Object* ref, void* ret, uint32_t info);
+// Takes the current thread's records (cooperative mode); returns how many,
+// and the number dropped since the last take.
+int ArenaEscapeTraceTake(ArenaEscapeTraceEntry* entries, int max, int* dropped);
+#endif // TARGET_AMD64 && TARGET_UNIX && !DACCESS_COMPILE
+
 void PublishFrozenObject(Object*& orObject);
 
 #endif // _GCHELPERS_H_

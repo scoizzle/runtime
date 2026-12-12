@@ -189,6 +189,14 @@ extern "C" int QCALLTYPE GCInterface_StartNoGCRegion(INT64 totalSize, BOOL lohSi
 
 extern "C" int QCALLTYPE GCInterface_EndNoGCRegion(QCallExceptionStatus* qcallError);
 
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcallError);
+
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeSized(SIZE_T sizeHint, QCallExceptionStatus* qcallError);
+
+extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcallError);
+
+extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionStatus* qcallError);
+
 extern "C" void QCALLTYPE GCInterface_ReRegisterForFinalize(QCall::ObjectHandleOnStack pObj, QCallExceptionStatus* qcallError);
 
 extern "C" void QCALLTYPE GCInterface_EnumerateConfigurationValues(void* configurationContext, EnumerateConfigurationValuesCallback callback, QCallExceptionStatus* qcallError);

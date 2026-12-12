@@ -369,6 +369,171 @@ PATCH_LABEL JIT_WriteBarrier_Bit_Region64_Patch_Label_CardBundleTable
         ret
 LEAF_END_MARKED JIT_WriteBarrier_Bit_Region64, _TEXT
 
+// Arena scope prototype (GCArenaSafeReset): JIT_WriteBarrier_Bit_Region64 plus
+// escape recording. Installed at startup instead of Bit_Region64 when the GC
+// passes an arena escape table. When the stored reference is in an arena region
+// (its escape table byte is not 0) and the destination is in another region,
+// the store is an escape: the byte is set to GC_ARENA_ESC_STORE (3) if it was
+// GC_ARENA_ESC_CLEAN (1), and the destination's card is set whatever its
+// generation (an arena reads as gen2 to the generation compare below). This
+// check comes before the "destination is gen0" early exit. Patched constants:
+// HeapLow/HeapHigh (g_lowest_address/g_highest_address), EscapeTable, the
+// region shifts, and everything Bit_Region64 patches.
+        .balign 16
+LEAF_ENTRY JIT_WriteBarrier_Arena_Region64, _TEXT
+
+        // Do the move into the GC .  It is correct to take an AV here, the EH code
+        // figures out that this came from a WriteBarrier and correctly maps it back
+        // to the managed method which called the WriteBarrier (see setup in
+        // InitializeExceptionHandling, vm\exceptionhandling.cpp).
+        mov     [rdi], rsi
+
+        mov     r8, rdi
+
+        // The patched 64-bit constants must be 8-byte aligned (see
+        // WriteBarrierManager::Validate); padding sits after a ret where it
+        // can, so it is not executed.
+
+        // Is the reference in the heap at all (null is not)?
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_HeapLow
+        movabs  r9, 0xF0F0F0F0F0F0F0F0
+        cmp     rsi, r9
+        jae     LOCAL_LABEL(AboveLow_Arena_Region64)
+        ret
+        nop // padding for alignment of constant
+    LOCAL_LABEL(AboveLow_Arena_Region64):
+        mov     rdx, rsi
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionShrSrc
+        shr     rdx, 0x16 // compute region index of the reference
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_HeapHigh
+        movabs  r9, 0xF0F0F0F0F0F0F0F0
+        cmp     rsi, r9
+        jb      LOCAL_LABEL(InHeap_Arena_Region64)
+        ret
+    LOCAL_LABEL(InHeap_Arena_Region64):
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_EscapeTable
+        movabs  rax, 0xF0F0F0F0F0F0F0F0
+        movzx   ecx, byte ptr [rdx + rax]
+        test    ecx, ecx
+        jnz     LOCAL_LABEL(Arena_Arena_Region64)
+
+        NOP_2_BYTE // padding for alignment of constant
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionToGeneration
+        movabs  rax, 0xF0F0F0F0F0F0F0F0
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionShrDest
+        shr     rdi, 0x16 // compute region index
+
+        // Check whether the region we're storing into is gen 0 - nothing to do in this case
+        cmp     byte ptr [rdi + rax], 0
+        jne     LOCAL_LABEL(NotGen0_Arena_Region64)
+        ret
+        NOP_3_BYTE // padding for alignment of constant
+    LOCAL_LABEL(NotGen0_Arena_Region64):
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_Lower
+        movabs  r9, 0xF0F0F0F0F0F0F0F0
+        cmp     rsi, r9
+        jae     LOCAL_LABEL(NotLow_Arena_Region64)
+        ret
+    LOCAL_LABEL(NotLow_Arena_Region64):
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_Upper
+        movabs  r9, 0xF0F0F0F0F0F0F0F0
+        cmp     rsi, r9
+        jb      LOCAL_LABEL(NotHigh_Arena_Region64)
+        ret
+    LOCAL_LABEL(NotHigh_Arena_Region64):
+        mov     cl, [rdx + rax]
+        cmp     cl, [rdi + rax]
+        jb      LOCAL_LABEL(IsOldToYoung_Arena_Region64)
+        ret
+        NOP_6_BYTE // padding for alignment of constant
+        nop
+
+    LOCAL_LABEL(IsOldToYoung_Arena_Region64):
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_CardTable
+        movabs  rax, 0xF0F0F0F0F0F0F0F0
+
+        mov     ecx, r8d
+        shr     r8, 0xB
+        shr     ecx, 8
+        and     ecx, 7
+        mov     dl, 1
+        shl     dl, cl
+        test    byte ptr [r8 + rax], dl
+        je      LOCAL_LABEL(UpdateCardTable_Arena_Region64)
+        ret
+
+    LOCAL_LABEL(UpdateCardTable_Arena_Region64):
+        lock or byte ptr [r8 + rax], dl
+#ifdef FEATURE_MANUALLY_MANAGED_CARD_BUNDLES
+        nop // padding for alignment of constant
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_CardBundleTable
+        movabs  rax, 0xF0F0F0F0F0F0F0F0
+        shr     r8, 0x0A
+        cmp     byte ptr [r8 + rax], 0xFF
+        jne     LOCAL_LABEL(UpdateCardBundleTable_Arena_Region64)
+        ret
+
+    LOCAL_LABEL(UpdateCardBundleTable_Arena_Region64):
+        mov     byte ptr [r8 + rax], 0xFF
+#endif
+        ret
+
+        // The reference is in an arena region: ecx = its escape byte, rdx = its
+        // region index, rax = the escape table.
+    LOCAL_LABEL(Arena_Arena_Region64):
+        mov     r9, rdi
+        xor     r9, rsi
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionShrSame
+        shr     r9, 0x16 // zero: the destination is in the reference's region
+        jnz     LOCAL_LABEL(Escape_Arena_Region64)
+        ret
+    LOCAL_LABEL(Escape_Arena_Region64):
+        cmp     ecx, 1 // GC_ARENA_ESC_CLEAN
+        jne     LOCAL_LABEL(Trace_Arena_Region64)
+        mov     byte ptr [rdx + rax], 3 // GC_ARENA_ESC_STORE
+    LOCAL_LABEL(Trace_Arena_Region64):
+        // Diagnostics (GCArenaEscapeTrace): EscapeTrace is patched to the
+        // address of ArenaEscapeTraceRecord only when it is set, 0 otherwise.
+        // The call saves every register the barrier must preserve (general
+        // purpose and, with fxsave, x87/SSE state). ecx = the old escape byte.
+        .balign 8
+        NOP_6_BYTE
+PATCH_LABEL JIT_WriteBarrier_Arena_Region64_Patch_Label_EscapeTrace
+        movabs  r9, 0
+        test    r9, r9
+        jz      LOCAL_LABEL(IsOldToYoung_Arena_Region64)
+        push    rbp
+        mov     rbp, rsp
+        push    rax
+        push    rcx
+        push    rdx
+        push    rsi
+        push    rdi
+        push    r8
+        push    r9
+        push    r10
+        push    r11
+        sub     rsp, 512
+        and     rsp, -16
+        fxsave64 [rsp]
+        mov     rdx, [rbp + 8] // the barrier's return address
+        // rdi = dst, rsi = ref, ecx = old escape byte (path 0: JIT barrier)
+        call    r9
+        fxrstor64 [rsp]
+        lea     rsp, [rbp - 72]
+        pop     r11
+        pop     r10
+        pop     r9
+        pop     r8
+        pop     rdi
+        pop     rsi
+        pop     rdx
+        pop     rcx
+        pop     rax
+        pop     rbp
+        jmp     LOCAL_LABEL(IsOldToYoung_Arena_Region64)
+LEAF_END_MARKED JIT_WriteBarrier_Arena_Region64, _TEXT
+
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 
         .balign 16

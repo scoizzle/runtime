@@ -13,6 +13,7 @@
 #include "excep.h"
 #include "vars.hpp"
 #include "comutilnative.h"
+#include "arenaclosecheck.h"
 #include "callhelpers.h"
 
 #include "utilcode.h"
@@ -32,6 +33,9 @@
 #include "array.h"
 #include "eepolicy.h"
 #include <minipal/cpuid.h>
+#ifdef HOST_UNIX
+#include <dlfcn.h> // dladdr: GCArenaEscapeTrace diagnostics
+#endif
 
 #ifdef FEATURE_COMINTEROP
     #include "comcallablewrapper.h"
@@ -715,6 +719,604 @@ extern "C" int QCALLTYPE GCInterface_EndNoGCRegion(QCallExceptionStatus* qcallEr
     return retVal;
 }
 
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcallError)
+{
+    return GCInterface_EnterArenaScopeSized(0, qcallError);
+}
+
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeSized(SIZE_T sizeHint, QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    BOOL retVal = FALSE;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+    ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        // Auto-scope stress mode: the explicit scope replaces the thread's
+        // auto scope, which is closed first (see arenaclosecheck.cpp).
+        if (ArenaCloseCheck::IsAutoScopeEnabled(&pEEAllocContext->m_GCAllocContext))
+        {
+            ArenaCloseCheck::AutoScopeClose(&pEEAllocContext->m_GCAllocContext);
+        }
+        retVal = GCHeapUtilities::GetGCHeap()->EnterArenaScope(&pEEAllocContext->m_GCAllocContext, (size_t)sizeHint) ? TRUE : FALSE;
+    }
+    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+
+    END_QCALL;
+
+    return retVal;
+}
+
+// Attribution mode of the arena scope oracle (GCArenaVerifyClose=3). The GC
+// records each reference it found into a closing scope as raw pointers (see
+// gc_arena_escape); the exit QCall takes them right after the exit and prints
+// one "ARENA ESCAPE" line per reference to stderr. Method tables and method
+// descs stay valid; object addresses are only compared, never dereferenced
+// (a GC may run between the check and the report).
+namespace
+{
+    // Set once the GC says attribution mode is off.
+    bool s_arenaEscapesOff = false;
+
+    // What the exit QCall resolves in cooperative mode, right after taking
+    // the escapes, about the current thread's thread statics.
+    struct ArenaEscapeExtra
+    {
+        int32_t threadStaticIndex;       // heap: the holder is the thread static base at this TLS index (-1: none)
+        bool threadStaticTable;          // heap: the holder is the thread static table; stack: the table's root
+        bool selfThread;                 // stack: the root is on the closing thread
+        bool inStack;                    // stack: the slot is in the closing thread's stack
+    };
+
+    // Cooperative mode, no GC since the oracle's check: holders and slots
+    // recorded by the check still name the same objects unless a GC ran
+    // (pacing after the fold); then nothing matches and nothing is claimed.
+    void ArenaResolveEscapesCoop(gc_arena_escape* escapes, ArenaEscapeExtra* extra, int count)
+    {
+        CONTRACTL
+        {
+            NOTHROW;
+            GC_NOTRIGGER;
+            MODE_COOPERATIVE;
+        }
+        CONTRACTL_END;
+
+        Thread* pThread = GetThread();
+        PTR_ThreadLocalData pTld = pThread->GetThreadLocalDataPtr();
+        TADDR tlsArray = (pTld != NULL) ? dac_cast<TADDR>(pTld->pNonCollectibleTlsArrayData) : 0;
+        _UNCHECKED_OBJECTREF* tlsData = NULL;
+        int32_t tlsCount = 0;
+        if (tlsArray != 0)
+        {
+            tlsData = reinterpret_cast<_UNCHECKED_OBJECTREF*>(tlsArray + offsetof(PtrArray, m_Array));
+            int32_t length = (int32_t)((ArrayBase*)tlsArray)->GetNumComponents();
+            tlsCount = min(pTld->cNonCollectibleTlsData - NUMBER_OF_TLSOFFSETS_NOT_USED_IN_NONCOLLECTIBLE_ARRAY, length);
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            gc_arena_escape* e = &escapes[i];
+            ArenaEscapeExtra* x = &extra[i];
+            x->threadStaticIndex = -1;
+            x->threadStaticTable = false;
+            x->selfThread = false;
+            x->inStack = false;
+
+            if (e->kind == 1 && tlsArray != 0)
+            {
+                TADDR holder = (TADDR)e->holder;
+                if (holder == tlsArray)
+                {
+                    // The scope object is a class's thread static base.
+                    x->threadStaticTable = true;
+                    TADDR slot = (TADDR)e->slot;
+                    if (slot >= (TADDR)tlsData)
+                    {
+                        int32_t index = (int32_t)((slot - (TADDR)tlsData) / sizeof(OBJECTREF));
+                        if (index < tlsCount)
+                        {
+                            x->threadStaticIndex = index + NUMBER_OF_TLSOFFSETS_NOT_USED_IN_NONCOLLECTIBLE_ARRAY;
+                        }
+                    }
+                }
+                else
+                {
+                    for (int32_t index = 0; index < tlsCount; index++)
+                    {
+                        if ((TADDR)tlsData[index] == holder)
+                        {
+                            x->threadStaticIndex = index + NUMBER_OF_TLSOFFSETS_NOT_USED_IN_NONCOLLECTIBLE_ARRAY;
+                            break;
+                        }
+                    }
+                }
+            }
+            else if (e->kind == 2)
+            {
+                x->selfThread = (e->holder == (void*)pThread);
+                if (x->selfThread)
+                {
+                    x->threadStaticTable = (pTld != NULL) && (e->slot == (void*)&pTld->pNonCollectibleTlsArrayData);
+                    x->inStack = !!pThread->IsAddressInStack((PTR_VOID)e->slot);
+                }
+            }
+        }
+    }
+
+    // The static field of pMT whose GC statics slot is slot, or that holds
+    // the box at address box (0: none). Returns NULL when there is none.
+    FieldDesc* ArenaStaticFieldAt(MethodTable* pMT, TADDR slot, TADDR box)
+    {
+        if (!pMT->IsDynamicStatics() || pMT->IsSharedByGenericInstantiations())
+        {
+            return NULL;
+        }
+        PTR_OBJECTREF base = pMT->GetDynamicStaticsInfo()->GetGCStaticsPointer();
+        if (base == NULL)
+        {
+            return NULL;
+        }
+        TADDR lo = dac_cast<TADDR>(base);
+        TADDR hi = lo + (TADDR)pMT->GetNumHandleRegularStatics() * sizeof(OBJECTREF);
+        TADDR offset = (TADDR)-1;
+        if (slot >= lo && slot < hi)
+        {
+            offset = slot - lo;
+        }
+        else if (box != 0)
+        {
+            for (TADDR p = lo; p < hi; p += sizeof(OBJECTREF))
+            {
+                if (VolatileLoadWithoutBarrier((TADDR*)p) == box)
+                {
+                    offset = p - lo;
+                    break;
+                }
+            }
+        }
+        if (offset == (TADDR)-1)
+        {
+            return NULL;
+        }
+
+        ApproxFieldDescIterator fields(pMT, ApproxFieldDescIterator::STATIC_FIELDS);
+        FieldDesc* pFD;
+        while ((pFD = fields.Next()) != NULL)
+        {
+            if (pFD->IsStatic() && !pFD->IsSpecialStatic() && !pFD->IsRVA() &&
+                (pFD->IsObjRef() || pFD->IsByValue()) && (TADDR)pFD->GetOffset() == offset)
+            {
+                return pFD;
+            }
+        }
+        // A slot of this class with no field found (should not happen): still name the class.
+        return (FieldDesc*)-1;
+    }
+
+    // Finds the class (and field) whose regular static is the slot (holder in
+    // a statics table) or holds the box. Non-collectible assemblies only;
+    // generic instantiations through the modules' param type tables.
+    MethodTable* ArenaFindStaticOwner(TADDR slot, TADDR box, FieldDesc** ppFD)
+    {
+        *ppFD = NULL;
+        AppDomain::AssemblyIterator i = AppDomain::GetCurrentDomain()->IterateAssembliesEx(
+            (AssemblyIterationFlags)(kIncludeLoaded | kIncludeExecution | kExcludeCollectible));
+        CollectibleAssemblyHolder pAssembly;
+        while (i.Next(&pAssembly))
+        {
+            Module* pModule = pAssembly->GetModule();
+            ULONG count = pModule->GetMDImport()->GetCountWithTokenKind(mdtTypeDef);
+            for (ULONG rid = 1; rid <= count; rid++)
+            {
+                TypeHandle th = pModule->LookupTypeDef(TokenFromRid(rid, mdtTypeDef));
+                if (!th.IsNull() && !th.IsTypeDesc())
+                {
+                    FieldDesc* pFD = ArenaStaticFieldAt(th.AsMethodTable(), slot, box);
+                    if (pFD != NULL)
+                    {
+                        *ppFD = pFD;
+                        return th.AsMethodTable();
+                    }
+                }
+            }
+
+            EETypeHashTable* paramTypes = pModule->GetAvailableParamTypes();
+            CrstHolder ch(pModule->GetClassLoader()->GetAvailableTypesLock());
+            EETypeHashTable::Iterator it(paramTypes);
+            EETypeHashEntry* pEntry;
+            while (paramTypes->FindNext(&it, &pEntry))
+            {
+                TypeHandle th = pEntry->GetTypeHandle();
+                if (!th.IsTypeDesc())
+                {
+                    FieldDesc* pFD = ArenaStaticFieldAt(th.AsMethodTable(), slot, box);
+                    if (pFD != NULL)
+                    {
+                        *ppFD = pFD;
+                        return th.AsMethodTable();
+                    }
+                }
+            }
+        }
+        return NULL;
+    }
+
+    // Per thread: holders in gen2 or the pinned heap already looked up (an
+    // entry is valid until the next gen2 GC, which may move the holder).
+    struct ArenaStaticCacheEntry
+    {
+        TADDR holder;
+        size_t gen2Count;
+        MethodTable* pOwner;
+        FieldDesc* pFD;
+    };
+    const int ArenaStaticCacheSize = 32;
+    PLATFORM_THREAD_LOCAL ArenaStaticCacheEntry t_arenaStaticCache[ArenaStaticCacheSize];
+    PLATFORM_THREAD_LOCAL int t_arenaStaticCacheNext;
+
+    // The static field (non-collectible types) that refers to the holder
+    // object directly, cached per thread.
+    MethodTable* ArenaFindStaticHolding(TADDR holder, FieldDesc** ppFD)
+    {
+        size_t gen2Count = (size_t)GCHeapUtilities::GetGCHeap()->CollectionCount(2);
+        for (int i = 0; i < ArenaStaticCacheSize; i++)
+        {
+            ArenaStaticCacheEntry* c = &t_arenaStaticCache[i];
+            if (c->holder == holder && c->gen2Count == gen2Count)
+            {
+                *ppFD = c->pFD;
+                return c->pOwner;
+            }
+        }
+        MethodTable* pOwner = ArenaFindStaticOwner(0, holder, ppFD);
+        ArenaStaticCacheEntry* c = &t_arenaStaticCache[t_arenaStaticCacheNext];
+        t_arenaStaticCacheNext = (t_arenaStaticCacheNext + 1) % ArenaStaticCacheSize;
+        c->holder = holder;
+        c->gen2Count = gen2Count;
+        c->pOwner = pOwner;
+        c->pFD = *ppFD;
+        return pOwner;
+    }
+
+    void ArenaAppendType(SString& s, void* pMT)
+    {
+        if (pMT == NULL)
+        {
+            s.AppendUTF8("<free>");
+            return;
+        }
+        TypeString::AppendType(s, TypeHandle((MethodTable*)pMT), TypeString::FormatNamespace);
+    }
+
+    void ArenaAppendStatic(SString& s, MethodTable* pOwner, FieldDesc* pFD)
+    {
+        ArenaAppendType(s, pOwner);
+        if (pFD != NULL && pFD != (FieldDesc*)-1)
+        {
+            s.AppendUTF8("::");
+            s.AppendUTF8(pFD->GetName());
+        }
+    }
+
+    // Preemptive mode: names everything and prints one line per escape.
+    void ArenaReportEscapes(gc_arena_escape* escapes, ArenaEscapeExtra* extra, int count, int dropped)
+    {
+        DWORD threadId = GetThread()->GetThreadId();
+        for (int i = 0; i < count; i++)
+        {
+            gc_arena_escape* e = &escapes[i];
+            ArenaEscapeExtra* x = &extra[i];
+            const char* kind = "unknown";
+            SString obj;
+            SString holder;
+            SString more;
+            ArenaAppendType(obj, e->obj_mt);
+
+            switch (e->kind)
+            {
+            case 1:
+            {
+                kind = "heap";
+                ArenaAppendType(holder, e->holder_mt);
+                MethodTable* pHolderMT = (MethodTable*)e->holder_mt;
+                if (x->threadStaticIndex >= 0)
+                {
+                    holder.AppendUTF8(x->threadStaticTable ? "@threadstatic-base-of:" : "@threadstatic:");
+                    ArenaAppendType(holder, LookupMethodTableForThreadStaticKnownToBeAllocated(
+                        TLSIndex(TLSIndexType::NonCollectible, x->threadStaticIndex)));
+                }
+                else if (x->threadStaticTable)
+                {
+                    holder.AppendUTF8("@threadstatic-table");
+                }
+                else if (pHolderMT != NULL)
+                {
+                    // A statics table (an object[] of the pinned handle table,
+                    // gen2 or pinned heap): the static whose slot it is.
+                    FieldDesc* pFD = NULL;
+                    MethodTable* pOwner = NULL;
+                    bool longLived = (e->flags == 2 || e->flags == 4);
+                    if (longLived && pHolderMT->IsArray() &&
+                        pHolderMT->GetArrayElementTypeHandle() == TypeHandle(g_pObjectClass))
+                    {
+                        pOwner = ArenaFindStaticOwner((TADDR)e->slot, 0, &pFD);
+                        if (pOwner != NULL)
+                        {
+                            holder.AppendUTF8("@static:");
+                            ArenaAppendStatic(holder, pOwner, pFD);
+                        }
+                    }
+                    // A static box (any generation), or a long-lived object a
+                    // static refers to directly: that static.
+                    if (pOwner == NULL && (longLived || pHolderMT->IsValueType()))
+                    {
+                        pOwner = ArenaFindStaticHolding((TADDR)e->holder, &pFD);
+                        if (pOwner != NULL)
+                        {
+                            holder.AppendUTF8(pHolderMT->IsValueType() ? "@static-box:" : "@in-static:");
+                            ArenaAppendStatic(holder, pOwner, pFD);
+                        }
+                    }
+                }
+                const char* gen;
+                switch (e->flags)
+                {
+                case 0: gen = "gen0"; break;
+                case 1: gen = "gen1"; break;
+                case 2: gen = "gen2"; break;
+                case 3: gen = "loh"; break;
+                case 4: gen = "poh"; break;
+                case GC_ARENA_ESCAPE_GEN_ARENA: gen = "other-scope"; break;
+                default: gen = "other"; break;
+                }
+                more.Printf(" where=%s", gen);
+                break;
+            }
+            case 2:
+            {
+                kind = "stack";
+                if (x->threadStaticTable)
+                {
+                    holder.AppendUTF8("<thread-static-table-root>");
+                }
+                else if (x->selfThread && !x->inStack)
+                {
+                    holder.AppendUTF8("<non-stack-root>");
+                }
+                else if (e->method != NULL)
+                {
+                    TypeString::AppendMethodInternal(holder, (MethodDesc*)e->method, TypeString::FormatNamespace);
+                }
+                else
+                {
+                    holder.AppendUTF8("<frame-without-method>");
+                }
+                more.Printf(" root=%s%s%s", x->selfThread ? "self" : "other-thread",
+                    (e->flags & GC_CALL_INTERIOR) ? ",interior" : "", (e->flags & GC_CALL_PINNED) ? ",pinned" : "");
+                break;
+            }
+            case 3:
+            {
+                kind = "handle";
+                uint32_t f = e->flags;
+                const char* h = (f & GC_ARENA_ESCAPE_DEPENDENT) ? "dependent-handle" :
+                                ((f & kEtwGCRootFlagsPinning) ? "pinned-handle" :
+                                 ((f & kEtwGCRootFlagsRefCounted) ? "refcounted-handle" :
+                                  ((f & kEtwGCRootFlagsWeakRef) ? "weak-handle" : "strong-handle")));
+                holder.AppendUTF8(h);
+                if (f & GC_ARENA_ESCAPE_SECONDARY)
+                {
+                    holder.AppendUTF8("(secondary)");
+                }
+                break;
+            }
+            case 4:
+                kind = "syncblock";
+                ArenaAppendType(holder, e->obj_mt);
+                break;
+            }
+
+            // One write per line (stderr is unbuffered and fprintf may split
+            // a line into several writes that other threads' lines interleave).
+            SString line;
+            // A reference into a scope safe reset decided to reset is a miss.
+            line.Printf("%s close=%llu thread=%u kind=%s obj=%s holder=%s%s\n",
+                e->miss ? "ARENA MISS" : "ARENA ESCAPE", (unsigned long long)e->close, (unsigned)threadId, kind,
+                obj.GetUTF8(), holder.GetUTF8(), more.GetUTF8());
+            const UTF8* text = line.GetUTF8();
+            fwrite(text, 1, strlen(text), stderr);
+        }
+        if (dropped > 0)
+        {
+            SString line;
+            line.Printf("ARENA ESCAPE-DROPPED thread=%u count=%d\n", (unsigned)threadId, dropped);
+            const UTF8* text = line.GetUTF8();
+            fwrite(text, 1, strlen(text), stderr);
+        }
+        fflush(stderr);
+    }
+}
+
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+namespace
+{
+    // Diagnostics (GCArenaEscapeTrace): one "ARENA STORE-ESCAPE" line per
+    // recorded escaping store of the scope that just closed. Preemptive mode.
+    void ArenaReportStoreEscapes(ArenaEscapeTraceEntry* entries, MethodDesc** methods, DWORD* offsets, int count, int dropped)
+    {
+        static const char* const paths[] = { "jit", "erect", "bulk", "syncblock" };
+        DWORD threadId = GetThread()->GetThreadId();
+        for (int i = 0; i < count; i++)
+        {
+            ArenaEscapeTraceEntry* e = &entries[i];
+            SString where;
+            if (methods[i] != NULL)
+            {
+                TypeString::AppendMethodInternal(where, methods[i], TypeString::FormatNamespace);
+                SString off;
+                off.Printf("+0x%x", (unsigned)offsets[i]);
+                where.Append(off);
+            }
+            else
+            {
+                Dl_info info;
+                SString nat;
+                if ((e->ret != NULL) && (dladdr(e->ret, &info) != 0) && (info.dli_fname != NULL))
+                {
+                    const char* name = strrchr(info.dli_fname, '/');
+                    nat.Printf("native:%s+0x%llx", (name != NULL) ? name + 1 : info.dli_fname,
+                        (unsigned long long)((BYTE*)e->ret - (BYTE*)info.dli_fbase));
+                }
+                else
+                {
+                    nat.Printf("native:%p", e->ret);
+                }
+                where.Append(nat);
+            }
+            SString stored;
+            ArenaAppendType(stored, e->refMT);
+            const char* dst;
+            char genName[16];
+            if (e->dstGen == 0xFF)
+            {
+                dst = (e->path == ARENA_TRACE_PATH_SYNCBLOCK) ? "syncblock" : "nonheap";
+            }
+            else if (e->dstEscape != GC_ARENA_ESC_NONE)
+            {
+                dst = "arena";
+            }
+            else
+            {
+                sprintf_s(genName, sizeof(genName), "gen%d", e->dstGen & 3);
+                dst = genName;
+            }
+            SString line;
+            line.Printf("ARENA STORE-ESCAPE thread=%u path=%s first=%d method=%s stored=%s dst=%s\n",
+                (unsigned)threadId, paths[e->path & 3], (e->oldEscape == GC_ARENA_ESC_CLEAN) ? 1 : 0,
+                where.GetUTF8(), stored.GetUTF8(), dst);
+            const UTF8* text = line.GetUTF8();
+            fwrite(text, 1, strlen(text), stderr);
+        }
+        if (dropped > 0)
+        {
+            SString line;
+            line.Printf("ARENA STORE-ESCAPE-DROPPED thread=%u count=%d\n", (unsigned)threadId, dropped);
+            const UTF8* text = line.GetUTF8();
+            fwrite(text, 1, strlen(text), stderr);
+        }
+        fflush(stderr);
+    }
+}
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
+extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    BEGIN_QCALL;
+
+    gc_arena_escape escapes[GC_ARENA_ESCAPES_MAX];
+    ArenaEscapeExtra extra[GC_ARENA_ESCAPES_MAX];
+    int escapeCount = 0;
+    int dropped = 0;
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    ArenaEscapeTraceEntry trace[ARENA_ESCAPE_TRACE_MAX];
+    MethodDesc* traceMethods[ARENA_ESCAPE_TRACE_MAX];
+    DWORD traceOffsets[ARENA_ESCAPE_TRACE_MAX];
+    int traceCount = 0;
+    int traceDropped = 0;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
+    {
+        GCX_COOP();
+
+        ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+        if (GCHeapUtilities::IsArenaScopeSupported())
+        {
+            // Safe reset: check this thread's roots and close (see arenaclosecheck.cpp).
+            gc_alloc_context* pGCAllocContext = &pEEAllocContext->m_GCAllocContext;
+            if (!ArenaCloseCheck::IsEnabled(pGCAllocContext) || !ArenaCloseCheck::CheckAndExit(pGCAllocContext))
+            {
+                GCHeapUtilities::GetGCHeap()->ExitArenaScope(pGCAllocContext);
+            }
+            if (!s_arenaEscapesOff)
+            {
+                escapeCount = GCHeapUtilities::GetGCHeap()->TakeArenaEscapes(
+                    pGCAllocContext, escapes, GC_ARENA_ESCAPES_MAX, &dropped);
+                if (escapeCount < 0)
+                {
+                    s_arenaEscapesOff = true;
+                    escapeCount = 0;
+                }
+                else
+                {
+                    ArenaResolveEscapesCoop(escapes, extra, escapeCount);
+                }
+            }
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+            if (g_arena_escape_trace != 0)
+            {
+                traceCount = ArenaEscapeTraceTake(trace, ARENA_ESCAPE_TRACE_MAX, &traceDropped);
+                for (int i = 0; i < traceCount; i++)
+                {
+                    traceMethods[i] = NULL;
+                    traceOffsets[i] = 0;
+                    if (trace[i].path == ARENA_TRACE_PATH_JIT)
+                    {
+                        EECodeInfo codeInfo((PCODE)trace[i].ret);
+                        if (codeInfo.IsValid())
+                        {
+                            traceMethods[i] = codeInfo.GetMethodDesc();
+                            traceOffsets[i] = codeInfo.GetRelOffset();
+                        }
+                    }
+                }
+            }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+        }
+        pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+    }
+
+    if ((escapeCount > 0) || (dropped > 0))
+    {
+        ArenaReportEscapes(escapes, extra, escapeCount, dropped);
+    }
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    if ((traceCount > 0) || (traceDropped > 0))
+    {
+        ArenaReportStoreEscapes(trace, traceMethods, traceOffsets, traceCount, traceDropped);
+    }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
+    END_QCALL;
+}
+
+extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    INT64 retVal = 0;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+        retVal = GCHeapUtilities::GetGCHeap()->GetArenaCounter(&pEEAllocContext->m_GCAllocContext, id);
+    }
+
+    END_QCALL;
+
+    return retVal;
+}
+
 FCIMPL0(int, GC_GetLastGCPercentTimeInGC)
 {
     FCALL_CONTRACT;
@@ -950,12 +1552,20 @@ extern "C" INT64 QCALLTYPE GCInterface_GetTotalAllocatedBytesPrecise(QCallExcept
 
     allocated = GCHeapUtilities::GetGCHeap()->GetTotalAllocatedBytes() - Thread::dead_threads_non_alloc_bytes;
 
+    bool arenaScopes = GCHeapUtilities::IsArenaScopeSupported();
     for (Thread *pThread = ThreadStore::GetThreadList(NULL); pThread; pThread = ThreadStore::GetThreadList(pThread))
     {
         gc_alloc_context* ac = pThread->GetAllocContext();
         if (ac != nullptr)
         {
             allocated -= ac->alloc_limit - ac->alloc_ptr;
+            if (arenaScopes)
+            {
+                // An arena size-hint block is not in the total until it is retired.
+                allocated += GCHeapUtilities::GetGCHeap()->GetArenaCounter(ac, GC_ARENA_UNCHARGED_BYTES);
+                // Nor is the unused part of the quantum an open scope parked.
+                allocated -= GCHeapUtilities::GetGCHeap()->GetArenaCounter(ac, GC_ARENA_PARKED_UNUSED_BYTES);
+            }
         }
     }
 

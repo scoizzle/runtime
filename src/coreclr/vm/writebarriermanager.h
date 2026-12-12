@@ -31,6 +31,12 @@ public:
 #endif // FEATURE_SVR_GC
         WRITE_BARRIER_BYTE_REGIONS64,
         WRITE_BARRIER_BIT_REGIONS64,
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+        // Arena scope prototype (GCArenaSafeReset): Bit_Region64 plus arena
+        // escape recording. Selected instead of the region barriers when the GC
+        // passed an arena escape table.
+        WRITE_BARRIER_ARENA_REGIONS64,
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
         WRITE_BARRIER_WRITE_WATCH_PREGROW64,
         WRITE_BARRIER_WRITE_WATCH_POSTGROW64,
@@ -54,6 +60,9 @@ public:
     int SwitchToNonWriteWatchBarrier(bool isRuntimeSuspended);
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
     size_t GetCurrentWriteBarrierSize();
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    bool IsArenaEscapeBarrierInstalled() { return m_currentWriteBarrier == WRITE_BARRIER_ARENA_REGIONS64; }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
 
 private:
     size_t GetSpecificWriteBarrierSize(WriteBarrierType writeBarrier);
@@ -79,6 +88,13 @@ private:
     PBYTE   m_pRegionToGenTableImmediate;   //         |          |     | WRITE_WATCH | REGION
     PBYTE   m_pRegionShrDest;               //         |          |     | WRITE_WATCH | REGION
     PBYTE   m_pRegionShrSrc;                //         |          |     | WRITE_WATCH | RETION
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    PBYTE   m_pArenaHeapLowImmediate;       // ARENA
+    PBYTE   m_pArenaHeapHighImmediate;      // ARENA
+    PBYTE   m_pArenaEscapeTableImmediate;   // ARENA
+    PBYTE   m_pArenaRegionShrSame;          // ARENA
+    PBYTE   m_pArenaEscapeTraceImmediate;   // ARENA (diagnostics, GCArenaEscapeTrace)
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
 
 #if defined(TARGET_ARM64)
     PBYTE   m_lowestAddress;

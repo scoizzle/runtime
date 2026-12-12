@@ -1,0 +1,114 @@
+[
+ {
+  "endpoint": "/heavy-sync-scoped",
+  "requests": 16485,
+  "c52": 0,
+  "c53": 0,
+  "opened": 14932,
+  "reset": 14929,
+  "folded": 0,
+  "foldReasons": {
+   "escapedAtClose_42": 0,
+   "escapedFoldedAtGc_46": 0,
+   "closeCheckFolds_47": 0,
+   "closeCheckRootFolds_50": 0,
+   "closeCheckSkipped_51": 0,
+   "closeCheckStackHits_48": 0,
+   "closeCheckStackCleared_49": 0,
+   "regionsFoldedAtExit_6": 0,
+   "regionsFoldedAtCap_7": 0,
+   "regionsFoldedAtGc_8": 0,
+   "oracleViolatingCloses_37": 0
+  },
+  "escapesByPath": {
+   "store_43": 0,
+   "handle_44": 0,
+   "syncblock_45": 0
+  },
+  "violatingCloses37": 0
+ },
+ {
+  "endpoint": "/heavy-json-scoped",
+  "requests": 13220,
+  "c52": 0,
+  "c53": 0,
+  "opened": 11479,
+  "reset": 11479,
+  "folded": 0,
+  "foldReasons": {
+   "escapedAtClose_42": 0,
+   "escapedFoldedAtGc_46": 0,
+   "closeCheckFolds_47": 0,
+   "closeCheckRootFolds_50": 0,
+   "closeCheckSkipped_51": 0,
+   "closeCheckStackHits_48": 10912,
+   "closeCheckStackCleared_49": 10912,
+   "regionsFoldedAtExit_6": 0,
+   "regionsFoldedAtCap_7": 0,
+   "regionsFoldedAtGc_8": 0,
+   "oracleViolatingCloses_37": 0
+  },
+  "escapesByPath": {
+   "store_43": 0,
+   "handle_44": 0,
+   "syncblock_45": 0
+  },
+  "violatingCloses37": 0
+ },
+ {
+  "endpoint": "/json-scoped",
+  "requests": 23310,
+  "c52": 0,
+  "c53": 0,
+  "opened": 15675,
+  "reset": 15675,
+  "folded": 0,
+  "foldReasons": {
+   "escapedAtClose_42": 0,
+   "escapedFoldedAtGc_46": 0,
+   "closeCheckFolds_47": 0,
+   "closeCheckRootFolds_50": 0,
+   "closeCheckSkipped_51": 0,
+   "closeCheckStackHits_48": 15675,
+   "closeCheckStackCleared_49": 15675,
+   "regionsFoldedAtExit_6": 0,
+   "regionsFoldedAtCap_7": 0,
+   "regionsFoldedAtGc_8": 0,
+   "oracleViolatingCloses_37": 0
+  },
+  "escapesByPath": {
+   "store_43": 0,
+   "handle_44": 0,
+   "syncblock_45": 0
+  },
+  "violatingCloses37": 0
+ },
+ {
+  "endpoint": "/sync-scoped",
+  "requests": 20537,
+  "c52": 0,
+  "c53": 0,
+  "opened": 14966,
+  "reset": 14968,
+  "folded": 0,
+  "foldReasons": {
+   "escapedAtClose_42": 0,
+   "escapedFoldedAtGc_46": 0,
+   "closeCheckFolds_47": 0,
+   "closeCheckRootFolds_50": 0,
+   "closeCheckSkipped_51": 0,
+   "closeCheckStackHits_48": 0,
+   "closeCheckStackCleared_49": 0,
+   "regionsFoldedAtExit_6": 0,
+   "regionsFoldedAtCap_7": 0,
+   "regionsFoldedAtGc_8": 0,
+   "oracleViolatingCloses_37": 0
+  },
+  "escapesByPath": {
+   "store_43": 0,
+   "handle_44": 0,
+   "syncblock_45": 0
+  },
+  "violatingCloses37": 0
+ }
+]

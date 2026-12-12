@@ -11,7 +11,7 @@
 // The minor version of the IGCHeap interface. Non-breaking changes are required
 // to bump the minor version number. GCs and EEs with minor version number
 // mismatches can still interoperate correctly, with some care.
-#define GC_INTERFACE_MINOR_VERSION 10
+#define GC_INTERFACE_MINOR_VERSION 14
 
 // The major version of the IGCToCLR interface. Breaking changes to this interface
 // require bumps in the major version number.
@@ -19,6 +19,7 @@
 
 struct ScanContext;
 struct gc_alloc_context;
+struct gc_arena_escape;
 class CrawlFrame;
 
 // Callback passed to GcScanRoots.
@@ -113,7 +114,36 @@ struct WriteBarrierParameters
 
     // whether to use the more precise but slower write barrier
     bool region_use_bitwise_write_barrier;
+
+    // Arena scope prototype (GCArenaSafeReset). Used for WriteBarrierOp::Initialize only.
+    // The escape table: one byte per basic region, indexed by (address >> region_shr)
+    // (already skewed, like region_to_generation_table), holding a GC_ARENA_ESC_* value.
+    // Null unless the GC wants arena escapes recorded; the EE then installs a write
+    // barrier that records them and the C++ store paths record them too.
+    uint8_t* arena_escape_table;
+
+    // Set by the EE (out): every JIT and runtime store path of an object reference
+    // records arena escapes. False when one of them cannot (the GC then never resets
+    // a scope); arena_escape_uncovered names the first such path.
+    bool arena_escape_barrier_installed;
+    const char* arena_escape_uncovered;
+
+    // Arena scope prototype (GCArenaPoisonReset). Used for WriteBarrierOp::Initialize only.
+    // Null unless poison mode is on. Otherwise the EE calls it from its SIGSEGV handler with
+    // the fault address: it returns true after printing ARENA USE AFTER RESET when the
+    // address is in memory of a reset scope that is still quarantined (the EE then aborts).
+    bool (*arena_poison_fault)(void* address);
 };
+
+// Values of the arena escape table (see WriteBarrierParameters::arena_escape_table).
+// 0: not an arena region. 1: a region of an open (or idle cached) arena scope with
+// no escape recorded. Any larger value: an arena region that has escaped; the value
+// says which path recorded the first escape.
+#define GC_ARENA_ESC_NONE       0
+#define GC_ARENA_ESC_CLEAN      1
+#define GC_ARENA_ESC_STORE      3
+#define GC_ARENA_ESC_HANDLE     5
+#define GC_ARENA_ESC_SYNCBLOCK  9
 
 struct FinalizerWorkItem
 {
@@ -1076,6 +1106,91 @@ public:
     virtual void NullBridgeObjectsWeakRefs(size_t length, void* unreachableObjectHandles) PURE_VIRTUAL;
 
     virtual uintptr_t* GetPendingBridgeHandles(size_t* count) PURE_VIRTUAL;
+
+    // Arena scope prototype. These are appended at the end of the interface so
+    // that existing vtable slots do not move.
+    // sizeHint: bytes the scope is expected to allocate, reserved at entry (0 = no hint).
+    virtual bool EnterArenaScope(gc_alloc_context* acontext, size_t sizeHint) PURE_VIRTUAL
+    virtual void ExitArenaScope(gc_alloc_context* acontext) PURE_VIRTUAL
+    // id GC_ARENA_UNCHARGED_BYTES (not a counter): bytes this context's arena
+    // handed out that GetTotalAllocatedBytes does not include yet (a size-hint
+    // block is charged only when it is retired, by the bytes used). Valid
+    // with the EE suspended; GetTotalAllocatedBytesPrecise adds it per context.
+    virtual int64_t GetArenaCounter(gc_alloc_context* acontext, int id) PURE_VIRTUAL
+
+    // Safe reset at close (GCArenaSafeReset). The EE checks the closing
+    // thread's own roots before the close and passes the outcome to
+    // ExitArenaScopeChecked. Both are called on the owning thread in
+    // cooperative mode, with no GC-safe point in between.
+    //
+    // GetArenaScopeRanges writes the address ranges [ranges[2i], ranges[2i+1])
+    // that hold every object of the context's open scope and returns their
+    // number. It returns 0 when this close cannot reset the scope (safe reset
+    // off, no scope open, the scope spilled or holds no region), so no check
+    // is needed, and a number larger than maxRanges when they do not fit (the
+    // caller then folds).
+    virtual size_t GetArenaScopeRanges(gc_alloc_context* acontext, uint8_t** ranges, size_t maxRanges) PURE_VIRTUAL
+    // Closes the scope like ExitArenaScope. flags are GC_ARENA_CLOSE_* bits:
+    // with GC_ARENA_CLOSE_FOLD the scope is folded into gen0 instead of being
+    // reset; the others only record what the check saw. checkNanos is the
+    // time the check took.
+    virtual void ExitArenaScopeChecked(gc_alloc_context* acontext, uint32_t flags, uint64_t checkNanos) PURE_VIRTUAL
+    // GCArenaVerifyClose=3: copies (up to max) and clears the escapes the
+    // oracle recorded for this context's scopes since the last call, and sets
+    // *dropped to the escapes it could not keep. Returns -1 when attribution
+    // is off (the caller need not call again).
+    virtual int TakeArenaEscapes(gc_alloc_context* acontext, gc_arena_escape* escapes, int max_count, int* dropped) PURE_VIRTUAL
+    // Auto-scope stress mode (GCArenaAutoScope): EnterArenaScope with no hint,
+    // counted in counter 60. The EE closes such a scope with
+    // ExitArenaScopeChecked and GC_ARENA_CLOSE_AUTO.
+    virtual bool EnterArenaScopeAuto(gc_alloc_context* acontext) PURE_VIRTUAL
+};
+
+#define GC_ARENA_UNCHARGED_BYTES (-1)
+// GetArenaCounter id (not a counter): unused bytes of the quantum this context's
+// open scope has parked (the thread's gen0 quantum, or the arena quantum while an
+// allocation is diverted). They were charged to GetTotalAllocatedBytes when the
+// quantum was handed out but are not in the context, so
+// GetTotalAllocatedBytesPrecise subtracts them as it does the context's own.
+// Valid with the EE suspended.
+#define GC_ARENA_PARKED_UNUSED_BYTES (-3)
+// GetArenaCounter id (not a counter): 1 if GCArenaSafeReset is in effect
+// (reuse at close is on and arena scopes are enabled), 0 otherwise.
+#define GC_ARENA_SAFE_RESET_ENABLED (-2)
+// GetArenaCounter id (not a counter): 1 if a scope that enters (EnterArenaScope
+// returns true) is a reuse-mode scope (GCArenaReuseAtClose in effect), 0 otherwise.
+// Read by CoreLib (GC._InArenaScope, GC.CoreCLR.cs).
+#define GC_ARENA_REUSE_ENABLED (-4)
+
+// Flags of IGCHeap::ExitArenaScopeChecked.
+#define GC_ARENA_CLOSE_FOLD           0x1   // fold instead of resetting
+#define GC_ARENA_CLOSE_STACK_HIT      0x2   // the conservative stack scan found a word in the scope
+#define GC_ARENA_CLOSE_STACK_CLEARED  0x4   // ... and the precise walk cleared every hit
+#define GC_ARENA_CLOSE_ROOT_HIT       0x8   // a root outside the stack frames refers into the scope
+#define GC_ARENA_CLOSE_SKIPPED        0x10  // the per-site back-off skipped the check
+#define GC_ARENA_CLOSE_AUTO           0x80  // an auto scope (GCArenaAutoScope): counted in counters 61 to 63
+
+// One reference into an arena scope that broke the contract, recorded by the
+// oracle in attribution mode (GCArenaVerifyClose=3) while the EE is
+// suspended. The GC cannot name types, so the record holds raw pointers:
+// method tables and method descs stay valid, object addresses only until the
+// next GC (the EE compares them, it never dereferences them).
+#define GC_ARENA_ESCAPES_MAX 64
+#define GC_ARENA_ESCAPE_GEN_ARENA 0xff      // heap holder in another open scope
+#define GC_ARENA_ESCAPE_DEPENDENT 0x80000000 // handle: a dependent handle
+#define GC_ARENA_ESCAPE_SECONDARY 0x40000000 // handle: its secondary object
+struct gc_arena_escape
+{
+    uint64_t close;     // sequence number of the check that found it
+    int32_t kind;       // 1 heap, 2 stack, 3 handle, 4 sync block
+    uint32_t flags;     // heap: holder generation; stack: GC_CALL_* flags; handle: ETW root flags
+    bool miss;          // safe reset (GCArenaSafeReset) decided to reset the scope: a missed escape
+    void* obj_mt;       // method table of the scope object (null for a free object)
+    void* obj;          // the scope object (start of the object for interior roots)
+    void* holder_mt;    // heap: method table of the referring object
+    void* holder;       // heap: the referring object; stack: the Thread being scanned
+    void* slot;         // heap, stack, handle: address of the referring slot
+    void* method;       // stack: MethodDesc of the frame (stale or null for roots outside frames)
 };
 
 #ifdef WRITE_BARRIER_CHECK

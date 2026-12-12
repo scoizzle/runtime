@@ -1,0 +1,58 @@
+[
+ {
+  "endpoint": "/json-scoped",
+  "requests": 23809,
+  "c52": 0,
+  "c53": 0,
+  "opened": 16083,
+  "reset": 16082,
+  "folded": 0,
+  "foldReasons": {
+   "escapedAtClose_42": 0,
+   "escapedFoldedAtGc_46": 0,
+   "closeCheckFolds_47": 0,
+   "closeCheckRootFolds_50": 0,
+   "closeCheckSkipped_51": 0,
+   "closeCheckStackHits_48": 12210,
+   "closeCheckStackCleared_49": 12210,
+   "regionsFoldedAtExit_6": 0,
+   "regionsFoldedAtCap_7": 0,
+   "regionsFoldedAtGc_8": 0,
+   "oracleViolatingCloses_37": 0
+  },
+  "escapesByPath": {
+   "store_43": 0,
+   "handle_44": 0,
+   "syncblock_45": 0
+  },
+  "violatingCloses37": 0
+ },
+ {
+  "endpoint": "/sync-scoped",
+  "requests": 21505,
+  "c52": 0,
+  "c53": 0,
+  "opened": 15528,
+  "reset": 15530,
+  "folded": 0,
+  "foldReasons": {
+   "escapedAtClose_42": 0,
+   "escapedFoldedAtGc_46": 0,
+   "closeCheckFolds_47": 0,
+   "closeCheckRootFolds_50": 0,
+   "closeCheckSkipped_51": 0,
+   "closeCheckStackHits_48": 0,
+   "closeCheckStackCleared_49": 0,
+   "regionsFoldedAtExit_6": 0,
+   "regionsFoldedAtCap_7": 0,
+   "regionsFoldedAtGc_8": 0,
+   "oracleViolatingCloses_37": 0
+  },
+  "escapesByPath": {
+   "store_43": 0,
+   "handle_44": 0,
+   "syncblock_45": 0
+  },
+  "violatingCloses37": 0
+ }
+]

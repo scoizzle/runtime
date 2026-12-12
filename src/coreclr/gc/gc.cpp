@@ -605,6 +605,13 @@ void stomp_write_barrier_ephemeral (uint8_t* ephemeral_low, uint8_t* ephemeral_h
     GCToEEInterface::StompWriteBarrier(&args);
 }
 
+#ifdef ARENA_SCOPES
+// What the EE answered about the arena escape barrier when the write barrier
+// was initialized (see stomp_write_barrier_initialize).
+static bool g_arena_escape_barrier_installed = false;
+static const char* g_arena_escape_uncovered = nullptr;
+#endif //ARENA_SCOPES
+
 void stomp_write_barrier_initialize(uint8_t* ephemeral_low, uint8_t* ephemeral_high
 #ifdef USE_REGIONS
                                    , gc_heap::region_info* map_region_to_generation_skewed
@@ -631,7 +638,18 @@ void stomp_write_barrier_initialize(uint8_t* ephemeral_low, uint8_t* ephemeral_h
     region_write_barrier_settings (&args, map_region_to_generation_skewed, region_shr);
 #endif //USE_REGIONS
 
+#ifdef ARENA_SCOPES
+    args.arena_escape_table = g_gc_arena_escape_table;
+    args.arena_poison_fault = gc_heap::arena_poison_enabled_p() ? &gc_heap::arena_poison_fault : nullptr;
+#endif //ARENA_SCOPES
+
     GCToEEInterface::StompWriteBarrier(&args);
+
+#ifdef ARENA_SCOPES
+    // Reported by the caller (gc_heap::init_gc_heap) once this returns.
+    g_arena_escape_barrier_installed = args.arena_escape_barrier_installed;
+    g_arena_escape_uncovered = args.arena_escape_uncovered;
+#endif //ARENA_SCOPES
 }
 
 class mark;
@@ -1376,6 +1394,45 @@ heap_segment* gc_heap::saved_loh_segment_no_gc = 0;
 #endif //MULTIPLE_HEAPS
 
 #ifndef MULTIPLE_HEAPS
+
+#ifdef ARENA_SCOPES
+bool         gc_heap::arena_enabled_p = false;
+size_t       gc_heap::arena_max_size = 0;
+size_t       gc_heap::arena_quantum = 0;
+bool         gc_heap::arena_verify_close_p = false;
+bool         gc_heap::arena_pace_at_close_p = false;
+size_t       gc_heap::arena_reset_gc_budget = 0;
+int64_t      gc_heap::arena_reset_bytes_since_gc = 0;
+bool         gc_heap::arena_reuse_p = false;
+bool         gc_heap::arena_trace_p = false;
+bool         gc_heap::arena_safe_p = false;
+bool         gc_heap::arena_safe_reset_covered_p = false;
+bool         gc_heap::arena_safe_check_p = false;
+bool         gc_heap::arena_safe_reset_p = false;
+Thread*      gc_heap::arena_verify_check_thread = nullptr;
+bool         gc_heap::arena_verify_miss_p = false;
+int64_t      gc_heap::arena_unlocked_alloc_bytes = 0;
+arena_state* gc_heap::arena_verify_target = nullptr;
+bool         gc_heap::arena_verify_count_p = false;
+bool         gc_heap::arena_verify_attrib_p = false;
+uint64_t     gc_heap::arena_verify_seq = 0;
+int          gc_heap::arena_verify_recorded = 0;
+int          gc_heap::arena_verify_found = 0;
+int32_t      gc_heap::arena_busy_count = 0;
+int64_t      gc_heap::arena_block_alloc_pending = 0;
+int64_t      gc_heap::arena_block_etw_running = 0;
+arena_state* gc_heap::arena_open_list = nullptr;
+int          gc_heap::arena_poison_mode = 0;
+arena_quarantine_entry* gc_heap::arena_quarantine = nullptr;
+size_t       gc_heap::arena_quarantine_capacity = 0;
+size_t       gc_heap::arena_quarantine_first = 0;
+size_t       gc_heap::arena_quarantine_count = 0;
+uint64_t     gc_heap::arena_poison_seq = 0;
+size_t       gc_heap::arena_quarantine_bytes = 0;
+uint8_t*     gc_heap::arena_poison_base = nullptr;
+int64_t      gc_heap::arena_counters[arena_cnt_count];
+bool         gc_heap::arena_left_in_place_p = false;
+#endif //ARENA_SCOPES
 
 BOOL        gc_heap::gen0_bricks_cleared = FALSE;
 
@@ -3628,6 +3685,12 @@ gc_heap::init_gc_heap (int h_number)
 
     if (heap_number == 0)
     {
+#ifdef ARENA_SCOPES
+        // Before the write barrier is initialized: the EE picks the barrier
+        // flavour from whether there is an escape table.
+        if (!arena_initialize_escape_table())
+            return 0;
+#endif //ARENA_SCOPES
         stomp_write_barrier_initialize(
 #if defined(USE_REGIONS)
             ephemeral_low, ephemeral_high,
@@ -3638,6 +3701,12 @@ gc_heap::init_gc_heap (int h_number)
             ephemeral_low, ephemeral_high
 #endif //MULTIPLE_HEAPS || USE_REGIONS
         );
+#ifdef ARENA_SCOPES
+        if (g_gc_arena_escape_table != nullptr)
+        {
+            arena_note_escape_barrier (g_arena_escape_barrier_installed, g_arena_escape_uncovered);
+        }
+#endif //ARENA_SCOPES
     }
 
 #ifdef MULTIPLE_HEAPS

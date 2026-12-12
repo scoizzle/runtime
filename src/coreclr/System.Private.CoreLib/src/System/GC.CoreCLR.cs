@@ -100,6 +100,86 @@ namespace System
         [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_EndNoGCRegion")]
         internal static safe partial int _EndNoGCRegion();
 
+        // Arena scope state of this thread as seen by managed code (see _InArenaScope):
+        // true from an enter that opened a reuse-mode scope to the next exit. Every
+        // enter and exit goes through the wrappers below, so the flag follows the GC's
+        // own state except that it stays true when a GC spills the open scope (such a
+        // scope folds at close anyway, so a caller that avoids its pools then only
+        // allocates more than it had to).
+        [ThreadStatic]
+        private static bool t_inArenaScope;
+
+        // 0: not known yet, 1: entered scopes are reuse-mode scopes, -1: they are not.
+        private static int s_arenaReuseMode;
+
+        /// <summary>
+        /// True when the calling thread has an open arena scope that the GC may reset
+        /// and reuse at close (reuse mode, GCArenaReuseAtClose), false outside a scope,
+        /// after an inert enter (nested, unsupported GC flavor) and when scopes fold
+        /// at every close. A thread-static read; pools of long-lived objects use it to
+        /// avoid caching scope objects (which would make the scope fold).
+        /// </summary>
+        internal static bool _InArenaScope() => t_inArenaScope;
+
+        [DynamicDependency(nameof(_InArenaScope))]
+        internal static bool _EnterArenaScope()
+        {
+            bool entered = _EnterArenaScopeCore();
+            if (entered)
+            {
+                OnArenaScopeEntered();
+            }
+            return entered;
+        }
+
+        // sizeHint: bytes the scope is expected to allocate; the GC reserves them at entry (0 = no hint).
+        [DynamicDependency(nameof(_InArenaScope))]
+        internal static bool _EnterArenaScopeSized(nuint sizeHint)
+        {
+            bool entered = _EnterArenaScopeSizedCore(sizeHint);
+            if (entered)
+            {
+                OnArenaScopeEntered();
+            }
+            return entered;
+        }
+
+        internal static void _ExitArenaScope()
+        {
+            _ExitArenaScopeCore();
+            t_inArenaScope = false;
+        }
+
+        private static void OnArenaScopeEntered()
+        {
+            int mode = s_arenaReuseMode;
+            if (mode == 0)
+            {
+                // GC_ARENA_REUSE_ENABLED (gcinterface.h): fixed for the life of the process.
+                mode = _GetArenaCounter(-4) != 0 ? 1 : -1;
+                s_arenaReuseMode = mode;
+            }
+            t_inArenaScope = mode > 0;
+        }
+
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_EnterArenaScope")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static safe partial bool _EnterArenaScopeCore();
+
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_EnterArenaScopeSized")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static safe partial bool _EnterArenaScopeSizedCore(nuint sizeHint);
+
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_ExitArenaScope")]
+        private static safe partial void _ExitArenaScopeCore();
+
+        [ErrorHandler(typeof(QCallExceptionStatusMarshaller), ErrorLocation.HiddenLastParameter)]
+        [LibraryImport(RuntimeHelpers.QCall, EntryPoint = "GCInterface_GetArenaCounter")]
+        internal static safe partial long _GetArenaCounter(int id);
+
         // keep in sync with GC_ALLOC_FLAGS in gcinterface.h
         internal enum GC_ALLOC_FLAGS
         {
