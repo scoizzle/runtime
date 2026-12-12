@@ -1334,6 +1334,30 @@ FCIMPLEND
 
 #endif // FEATURE_USE_ASM_GC_WRITE_BARRIERS
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+uint8_t* g_arena_escape_table = nullptr;
+
+void ArenaNoteSyncBlockEntry(Object* obj)
+{
+    STATIC_CONTRACT_NOTHROW;
+    STATIC_CONTRACT_GC_NOTRIGGER;
+
+    uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
+    BYTE* o = (BYTE*)obj;
+    if ((table == nullptr) || (o < g_lowest_address) || (o >= g_highest_address))
+    {
+        return;
+    }
+
+    volatile uint8_t* escapeByte = table + ((size_t)o >> g_region_shr);
+    uint8_t value = *escapeByte;
+    if (value == GC_ARENA_ESC_CLEAN)
+    {
+        *escapeByte = GC_ARENA_ESC_SYNCBLOCK;
+    }
+}
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
 // This function sets the card table with the granularity of 1 byte, to avoid ghost updates
 //    that could occur if multiple threads were trying to set different bits in the same card.
 
@@ -1360,7 +1384,15 @@ void ErectWriteBarrier(OBJECTREF *dst, OBJECTREF ref)
     }
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 
-    if ((BYTE*) OBJECTREFToObject(ref) >= g_ephemeral_low && (BYTE*) OBJECTREFToObject(ref) < g_ephemeral_high)
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    // Before the ephemeral check, which may cover arena regions and must not
+    // skip recording the escape.
+    bool arenaEscape = ArenaNoteStore(dst, OBJECTREFToObject(ref), GC_ARENA_ESC_STORE);
+#else
+    const bool arenaEscape = false;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+    if (arenaEscape ||
+        ((BYTE*) OBJECTREFToObject(ref) >= g_ephemeral_low && (BYTE*) OBJECTREFToObject(ref) < g_ephemeral_high))
     {
         // VolatileLoadWithoutBarrier() is used here to prevent fetch of g_card_table from being reordered
         // with g_lowest/highest_address check above. See comment in StompWriteBarrier.

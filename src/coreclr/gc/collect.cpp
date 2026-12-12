@@ -172,6 +172,9 @@ void gc_heap::gc1()
             GCScan::GcRuntimeStructuresValid (FALSE);
             plan_phase (n);
             GCScan::GcRuntimeStructuresValid (TRUE);
+#ifdef ARENA_SCOPES
+            arena_check_sparse_left ();
+#endif //ARENA_SCOPES
 
             check_gen0_bricks();
         }
@@ -806,6 +809,28 @@ void gc_heap::garbage_collect_pm_full_gc()
     assert (settings.condemned_generation == max_generation);
     assert (settings.reason == reason_pm_full_gc);
     assert (!settings.concurrent);
+#ifdef ARENA_SCOPES
+    // Every heap's GC thread runs this path (init.cpp, after garbage_collect),
+    // and the arena pass walks the process-wide list of arena states: it runs
+    // once, in a joined section, as it does in garbage_collect. Run by every
+    // heap thread at once, two threads returned the same cached region to the
+    // free list and folded the same scope twice (independent review of
+    // 488a315573c, H1; ArenaPmFullGc).
+#ifdef MULTIPLE_HEAPS
+    gc_t_join.join (this, gc_join_arena_pm_full_gc);
+    if (gc_t_join.joined())
+#endif //MULTIPLE_HEAPS
+    {
+        arena_reset_bytes_since_gc = 0;
+        if (arena_any_busy_p())
+        {
+            arena_on_gc_start();
+        }
+#ifdef MULTIPLE_HEAPS
+        gc_t_join.restart();
+#endif //MULTIPLE_HEAPS
+    }
+#endif //ARENA_SCOPES
     gc1();
 }
 
@@ -950,6 +975,18 @@ void gc_heap::garbage_collect (int n)
                 "condemned generation num: %d\n", settings.condemned_generation);
 
         record_gcs_during_no_gc();
+
+#ifdef ARENA_SCOPES
+        // The reset budget (arena_reset_gc_budget) counts from the start of
+        // the last GC, whatever started it.
+        arena_reset_bytes_since_gc = 0;
+        // Decide what happens to open arenas before anything looks at the
+        // region lists (heap verification, DiagGCStart walks, the GC proper).
+        if (arena_any_busy_p())
+        {
+            arena_on_gc_start();
+        }
+#endif //ARENA_SCOPES
 
         if (settings.condemned_generation > 1)
             settings.promotion = TRUE;
@@ -1610,6 +1647,14 @@ void gc_heap::do_post_gc()
 
     update_recorded_gen_data (last_gc_info);
     last_gc_info->heap_size = get_total_heap_size();
+#ifdef ARENA_SCOPES
+    // Open arenas are on no generation list. Reported only; get_total_heap_size
+    // itself also feeds tuning and stays generation-based. EE still suspended.
+    if (arena_any_busy_p())
+    {
+        last_gc_info->heap_size += arena_open_used_bytes();
+    }
+#endif //ARENA_SCOPES
     last_gc_info->fragmentation = get_total_fragmentation();
     if (settings.exit_memory_load != 0)
         last_gc_info->memory_load = settings.exit_memory_load;

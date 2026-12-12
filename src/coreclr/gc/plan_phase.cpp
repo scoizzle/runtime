@@ -8102,6 +8102,19 @@ BOOL gc_heap::decide_on_compacting (int condemned_gen_number,
     // The purpose of calling ensure_gap_allocation here is to make sure
     // that we actually are able to commit the memory to allocate generation
     // starts.
+#ifdef ARENA_SCOPES
+    // The rule of folding (see arena_fold): a region folded sparse since this
+    // heap's last GC is not swept in place. Only where the stock decision
+    // sweeps, so counter 79 counts the GCs this rule changed. No
+    // gc_heap_compact_reason of its own: that enum's size is part of the DAC
+    // contract (MAX_COMPACT_REASONS_COUNT).
+    if (!should_compact && arena_sparse_fold_p)
+    {
+        should_compact = TRUE;
+        arena_count (arena_cnt_sparse_fold_compactions, 1);
+    }
+#endif //ARENA_SCOPES
+
     if ((should_compact == FALSE) &&
         (ensure_gap_allocation (condemned_gen_number) == FALSE))
     {

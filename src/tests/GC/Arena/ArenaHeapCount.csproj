@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): Scopes while server GC's dynamic
+       adaptation (DATAS) changes the heap count (re-homing of arena state, counter 15).
+       The arena switches are process-wide runtime configuration, so the test sets them
+       here (server non-concurrent GC: scopes run under server GC with background GC off). -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options (duration, threads, phase length) for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+    <CLRTestExecutionArguments>--seconds 30</CLRTestExecutionArguments>
+    <!-- Timed, multi-threaded load test that needs server GC with DATAS -->
+    <GCStressIncompatible>true</GCStressIncompatible>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaHeapCount.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+    <!-- DATAS throughput-cost target: the test's high-load phases exceed it and its low-load
+         phases stay below it, so the heap count grows and shrinks (arena states re-homed) -->
+    <CLRTestEnvironmentVariable Include="DOTNET_GCDTargetTCP" Value="28" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaScopes" Value="1" />
+  </ItemGroup>
+</Project>

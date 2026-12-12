@@ -252,6 +252,10 @@ public:
 #endif // FEATURE_SVR_GC
     }
 
+    // Returns true if the loaded GC implements the arena scope interface
+    // (i.e. was built with at least the current minor interface version).
+    static bool IsArenaScopeSupported();
+
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 
     // Returns True if software write watch is currently enabled for the GC Heap,

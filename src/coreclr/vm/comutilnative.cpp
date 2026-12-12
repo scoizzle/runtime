@@ -13,6 +13,7 @@
 #include "excep.h"
 #include "vars.hpp"
 #include "comutilnative.h"
+#include "arenaclosecheck.h"
 #include "callhelpers.h"
 
 #include "utilcode.h"
@@ -709,6 +710,76 @@ extern "C" int QCALLTYPE GCInterface_EndNoGCRegion(QCallExceptionStatus* qcallEr
     BEGIN_QCALL;
 
     retVal = GCHeapUtilities::GetGCHeap()->EndNoGCRegion();
+
+    END_QCALL;
+
+    return retVal;
+}
+
+// The enters are never refused here: the GC decides whether a scope opens,
+// including the wrong-hint bound (a thread whose scopes mostly fold stops
+// opening them for a while, gc_heap::arena_note_close).
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    BOOL retVal = FALSE;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+    ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        retVal = GCHeapUtilities::GetGCHeap()->EnterArenaScope(&pEEAllocContext->m_GCAllocContext) ? TRUE : FALSE;
+    }
+    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+
+    END_QCALL;
+
+    return retVal;
+}
+
+extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+    ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        // Check this thread's roots and close (see arenaclosecheck.cpp).
+        gc_alloc_context* pGCAllocContext = &pEEAllocContext->m_GCAllocContext;
+        if (!ArenaCloseCheck::IsEnabled(pGCAllocContext) ||
+            !ArenaCloseCheck::CheckAndExit(pGCAllocContext))
+        {
+            GCHeapUtilities::GetGCHeap()->ExitArenaScope(pGCAllocContext);
+        }
+    }
+    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+
+    END_QCALL;
+}
+
+extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    INT64 retVal = 0;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+        retVal = GCHeapUtilities::GetGCHeap()->GetArenaCounter(&pEEAllocContext->m_GCAllocContext, id);
+    }
 
     END_QCALL;
 

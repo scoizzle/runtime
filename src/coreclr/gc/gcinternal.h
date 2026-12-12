@@ -227,7 +227,10 @@ enum gc_join_stage
     gc_join_merge_temp_fl = 39,
     gc_join_bridge_processing = 40,
     gc_join_bgc_retire_alloc_contexts = 41,
-    gc_join_max = 42
+    // Arena scope prototype: the arena pass at the start of a provisional-mode
+    // full GC (garbage_collect_pm_full_gc), run once.
+    gc_join_arena_pm_full_gc = 42,
+    gc_join_max = 43
 };
 
 enum gc_join_flavor

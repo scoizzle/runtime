@@ -153,6 +153,10 @@ extern DWORD g_dwHandles;
 extern "C" uint32_t* g_gc_card_table;
 extern "C" uint8_t* g_gc_lowest_address;
 extern "C" uint8_t* g_gc_highest_address;
+// Arena scope prototype (GCArenaScopes): the escape table, skewed like the
+// region to generation table, and the region shift. Null unless arena scopes are on.
+extern "C" uint8_t* g_gc_arena_escape_table;
+extern "C" uint8_t g_gc_arena_region_shr;
 extern "C" GCHeapType g_gc_heap_type;
 extern "C" uint32_t g_max_generation;
 extern "C" MethodTable* g_gc_pFreeObjectMethodTable;
@@ -221,13 +225,27 @@ void record_global_mechanism (int mech_index);
 struct alloc_context : gc_alloc_context
 {
 #ifdef FEATURE_SVR_GC
+    // Arena scopes (gcpriv.h, arena_state::alloc_heap): while a context has
+    // arena state, gc_reserved_1 is the state's address with bit 0 set, and
+    // the alloc heap is the first field of that state.
     inline SVR::GCHeap* get_alloc_heap()
     {
-        return static_cast<SVR::GCHeap*>(gc_reserved_1);
+        uintptr_t reserved = (uintptr_t)gc_reserved_1;
+        if ((reserved & 1) != 0)
+        {
+            return *reinterpret_cast<SVR::GCHeap**>(reserved - 1);
+        }
+        return reinterpret_cast<SVR::GCHeap*>(reserved);
     }
 
     inline void set_alloc_heap(SVR::GCHeap* heap)
     {
+        uintptr_t reserved = (uintptr_t)gc_reserved_1;
+        if ((reserved & 1) != 0)
+        {
+            *reinterpret_cast<SVR::GCHeap**>(reserved - 1) = heap;
+            return;
+        }
         gc_reserved_1 = heap;
     }
 

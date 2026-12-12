@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): scopes whose folded regions stay pinned until the free regions run out,
+       under server GC and workstation GC, with and without the oracle. The test
+       runs its own child processes with the GC mode, the hard limit and the arena switches each needs (server
+       and workstation non-concurrent GC, GCArenaScopes on, the oracle on or off), so the parent sets none of them. -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options (fill and after scopes, GC mode) for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+    <CLRTestExecutionArguments>--fill 2500 --after 3000</CLRTestExecutionArguments>
+    <!-- Counts the GCs scopes start after the free regions run out, in child processes -->
+    <GCStressIncompatible>true</GCStressIncompatible>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaFoldPinned.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): scopes that fold continuously on many threads,
+       under server GC and workstation GC, against the same workload with scopes off. The test
+       runs its own child processes with the GC mode and the arena switches each needs (server
+       and workstation non-concurrent GC, GCArenaScopes on or off), so the parent sets none of them. -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options (time cap, threads, iterations) for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+    <CLRTestExecutionArguments>--seconds 20</CLRTestExecutionArguments>
+    <!-- Timed, multi-threaded load test that compares GC counts across child processes -->
+    <GCStressIncompatible>true</GCStressIncompatible>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaFoldPressure.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+  </ItemGroup>
+</Project>
