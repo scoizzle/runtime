@@ -1,5 +1,7 @@
 # Arena scopes prototype: tests, benchmarks and evidence
 
+> **Newer version:** the reduced serial version of this work, which this branch's design is being cut down to, is published on branch [`arena-scopes-min`](https://github.com/scoizzle/runtime/tree/arena-scopes-min), one commit per phase. This branch is kept as the record of the earlier, larger prototype (including the async flows that were later dropped).
+
 This folder belongs to an experimental, off-by-default GC feature. Start with the design document,
 `docs/design/features/arena-scopes.md`.
 
