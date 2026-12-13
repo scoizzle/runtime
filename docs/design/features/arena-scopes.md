@@ -4,8 +4,9 @@
 to support a design discussion with the runtime team, not as a change that is ready to merge.
 
 **Where the code is:** fork `github.com/scoizzle/runtime`, branch `arena-scopes-min`, on upstream base
-`6d574553e55`. Phase 1 is commit `a942be7812e`, phase 2 is `d87eb5c7d37`. This document describes
-phase 2.
+`6d574553e55`. Phase 1 is commit `a942be7812e`, phase 2 is `d87eb5c7d37`. The commits after it are
+a cleanup of phase 2 (notes (v)) and documentation. This document describes phase 2 with that
+cleanup.
 
 **Where the numbers come from:** every performance number is from the final measurement campaign of
 12 December 2026 (runtime build `8877dae3d02`, whose product code is identical to the published
@@ -88,13 +89,59 @@ namespace System.Runtime
 `Open()` returns an inactive value when the runtime cannot open a scope (the switch is off, the
 platform is not supported, a scope is already open on the thread, a background GC is in progress, or
 the thread's scopes are paused by the wrong-hint rule). Disposing an inactive value does nothing.
-There is no size hint. A public API and its name are open questions; the proposal is this shape made
-public.
+There is no size hint and no way to ask whether a scope reset. There is no reference assembly entry.
+A public API and its name are open questions; the proposal is this shape made public.
+
+### Usage
+
+A scope goes around synchronous, allocation-heavy work of request size, after any `await`:
+
+```csharp
+app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
+{
+    Order order = await store.LoadAsync(id);             // I/O first, outside the scope
+    byte[] buffer = ArrayPool<byte>.Shared.Rent(4096);   // rented outside the scope
+    int length;
+    using (ArenaScope.Open())
+    {
+        length = Render(order, buffer);                  // only bytes leave the scope
+    }
+    await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, length));
+    ArrayPool<byte>.Shared.Return(buffer);
+});
+```
+
+In a batch loop, one scope per batch and not per item:
+
+```csharp
+foreach (string[] batch in File.ReadLines(path).Chunk(1_000))
+{
+    using (ArenaScope.Open())
+    {
+        foreach (string line in batch)
+            total += Parse(line).Amount;                 // only values leave the scope
+    }
+}
+```
+
+Two shapes do not pay:
+
+```csharp
+// The work is smaller than the scope's fixed cost, and `key` is still referenced, so it folds.
+using (ArenaScope.Open()) { key = id.ToString(); }
+
+// A scope around an await. It spills at the suspension; nothing resets.
+using (ArenaScope.Open())
+{
+    Order order = await store.LoadAsync(id);
+    return Render(order);
+}
+```
 
 ### The switch
 
 `DOTNET_GCArenaScopes=1` enables the prototype (`GCArenaScopes` in `gc/gcconfig.h`). It is the only
-product switch. A scope does not open when:
+product switch, and it has no `runtimeconfig.json` name yet. A scope does not open when:
 
 - the platform is not Linux x64 with regions (the escape table, the barrier flavour and the close
   check are compiled only for `TARGET_AMD64 && TARGET_UNIX`);
@@ -102,6 +149,8 @@ product switch. A scope does not open when:
   see them;
 - `DOTNET_UseGCWriteBarrierCopy=0`: some store paths would record no escape. The runtime prints
   `ARENA SCOPES OFF: <path> does not record arena escapes; no scope opens` (notes (a));
+- the escape table could not be allocated at startup: the runtime prints one `ARENA SCOPES OFF`
+  line and starts as with the switch off (notes (v));
 - a background GC is in progress (below).
 
 Three Checked-only settings are test tools, not product switches: `GCArenaVerifyClose` (an oracle that
@@ -581,7 +630,7 @@ branch against 3.9 ns on stock.
 
 ### Tests
 
-The tests are ordinary tests of the repository's `GC` tree, in `src/tests/GC/Arena` (40 test
+The tests are ordinary tests of the repository's `GC` tree, in `src/tests/GC/Arena` (41 test
 projects). The [README](../../../src/tests/GC/Arena/README.md) lists what each proves. Most rules in
 this document have a test that was shown to fail on a build without the rule; where that was done,
 the notes section of the rule records it.
@@ -619,9 +668,29 @@ builds:
   (notes (s)). `JIT` tree: 3,907 tests, 3,751 pass, the same set as the baseline, with scopes off and
   on.
 
-So the campaign is green as the sum of the full run and the re-run of two corrected tests; no single
-run of all rows has been green since those corrections. The campaign was trimmed afterwards to 441
-rows by removing rows that repeated others (notes (t)); the trimmed campaign has not been run in full.
+So that campaign is green as the sum of the full run and the re-run of two corrected tests. It was
+trimmed afterwards by removing rows that repeated others (notes (t)).
+
+**After the cleanup** (13 December 2026, notes (v)): the trimmed campaign, with the rows of one new
+project, ran in full on the cleanup branch at `5e03bd2b3c1`: 452 rows, 448 pass, 4 not applicable
+(full-GC notification with background GC on), none fail. Test trees: `GC` tree, 153 tests, all pass
+under workstation GC and 152 under server GC (the same known stock failure), with no regression in
+any of the six configurations; `JIT` tree, 3,907 tests, 3,751 pass, no regression. Two code commits
+came after that run (one reverts a removal, one adds a version test) and were not run through a full
+campaign; a focused run on the final cleanup commit `57612b33a23` passed 187 of 187 rows.
+
+### Compatibility and reviewable surface
+
+- **No breaking change is known.** The type is new and the feature is off by default.
+- **Size.** 47 product files change under `src/coreclr` and `src/libraries`.
+- **Version skew with a standalone GC.** The GC interface's minor version goes from 10 to 14. The EE
+  tests it before it calls an arena method or touches the arena fields of the write-barrier
+  parameters, so a standalone GC built before the arena interface runs with scopes off and the
+  stock barrier. No test covers this: it needs an older GC library loaded under this EE
+  (notes (v)).
+- **Poison mode** (`GCArenaPoisonReset`, Checked and Debug builds only) adds a hook in the PAL's
+  SIGSEGV handler and a field in the write-barrier parameters. It is kept by decision, as a detector
+  for use after reset.
 
 ### Reviews
 
@@ -686,7 +755,8 @@ all fixed.
   nothing is reported upstream (notes (t)).
 - **GC stress.** The three stress rounds assert safety only. The repository's long GC stress runs
   have not been done.
-- **The acceptance campaign** is green only as described above.
+- **The acceptance campaign.** The last two code commits of the cleanup have had a focused run,
+  not a full campaign.
 - **Unexplained variation.** The number of scopes that collections catch open in one server test
   varied by a factor of 2.5 between runs of the same build (418, 615 and 1,062; notes (g)).
 - **Platforms.** Linux x64 only. ARM64 would need a barrier flavour with escape recording and the
@@ -708,6 +778,32 @@ all fixed.
   benchmark medians repeated across sessions: the four scoped request rows at 256 in flight, run
   again in a second session, were within 1.1 % of the first. The headline benchmark will be repeated
   on sound hardware.
+
+## Alternatives considered
+
+- **A larger gen0 budget.** This is the "stock, matched" configuration in the measurements: stock
+  tuned to the scoped run's peak memory.
+- **Object pooling.** It needs code changes per type, has a manual lifetime that the runtime does not
+  check, and does not cover allocations inside libraries. It was not measured here.
+- **A region per request without escape tracking.** The prototype had such an unchecked mode and
+  removed it (notes (c)): a missed escape there is a use after free.
+- **Carrying a scope across `await`**, and **scopes that keep working during a background GC**:
+  future work, below.
+
+## Questions for the runtime team
+
+1. Would the GC take a reset-or-fold hint of this kind in principle?
+2. Is folding every open scope at every collection acceptable as the permanent rule? It keeps the
+   collector stock and gives up resets for scopes that span a collection.
+3. With the switch on, code that opens no scope still pays the escape test in the write barrier.
+   Is a flavour installed by a switch acceptable, or must it be armed on demand?
+4. The close check walks the closing thread's stack with the GC's callback outside a collection. Can
+   the VM keep that contract?
+5. Across `await` the prototype folds. Is carrying a scope across a suspension wanted?
+6. API: name, namespace, a size hint, a way to observe "reset or folded"?
+7. Scopes stand aside during a background GC. Keeping them working would change background GC
+   marking (a combined barrier; the concurrent mark skips scope regions). Is that acceptable?
+8. Which other platforms and configurations would be required first?
 
 ## Future work
 
