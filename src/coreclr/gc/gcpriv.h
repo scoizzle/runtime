@@ -1835,7 +1835,7 @@ enum arena_counter_id
     arena_cnt_regions_acquired = 5,
     arena_cnt_regions_folded_exit = 6,
     // Regions folded at a spill (no free region was left, or a no-GC region).
-    arena_cnt_regions_folded_cap = 7,
+    arena_cnt_regions_folded_spill = 7,
     arena_cnt_regions_folded_gc = 8,
     // 9 and 10 were the ephemeral GCs that left arenas in place and the bytes
     // they walked (removed: every GC folds every open scope).
@@ -2956,7 +2956,7 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_bgc_fatal (const char* what);
     PER_HEAP_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
     // Escape tracking (see arena_state).
-    PER_HEAP_ISOLATED_METHOD bool arena_initialize_escape_table ();
+    PER_HEAP_ISOLATED_METHOD void arena_initialize_escape_table ();
     PER_HEAP_ISOLATED_METHOD void arena_note_escape_barrier (bool installed_p, const char* uncovered);
     PER_HEAP_ISOLATED_METHOD void arena_set_escape_byte (heap_segment* region, uint8_t value);
     PER_HEAP_ISOLATED_METHOD uint8_t arena_escape_byte (heap_segment* region);
@@ -3019,21 +3019,16 @@ private:
 #endif //ARENA_CHECKER
 
     // GCArenaScopes: the feature is on (background GC is off, the GC's arena
-    // hooks run). Scopes open only when arena_safe_p is also true.
+    // hooks run). Scopes open only when arena_safe_p is also true. False as
+    // well when the escape table could not be allocated at GC initialization
+    // (arena_initialize_escape_table).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_enabled_p;
     // Fixed rule: an arena hands a context at least 32 KB (or the normal
     // allocation quantum when that is larger), because every trip through the
-    // allocation slow path takes a lock (see arena_try_allocate).
+    // allocation slow path takes a lock (see arena_try_allocate). An arena
+    // region's pages are also committed at least one quantum at a time, except
+    // the first quantum of a region, which commits only itself.
     static constexpr size_t arena_quantum = 0x8000;
-    // An arena region's pages are committed one quantum at a time (lane C's
-    // item 5 had committed them 128 KB at a time; withdrawn, see
-    // arena_try_allocate). Principle of item 5: in chunks of at least
-    // this many bytes (or what is left of the region), not one 32 KB quantum
-    // at a time: each commit is a global-lock mprotect and up to eight first
-    // touch faults under more_space_lock_soh (audit finding 3). The first
-    // quantum of a region still commits only itself, so a scope that
-    // allocates little keeps the first-quantum rule of folding (f).
-    static constexpr size_t arena_commit_chunk = arena_quantum;
 #ifdef ARENA_CHECKER
     // GCArenaVerifyClose: check each close decided to reset for references into the scope.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_verify_close_p;

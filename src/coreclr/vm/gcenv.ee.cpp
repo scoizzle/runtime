@@ -1210,7 +1210,12 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
         // Arena scope prototype (GCArenaScopes): before the barrier is
         // chosen, which picks the escape-recording flavour when this is set.
         // The escape table is indexed with the region shift.
-        if (g_region_shr != 0)
+        // The arena fields are at the end of WriteBarrierParameters and a GC
+        // built before the arena interface has a structure that ends before
+        // them, so they are read and written only when the GC has that
+        // interface (as for its methods, GCHeapUtilities::IsArenaScopeSupported).
+        // On an older GC no table is set and the stock barrier is installed.
+        if ((g_region_shr != 0) && GCHeapUtilities::IsArenaScopeSupported())
         {
             g_arena_escape_table = args->arena_escape_table;
         }
@@ -1226,13 +1231,13 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
 #if defined(TARGET_UNIX) && defined(_DEBUG)
         // Arena poison mode (GCArenaPoisonReset): the PAL's SIGSEGV handler
         // asks the GC whether a fault hit memory of a reset scope.
-        if (args->arena_poison_fault != nullptr)
+        if (GCHeapUtilities::IsArenaScopeSupported() && (args->arena_poison_fault != nullptr))
         {
             g_arena_poison_fault_hook = args->arena_poison_fault;
         }
 #endif // TARGET_UNIX && _DEBUG
 
-        if (args->arena_escape_table != nullptr)
+        if (GCHeapUtilities::IsArenaScopeSupported() && (args->arena_escape_table != nullptr))
         {
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
             args->arena_escape_barrier_installed = IsArenaEscapeBarrierInstalled(&args->arena_escape_uncovered);

@@ -327,8 +327,10 @@ int WriteBarrierManager::ChangeWriteBarrierTo(WriteBarrierType newWriteBarrier, 
     // suspended here (suspended above when the caller had not). The GC checks
     // it fatally on every successful enter and at both ends of a background
     // GC. Barriers installed before the GC heap is published are never the
-    // arena flavour.
-    if (GCHeapUtilities::IsGCHeapInitialized())
+    // arena flavour. A standalone GC built before the arena interface has no
+    // such method (its interface ends earlier), so it is never called on one,
+    // as for every other arena entry point (vm/comutilnative.cpp).
+    if (GCHeapUtilities::IsGCHeapInitialized() && GCHeapUtilities::IsArenaScopeSupported())
     {
         GCHeapUtilities::GetGCHeap()->ArenaNoteBarrierFlavour(
             m_currentWriteBarrier == WRITE_BARRIER_ARENA_REGIONS64);
@@ -732,17 +734,18 @@ int WriteBarrierManager::SwitchToWriteWatchBarrier(bool isRuntimeSuspended)
             // background GC's mark. Use the stock write-watch region barrier
             // for the background GC; SwitchToNonWriteWatchBarrier puts the
             // arena flavour back at its final mark, before the gate clears.
-            //
+#ifdef _DEBUG
             // Test hook 3 (GCArenaBgcTest, Checked builds only): leave the
             // arena flavour installed. The GC's check after EnableForGCHeap
             // must stop the process ('arena write barrier still installed at
             // a background GC start').
-            if (GCHeapUtilities::IsGCHeapInitialized() &&
+            if (GCHeapUtilities::IsGCHeapInitialized() && GCHeapUtilities::IsArenaScopeSupported() &&
                 (GCHeapUtilities::GetGCHeap()->GetArenaCounter(
                     nullptr, GC_ARENA_BGC_TEST_HOOK) == 3))
             {
                 return SWB_PASS;
             }
+#endif // _DEBUG
             newWriteBarrierType = WRITE_BARRIER_WRITE_WATCH_BIT_REGIONS64;
             break;
 #endif // FEATURE_ARENA_ESCAPE_BARRIER

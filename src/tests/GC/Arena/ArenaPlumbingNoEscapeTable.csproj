@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): when the GC cannot allocate the escape table at its start, scopes are
+       off (every enter inert, as with GCArenaScopes=0) and the process starts and runs normally. The allocation is
+       failed by a test hook that only a Checked runtime has (DOTNET_GCArenaTestFailEscapeTable=1); a Release runtime
+       ignores it, opens scopes, and the test checks that instead. -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options (sub-test selection, deliberate violations) for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaPlumbing.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaScopes" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaTestFailEscapeTable" Value="1" />
+  </ItemGroup>
+</Project>

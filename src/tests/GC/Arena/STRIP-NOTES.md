@@ -555,6 +555,73 @@ Every row is one exclusive lock call. Both campaigns: Release and Checked, works
 
 **`acceptance.sh --jobs N`** (the machine rule of 12 Dec): rows that only say pass or fail run N at once under the shared lock; the rows whose verdict depends on collection timing run alone; a shared row that fails runs once more alone and both rows stay in the table.
 
+## (v) The cleanup list (owner-approved), 13 Dec 2026
+
+Branch `t3/arena-cleanup` on `t3/arena-min` (`77c1a7ff503`), one commit per item. Code as of `57612b33a23`: Release and Checked builds green, both `libcoreclr.so` stamped `@Commit: 57612b33a23...`. The campaign ran on `5e03bd2b3c1`, two code commits earlier (see the end). Rows named below are `verify/acceptance.sh` rows.
+
+**Defects.**
+- **D1, a standalone GC built before the arena interface** (`ac5704ad9c4`). `ChangeWriteBarrierTo` called `IGCHeap::ArenaNoteBarrierFlavour` on every barrier change without the version test (`GCHeapUtilities::IsArenaScopeSupported`) that every other arena entry point makes; so did the hook-3 lookup in `SwitchToWriteWatchBarrier` (`GetArenaCounter`). Both make the test now. No red test: it needs a `libclrgc.so` built from a tree without the arena interface, loaded under this EE.
+  - **The same skew in the other direction, found here and fixed (manager, 13 Dec; `57612b33a23`).** `GCToEEInterface::StompWriteBarrier` (`vm/gcenv.ee.cpp`, `WriteBarrierOp::Initialize`) read `args->arena_escape_table` and `args->arena_poison_fault` and wrote `args->arena_escape_barrier_installed` and `arena_escape_uncovered`. An older GC's `WriteBarrierParameters` ends before those fields: the reads were of whatever follows it on the GC's stack (a non-null word installed the arena barrier over a wild table), and the writes landed outside the GC's structure. The three places make the version test first; on an older GC no table is set and the stock barrier is installed. No red test, for the same reason.
+- **D2, the escape table cannot be allocated** (`d121fd6b812`). `init_gc_heap` returned 0 and the process did not start. Owner's decision: scopes are off instead. `arena_initialize_escape_table` clears `arena_enabled_p` (and the oracle's and poison mode's switches, which depend on it), prints one `ARENA SCOPES OFF` line and the GC starts as with `GCArenaScopes=0`; `arena_safe_p` stays false and every enter is inert.
+  - Hook, Checked and Debug builds only: `DOTNET_GCArenaTestFailEscapeTable=1` fails that allocation. `ArenaPlumbingNoEscapeTable` runs `ArenaPlumbing` with it (on a Release runtime the hook does not exist and the project is one more scopes-on run).
+  - Red, Checked build with the hook and without the fix: "GC heap initialization failed with error 0x8007000E", exit 255, 2 runs of 2; the same build without the hook exits 100.
+  - Green: `ARENA SCOPES OFF: the escape table (18691 bytes) could not be allocated; no scope opens`, `PASS active=False ... noEscapeTable=True`, exit 100, under workstation and server GC, background GC off and on, and with the oracle and poison mode asked for (5 runs of 5); the project's 8 Checked rows pass.
+- **D3, the stock fix in `collect.cpp`** (a background GC that does not start gives back the `last_bgc_info` slot it claimed) is its own commit, `c3a1a05863d`: one file, 14 lines, no arena code. Nothing changed here.
+
+**Removed, no behaviour change.**
+- `gc/init.cpp`: the local `use_concurrent_gc_p`; the line is the stock one again (`a748c0b0f75`).
+- `gc/interface.cpp`: `s_arenaInertEnters`, which existed only in a GC built without regions (`f7aae49e927`). The stubs stay. There counter 3 now reads 0 like every other counter; no row runs that GC.
+- `vm/writebarriermanager.cpp`: the hook-3 lookup at a background GC's start is under `_DEBUG` (`d2ea2b71722`). `ArenaBgcHooks`, Checked: "hook 3 ...: exit 134, caught: ARENA BGC FATAL: arena write barrier still installed at a background GC start".
+- `gc/allocation.cpp`: the two `dprintf (2, ...)` lines of `arena_pace_gen0` and `arena_pace_reset_budget` (`31386d30ad8`).
+- `vm/syncblk.cpp`: the escape-table test before `ArenaNoteSyncBlockEntry`, which makes the same test (`5cbd904a3ef`). (b) 7 is as written again: with the feature off a new sync table entry pays a call, a load and a branch.
+- `gc/allocation.cpp`: `locked_p` in `arena_exit` is declared only under server GC, where it is read; `GCArenaBgcTest` takes only 1, 2, 3, 4, 6 and 9, the hooks some code tests (`006149ff117`).
+- `gc/gcpriv.h`: `arena_commit_chunk`, an alias of `arena_quantum` since item 5 was withdrawn ((t)); `arena_try_allocate` names `arena_quantum` (`34906fdc67c`).
+
+**Removed after its test, measured, and put back.**
+- **The four-word unroll of the close check's stack scan** (`ScanStack`, `vm/arenaclosecheck.cpp`) stays (manager, 13 Dec). It was removed as listed (`5e03bd2b3c1`: `RunCheck` called `ScanWords`, one plain loop; `ArenaCloseCheck`, Checked, 8 rows of 8) and the removal was reverted (`e9d940f6387`), with one comment line above the loop that carries the figure.
+  - **The plain loop costs 37 to 45 % of a small scope's closes.** The list's test says pass or fail only. A scratch loop (not committed): a scope that allocates 1 KB and resets, closed with the stack some frames deep, each frame holding 256 bytes of locals; Release, workstation GC, one thread, 2 s a depth, 5 rounds interleaved under the exclusive lock on an otherwise idle machine; the two runtimes are `5e03bd2b3c1` and the same commit with the unroll put back. K closes a second, median (range):
+
+| Frames below the scope | with the unroll | plain loop (`5e03bd2b3c1`) | |
+|---|---|---|---|
+| 0 | 2,299 (2,042 to 2,594) | 1,443 (1,312 to 1,656) | -37 % |
+| 64 | 890 (842 to 919) | 507 (496 to 539) | -43 % |
+| 512 | 170 (167 to 171) | 93 (92 to 94) | -45 % |
+| 2,048 | 44.2 (43.7 to 44.5) | 24.5 (24.3 to 24.5) | -45 % |
+
+  - Every scope reset in every run (no fold, no inert enter). Per close the plain loop is 0.26 microseconds more with nothing below the scope, 0.85 at 64 frames, 4.9 at 512. The scan is most of a check that finds nothing, as the loop's comment says. `ArenaCloseCheck` passes either way, so no test here would have caught the loss.
+
+**Kept: the test fails without it.**
+- **The brick clear in `arena_get_new_region`.** Without it, Checked: 18 of 28 rows abort with `brick_table[b] != 0` (`check_gen0_bricks`, `card_table.cpp`): `ArenaStores` 8 of 8, `ArenaReuse` 5 of 8, `ArenaCloseCheck` 3 of 8, `ArenaFoldPressure` 2 of 2. A region comes off the free list with its bricks at 0 (`clear_region_info`); a fold puts it into gen0 as it is; the stock GC requires every gen0 brick to be set once `gen0_bricks_cleared` is, checks it at every blocking GC, and in a Release build breaks into the debugger there. The comment now says so (`22da6a56756`).
+- **The large-object retry exemption under the oracle** (`allocate_more_space`, `ARENA_CHECKER && MULTIPLE_HEAPS`). Without it (and with the brick clear back), `ArenaFoldPressure` Checked, 2 rows of 2: "svr alt scopes-on-oracle: ... allocation threw OutOfMemoryException" and the same for `svr-nodatas`, 4 server oracle children of 4. `ArenaFoldPinned` passes without it, 2 rows of 2. Code unchanged, no commit.
+
+**Not done: the list's premise does not hold.**
+- **`ArenaScope.IsActive`** is not without callers. Three tests call it by reflection (`get_IsActive`): `ArenaAbandonedScope.cs:52`, `ArenaOwnership.cs:105`, `ArenaPlumbing.cs:110`, 28 calls. No product code calls it. It stays (manager, 13 Dec).
+- **`HasInterpreterFrame` replaced by "scopes off when `FEATURE_INTERPRETER` is compiled in".** `FEATURE_INTERPRETER` is compiled into every Debug and Checked build on x64 (`clrfeatures.cmake:107-117`), so that rule would switch scopes off on every Checked runtime, and with them the oracle, poison mode, the hooks and every Checked row (`docs/safety-case-3.md` says the same of the GC's `gcConservative` flag). **Decided (manager, 13 Dec): `HasInterpreterFrame` stays as it is**, the safety path of the builds that have the interpreter compiled in.
+  - **Open: no test on this branch runs the interpreter with scopes on.** The fold at a close with an interpreter frame on the thread is exercised by nothing here; its test record (`docs/safety-case-3.md`, `redteam3/RtInterp.cs`) is from a runtime and a test that are not on this branch.
+  - Not tried, if a startup rule is wanted later: off when the interpreter is enabled for the process (`g_pConfig->EnableInterpreter()`, set by `DOTNET_Interpreter` or `DOTNET_InterpMode`; it gates loading the interpreter, `vm/jitinterface.cpp`), next to the `gcConservative` rule in `GetBooleanConfigValue`. It changes behaviour: today only a close with an interpreter frame on its thread folds.
+
+**Kept by decision:** poison mode (`GCArenaPoisonReset`).
+
+**Comments.**
+- `gcconfig.h`, `GCArenaTestGCsBeforeEnterLock`: cited `ArenaBarrierCases`, not on this branch; its one user is `ArenaBgc` hook 2, with -1. No test sets a positive value (`32a26672a20`).
+- Counter 7 is `arena_cnt_regions_folded_spill` (was `..._cap`); the id stays (`e02400198be`).
+- `arena_thread_detach`: cited "F4 in `docs/repo-suites-results.md`"; states the risk instead (`a687c5fcaa8`).
+- `arena_open_used_bytes`: names the lock of each GC, as `GCHeap::GetTotalBytesInUse` does (`57698d12637`).
+- `gcinterface.h`: one line on the minor version, 10 to 14: four prototype stages, one bump each (`1c71e16e1d3`, `2ea0170124c`, and the merges `61cab5d2604` and `e73492b4590`) (`7760ac1fea9`).
+- `docs/safety-case-3.md`: counter 71 was removed (`d74b5ea803e`).
+- Seen, not on the list, left: `gcpriv.h:1818` cites `bgc-stage2a-design.md`, not on this branch; `docs/safety-case-3.md:150` describes a test run that read counter 71.
+
+**The campaign on `5e03bd2b3c1`: 448 PASS, 0 FAIL, 4 N/A of 452** (`acceptance.sh --jobs 4`, 1 h 44 min).
+- 452 rows, 12 of them `ArenaPlumbingNoEscapeTable`'s, new here (440 without them). The 4 N/A are the full-GC notification rows with background GC on ((s)). No shared row needed its second run; the GC-stress rounds, 9 of 9.
+- GC tree, 153 tests, 112 of them in the baseline: 153 pass under workstation GC with scopes off, on, and on with background GC; under server GC 152 pass in each of the three, the other being the known stock failure (`GetConfigurationVariables`); 0 regressions in all six. JIT tree: 3,907 tests, 3,751 pass, 0 regressions, scopes off and on.
+- The roots and the test tree were built in this worktree. The two baselines are the files recorded on upstream `6d574553e55` (Checked) on 13 Dec, copied, not recorded again.
+- The rows named under each item above were run before it, on Checked builds of the work in progress.
+- It ran with the plain scan loop and before the `StompWriteBarrier` test: the two code commits after it (`e9d940f6387`, `57612b33a23`) were not run through a full campaign.
+
+**The focused run on `57612b33a23`: 187 PASS, 0 FAIL of 187** (`acceptance.sh --no-trees --only ... --jobs 4`, 12 min): 159 test rows and the 28 compile rows.
+- Release and Checked, workstation and server GC, background GC off and on, Checked again with `DOTNET_HeapVerify=1`: `ArenaBgc`, `ArenaBgcHooks`, `ArenaBgcServer`, `ArenaStores` and the 12 catalogue rows, `ArenaEscape`, `ArenaBarrierCopyOn`, `ArenaBarrierCopyOff`, `ArenaCloseCheck`, `ArenaRouting`, and the five `ArenaPlumbing` projects (`ArenaPlumbingNoEscapeTable` among them). No shared row needed its second run. `ArenaBgcHooks`, Checked: hook 3 caught as before.
+- The unroll is in that Release build: one run of the scratch loop on it, 821 K closes a second at 64 frames and 143 K at 512 (the plain loop gave 507 and 93).
+
 ## (h) Regions kept committed for scopes (server GC)
 
 **Rule** (`compute_basic_region_budgets`, `arena_get_new_region`): each heap counts the basic regions its scopes took since the last GC. At each GC its demand becomes the larger of that count and half the previous demand, and the demand is added to the heap's basic free-region budget, so the GC keeps that many free regions committed instead of decommitting them.

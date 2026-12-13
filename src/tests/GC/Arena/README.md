@@ -77,7 +77,7 @@ child processes in both GC modes.
 
 | Project | What it proves |
 |---|---|
-| `ArenaPlumbing`, `ArenaPlumbingScopesOn` | The entry points and counters: enter and exit, nested enters, a scope with no allocation, and inertness with the switch off. `ArenaPlumbingConservative` proves inertness under conservative scanning; `ArenaPlumbingNoBarrierCopy` with the barrier copy off. |
+| `ArenaPlumbing`, `ArenaPlumbingScopesOn` | The entry points and counters: enter and exit, nested enters, a scope with no allocation, and inertness with the switch off. `ArenaPlumbingConservative` proves inertness under conservative scanning; `ArenaPlumbingNoBarrierCopy` with the barrier copy off; `ArenaPlumbingNoEscapeTable` when the GC could not allocate the escape table at its start (a Checked runtime's test hook; the process must start and run with scopes off). |
 | `ArenaBarrierCopyOff`, `ArenaBarrierCopyOn` | Scope entry requires complete escape recording. With `DOTNET_UseGCWriteBarrierCopy=0` no scope opens and nothing stored before the first collection is lost; with the copy on every scope opens and nothing is lost. |
 | `ArenaReuse` | Reset at close: a clean scope's region is emptied and taken by the next scope with no collection, and objects read back correctly afterwards. Deliberate escapes must fold. Exercises poison mode and the oracle. |
 | `ArenaEscape` | Escape tracking: a reference stored outside its region through the write barrier, a handle of any kind, or a sync block entry folds the scope. Escaped objects stay intact. |

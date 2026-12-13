@@ -2864,10 +2864,6 @@ int GCHeap::RefreshMemoryLimit()
 // or server GC) the GC owns per-thread arena state reachable from
 // gc_reserved_1; see arena_state in gcpriv.h. Every other flavor keeps scopes
 // inert.
-#ifndef ARENA_SCOPES
-static int64_t volatile s_arenaInertEnters = 0;
-#endif //!ARENA_SCOPES
-
 bool GCHeap::EnterArenaScope(gc_alloc_context* acontext)
 {
 #ifdef ARENA_SCOPES
@@ -2876,7 +2872,6 @@ bool GCHeap::EnterArenaScope(gc_alloc_context* acontext)
     // Segments have no regions to route into, so arena scopes are always
     // inert here.
     (void)acontext;
-    Interlocked::ExchangeAdd64(&s_arenaInertEnters, (int64_t)1);
     return false;
 #endif //ARENA_SCOPES
 }
@@ -2896,7 +2891,8 @@ int64_t GCHeap::GetArenaCounter(gc_alloc_context* acontext, int id)
     return gc_heap::arena_get_counter (acontext, id);
 #else
     (void)acontext;
-    return (id == 3) ? Interlocked::ExchangeAdd64(&s_arenaInertEnters, (int64_t)0) : 0;
+    (void)id;
+    return 0;
 #endif //ARENA_SCOPES
 }
 

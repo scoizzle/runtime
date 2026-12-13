@@ -106,7 +106,7 @@ Branch `t3/arena-conservative`, based on `364d1c21604` (`t3/arena-integration-2`
 - **Interpreter frame on the closing thread: the close folds.** `HasInterpreterFrame` (`vm/arenaclosecheck.cpp:952-970`) is tested at every explicit close, before the scan (`1007-1012`).
   - It returns false at once on a thread with no `InterpThreadContext`. Otherwise it walks the `Frame` chain for an `InterpreterFrame`.
   - It is a plain runtime test, not an assertion. It is compiled into every build that can run interpreted code (`FEATURE_INTERPRETER`: Debug and Checked on x64, `clrfeatures.cmake`). Release x64 has no interpreter.
-  - Each such fold counts in counter 71, kept by the EE and read through `GC._GetArenaCounter(71)` (`vm/arenaclosecheck.h:72`, `vm/comutilnative.cpp:1567`).
+  - Such a fold is not counted on its own now. When this review was made it counted in counter 71, kept by the EE; that counter was removed with the EE's 67 to 70 (`gc/gcpriv.h`, `arena_counter_id`), so `GC._GetArenaCounter(71)` reads 0. The test record below (`interpreted=1`) is from the runtime that still had it.
 
 | # | Case | Where (file:line) | What the stock GC does | Seen by the close check? | How it is closed |
 |---|---|---|---|---|---|

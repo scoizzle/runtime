@@ -11,6 +11,7 @@
 // The minor version of the IGCHeap interface. Non-breaking changes are required
 // to bump the minor version number. GCs and EEs with minor version number
 // mismatches can still interoperate correctly, with some care.
+// 10 -> 14: the arena scope methods at the end of IGCHeap, one bump per prototype stage (4); the EE calls them only on a GC that reports 14 or more.
 #define GC_INTERFACE_MINOR_VERSION 14
 
 // The major version of the IGCToCLR interface. Breaking changes to this interface

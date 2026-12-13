@@ -3,7 +3,8 @@
 
 // Arena scope plumbing: the GC entry points, their counters and the ArenaScope API, with scopes on
 // (ArenaPlumbingScopesOn.csproj) and where no scope may open (ArenaPlumbing.csproj: the feature off;
-// ArenaPlumbingConservative.csproj; ArenaPlumbingNoBarrierCopy.csproj).
+// ArenaPlumbingConservative.csproj; ArenaPlumbingNoBarrierCopy.csproj; ArenaPlumbingNoEscapeTable.csproj:
+// the escape table could not be allocated when the GC started, a Checked runtime's test hook).
 //
 // With scopes on, nothing here may allocate inside a scope by accident: a check's message is built only
 // when the check fails. A message built every time is an object of the scope that this unoptimized frame
@@ -148,9 +149,16 @@ internal static class Program
         // barrier is not installed and no scope opens
         // (ArenaPlumbingNoBarrierCopy.csproj).
         bool noBarrierCopy = Environment.GetEnvironmentVariable("DOTNET_UseGCWriteBarrierCopy") == "0";
+        // Scopes need the escape table: when the GC cannot allocate it at its
+        // start, scopes are off and the process runs on as with the feature
+        // off (ArenaPlumbingNoEscapeTable.csproj). The hook that fails the
+        // allocation exists only in a Checked runtime (counter -6 = 1); a
+        // Release runtime ignores it and opens scopes.
+        bool noEscapeTable = Environment.GetEnvironmentVariable("DOTNET_GCArenaTestFailEscapeTable") == "1" &&
+            s_getCounter(-6) == 1;
         bool expectActive =
             Environment.GetEnvironmentVariable("DOTNET_GCArenaScopes") == "1" &&
-            !conservative && !noBarrierCopy;
+            !conservative && !noBarrierCopy && !noEscapeTable;
 
         long openedBefore = s_getCounter(1);
         long closedBefore = s_getCounter(2);
@@ -248,7 +256,7 @@ internal static class Program
         }
 
         Console.WriteLine("PASS active=" + (expectActive ? "True" : "False") + " conservative=" + (conservative ? "True" : "False") +
-            " noBarrierCopy=" + (noBarrierCopy ? "True" : "False"));
+            " noBarrierCopy=" + (noBarrierCopy ? "True" : "False") + " noEscapeTable=" + (noEscapeTable ? "True" : "False"));
         return 100;
     }
 }

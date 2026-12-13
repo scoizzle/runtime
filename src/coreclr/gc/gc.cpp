@@ -3709,8 +3709,7 @@ gc_heap::init_gc_heap (int h_number)
 #ifdef ARENA_SCOPES
         // Before the write barrier is initialized: the EE picks the barrier
         // flavour from whether there is an escape table.
-        if (!arena_initialize_escape_table())
-            return 0;
+        arena_initialize_escape_table();
 #endif //ARENA_SCOPES
         stomp_write_barrier_initialize(
 #if defined(USE_REGIONS)

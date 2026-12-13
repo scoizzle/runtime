@@ -5936,7 +5936,10 @@ void gc_heap::arena_initialize()
     memset (arena_counters, 0, sizeof (arena_counters));
 #ifdef _DEBUG
     int64_t bgc_test = GCConfig::GetGCArenaBgcTest();
-    arena_bgc_test_hook = ((bgc_test >= 1) && (bgc_test <= 9)) ? (int)bgc_test : 0;
+    // The hooks that exist (ARENA_BGC_HOOK and the EE's hook 3). 5, 7 and 8 of
+    // the design are rules this branch does not have; nothing reads them.
+    arena_bgc_test_hook = ((bgc_test == 1) || (bgc_test == 2) || (bgc_test == 3) || (bgc_test == 4) ||
+                           (bgc_test == 6) || (bgc_test == 9)) ? (int)bgc_test : 0;
     int64_t test_gcs = GCConfig::GetGCArenaTestGCsBeforeEnterLock();
     arena_test_gcs_before_enter_lock = (test_gcs > 0)
         ? (int)min (test_gcs, (int64_t)8)
@@ -6459,14 +6462,15 @@ void gc_heap::arena_rehome (int new_n_heaps)
 // Escape tracking (see arena_state in gcpriv.h). Called once at GC
 // initialization, before the write barrier is initialized: the EE installs
 // the escape-recording barrier when the table exists. x64 Unix only;
-// elsewhere there is no table and no scope ever opens. Returns false only
-// when the table cannot be allocated.
-bool gc_heap::arena_initialize_escape_table()
+// elsewhere there is no table and no scope ever opens. When the table cannot
+// be allocated the feature is switched off for the process, and the GC starts
+// as it does with GCArenaScopes=0.
+void gc_heap::arena_initialize_escape_table()
 {
 #if defined(TARGET_AMD64) && defined(TARGET_UNIX)
     if (!arena_enabled_p)
     {
-        return true;
+        return;
     }
 
     // One byte per basic region of the reserved range (fixed with regions).
@@ -6474,16 +6478,37 @@ bool gc_heap::arena_initialize_escape_table()
     size_t highest_index = ((size_t)g_gc_highest_address - 1) >> min_segment_size_shr;
     size_t count = highest_index - lowest_index + 1;
     uint8_t* table = new (nothrow) uint8_t[count];
+#ifdef _DEBUG
+    // Test hook GCArenaTestFailEscapeTable (Checked builds only): as if the
+    // allocation had failed (ArenaPlumbingNoEscapeTable).
+    if (GCConfig::GetGCArenaTestFailEscapeTable() != 0)
+    {
+        delete[] table;
+        table = nullptr;
+    }
+#endif //_DEBUG
     if (table == nullptr)
     {
-        return false;
+        // No table, no scopes: the feature is off from here on (every enter is
+        // inert, arena_safe_p stays false) and the process starts normally.
+        // Nothing has acted on the switch yet except arena_initialize: the
+        // write barrier is not initialized and no thread has allocated.
+        arena_enabled_p = false;
+#ifdef ARENA_CHECKER
+        arena_verify_close_p = false;
+        arena_verify_count_p = false;
+        // Poison mode's quarantine ring stays allocated and is never used.
+        arena_poison_mode = 0;
+#endif //ARENA_CHECKER
+        fprintf (stderr, "ARENA SCOPES OFF: the escape table (%zu bytes) could not be allocated; no scope opens\n", count);
+        fflush (stderr);
+        return;
     }
     memset (table, GC_ARENA_ESC_NONE, count);
 
     g_gc_arena_region_shr = (uint8_t)min_segment_size_shr;
     g_gc_arena_escape_table = table - lowest_index;
 #endif //TARGET_AMD64 && TARGET_UNIX
-    return true;
 }
 
 // The EE's answer when the write barrier was initialized with an escape table:
@@ -7009,7 +7034,10 @@ int gc_heap::arena_exit (alloc_context* acontext, bool checked_reset_p)
     deferred.count = 0;
 
     gc_heap* hp = arena_lock_heap (arena);
+#ifdef MULTIPLE_HEAPS
+    // False once the oracle's suspension has released the heap's lock (below).
     bool locked_p = true;
+#endif //MULTIPLE_HEAPS
 
     // A GC while this thread waited for the lock folds an escaped scope itself
     // (counted there, counter 46).
@@ -7643,10 +7671,10 @@ void gc_heap::arena_thread_detach (alloc_context* acontext)
     // not allocated (Thread::dead_threads_non_alloc_bytes) but still lists the
     // thread. Waiting for more_space_lock_soh below lets this thread go
     // preemptive, and GetTotalAllocatedBytes(precise) suspending the EE then
-    // would subtract that unused part a second time from the thread's context
-    // (the total went backwards by about a quantum's tail: F4 in
-    // docs/repo-suites-results.md, which the oracle made frequent by holding
-    // the lock across a suspension at every close). So the context is retired
+    // would subtract that unused part a second time from the thread's context:
+    // the process's total of allocated bytes would go backwards by about a
+    // quantum's tail (the oracle, which holds the lock across a suspension at
+    // every close, made that frequent). So the context is retired
     // first, here, in cooperative mode (no GC can run, and the context, its
     // quantum and the arena's regions belong to this thread): without
     // charging anything, an arena quantum is trimmed, and a gen0 quantum's
@@ -7853,9 +7881,15 @@ heap_segment* gc_heap::arena_get_new_region (arena_state* arena)
         arena_set_escape_byte (region, GC_ARENA_ESC_CLEAN);
     }
 
-    // Arena allocation does not maintain bricks. Keep them all at -1 so that a
-    // find_object on this region (before or after it is folded into gen0)
-    // walks it from heap_segment_mem instead of trusting stale entries.
+    // Arena allocation does not maintain bricks, so they are all set to -1
+    // here, once. Needed: a region comes off the free list with its bricks at
+    // 0 (clear_region_info) and a fold puts it into gen0 as it is, while the
+    // stock GC requires that no brick of gen0 is 0 once gen0_bricks_cleared is
+    // set (the stock allocator keeps that per quantum, adjust_limit_clr;
+    // check_gen0_bricks asserts it at every blocking GC, and breaks into the
+    // debugger in a Release build). Without this loop a folded region fails
+    // that check at the next GC (STRIP-NOTES (v)). -1 also makes a find_object
+    // on the region, before or after the fold, walk it from heap_segment_mem.
     size_t end_brick = brick_of (heap_segment_reserved (region) - 1);
     for (size_t b = brick_of (heap_segment_mem (region)); b <= end_brick; b++)
     {
@@ -7945,17 +7979,13 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
                     size_t desired = (flags & GC_ALLOC_ZEROING_OPTIONAL) ? padded_size : max (padded_size, region_quantum);
                     size_t limit = min (desired, (size_t)(end - allocated));
                     // The first quantum of a region commits only itself (rule
-                    // of folding (f)); every later commit is at least
-                    // arena_commit_chunk, one quantum. Lane C's item 5 made it
-                    // 128 KB (one commit per 128 KB instead of per 32 KB,
-                    // audit finding 3); withdrawn: a fold charges what stays
-                    // committed, and a scope of about 106 KB then kept a tail
-                    // under commit_min_th that was charged and not given back
-                    // (148 KB a fold against 112 KB), about 30 % more gen2
-                    // collections in ArenaRouting's stress sub-test. Its
-                    // saving was never measured.
+                    // of folding (f)); every later commit is at least one
+                    // quantum. Not more: a fold charges what stays committed,
+                    // and with 128 KB commits a scope of about 106 KB kept a
+                    // tail under commit_min_th that was charged and not given
+                    // back (148 KB a fold against 112 KB; STRIP-NOTES (t)).
                     size_t commit_min = (allocated == heap_segment_mem (region)) ?
-                        (size_t)OS_PAGE_SIZE : arena_commit_chunk;
+                        (size_t)OS_PAGE_SIZE : (size_t)arena_quantum;
                     if (!grow_heap_segment (region, allocated + limit, nullptr, commit_min))
                     {
                         break;
@@ -8047,7 +8077,7 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
         else
         {
             size_t folded = arena_heap (arena)->arena_fold (arena, false, &deferred);
-            arena_count (arena_cnt_regions_folded_cap, (int64_t)folded);
+            arena_count (arena_cnt_regions_folded_spill, (int64_t)folded);
             if (folded != 0)
             {
                 arena_note_close (arena, true);
@@ -9198,7 +9228,6 @@ void gc_heap::arena_pace_gen0()
         return;
     }
 
-    dprintf (2, ("arena fold exhausted the gen0 budget (%zd), gc", dd_new_allocation (dd0)));
     if (arena_trigger_gen0())
     {
         arena_count (arena_cnt_gcs_paced, 1);
@@ -9339,20 +9368,24 @@ void gc_heap::arena_pace_reset_budget()
         return;
     }
 
-    dprintf (2, ("arena resets reached the reset budget (%zd of %zd bytes), gc",
-        (size_t)arena_reset_bytes_since_gc, VolatileLoadWithoutBarrier (&arena_reset_gc_budget)));
     arena_trigger_gen0();
 }
 
 // Bytes in use in the regions of open arenas. These regions are on no
 // generation list, so heap size reporting (GC.GetTotalMemory and the heap size
 // recorded for each GC) adds this. Not used for tuning or budgets. The caller
-// holds more_space_lock_soh (which every change to the list, and every change
-// to a region chain that adds or frees a region, holds) or has the EE
-// suspended. A thread enters and resets a scope in its cached
-// region without the lock; a concurrent reader may then see that one region as
-// the head or not and read its allocated mid-update, which only makes the
-// reported size approximate (heap_segment structures are never freed). A cached
+// has the EE suspended (the GC's own record) or holds the list lock
+// (GCHeap::GetTotalBytesInUse, arena_enter_list_lock), which is not the same
+// lock in the two GCs:
+// - workstation GC: more_space_lock_soh, which every change to the list and
+//   every change to a region chain that adds or frees a region holds;
+// - server GC: arena_list_lock, which only keeps the list and its states
+//   alive. A region chain changes under its own heap's more_space_lock_soh,
+//   which the reader does not hold, so a chain can change during the walk.
+// In both, a thread enters and resets a scope in its cached region without any
+// lock. A concurrent reader may then see a region as part of a chain or not,
+// and read its allocated mid-update, which only makes the reported size
+// approximate (heap_segment structures are never freed). A cached
 // idle region is empty and adds nothing. The region the owner allocates in
 // is counted up to the owner's allocation pointer, not to its allocated (which
 // is the end of the quantum handed out); the pointer is read

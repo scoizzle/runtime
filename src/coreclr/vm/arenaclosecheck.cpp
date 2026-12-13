@@ -215,6 +215,7 @@ namespace
 
     // Four words per step with one branch: most words are far outside
     // [lo, lo + span], and the scan is most of a check without hits.
+    // Measured: with a plain loop over ScanWords a resetting 1 KB scope closes 37 to 45 % slower (STRIP-NOTES (v)).
     size_t ScanStack(const ArenaCheck* check, TADDR* p, TADDR* end, TADDR* hits)
     {
         LIMITED_METHOD_CONTRACT;
