@@ -34,6 +34,7 @@ var app = builder.Build();
 
 ArenaApi.Bind();
 Console.WriteLine($"ARENA API: _EnterArenaScope {(ArenaApi.Present ? "found" : "NOT found")}; " +
+    $"site back-off {(ArenaApi.SiteBackoff ? "present" : "absent")}; " +
     $"probe enter={ArenaApi.Probe()} switches=[{ArenaApi.Switches()}] runtime={System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory()}");
 ArenaScopeApi.Bind();
 Console.WriteLine($"ARENA SCOPE: ArenaScope.Open {(ArenaScopeApi.Present ? "found" : "NOT found")}; probe open={ArenaScopeApi.Probe()}");
@@ -735,6 +736,9 @@ static class ArenaScopeApi
 static class ArenaApi
 {
     public static bool Present;
+    // The fixes branch's per-call-site size back-off: ArenaScope.Open calls a separate enter QCall,
+    // and counters 100-104 (EE-side) report it.
+    public static bool SiteBackoff;
     public static Func<bool> Enter = static () => false;
     public static Action Exit = static () => { };
     public static Func<int, long> Counter = static _ => 0;
@@ -746,6 +750,7 @@ static class ArenaApi
         MethodInfo? enter = typeof(GC).GetMethod("_EnterArenaScope", flags);
         MethodInfo? exit = typeof(GC).GetMethod("_ExitArenaScope", flags);
         MethodInfo? counter = typeof(GC).GetMethod("_GetArenaCounter", flags);
+        SiteBackoff = typeof(GC).GetMethod("_EnterArenaScopeFromOpen", flags) != null;
         if (enter != null && exit != null && counter != null)
         {
             Enter = (Func<bool>)enter.CreateDelegate(typeof(Func<bool>));
@@ -1037,7 +1042,9 @@ static class Instr
             $"GCDynamicAdaptationMode={V("GCDynamicAdaptationMode")} gen0Budget={Gen0Budget()} " +
             $"env.GCgen0size={Environment.GetEnvironmentVariable("DOTNET_GCgen0size") ?? "unset"} " +
             $"env.GCGen0MaxBudget={Environment.GetEnvironmentVariable("DOTNET_GCGen0MaxBudget") ?? "unset"} " +
-            $"env.GCHeapHardLimit={Environment.GetEnvironmentVariable("DOTNET_GCHeapHardLimit") ?? "unset"}";
+            $"env.GCHeapHardLimit={Environment.GetEnvironmentVariable("DOTNET_GCHeapHardLimit") ?? "unset"} " +
+            $"env.GCArenaSiteBackoffBytes={Environment.GetEnvironmentVariable("DOTNET_GCArenaSiteBackoffBytes") ?? "unset"} " +
+            $"siteBackoff={(ArenaApi.SiteBackoff ? "present" : "absent")}";
     }
 
     static void NoteBudget()
@@ -1352,6 +1359,14 @@ static class Instr
             ["safeMisses_53"] = delta[53],
             ["checkNanos_54"] = delta[54],
             ["checkNanosPerClose"] = closed > 0 ? (double)delta[54] / closed : null,
+            ["siteCounters"] = ArenaApi.SiteBackoff ? new Dictionary<string, long>
+            {
+                // EE counters (src/coreclr/vm/comutilnative.cpp, the fixes branch): enters made inert at a
+                // backed-off call site, probe enters there, sites that went inert, sites a probe re-admitted,
+                // and enters whose site could not be found.
+                ["inertEnters_100"] = delta[100], ["probes_101"] = delta[101], ["sitesBackedOff_102"] = delta[102],
+                ["sitesReadmitted_103"] = delta[103], ["siteUnknown_104"] = delta[104],
+            } : null,
             ["regionsAcquired_5"] = delta[5],
             ["regionsFoldedSpill_7"] = delta[7],
             ["lockFreeEnters_31"] = delta[31],
