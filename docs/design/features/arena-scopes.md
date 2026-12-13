@@ -283,6 +283,9 @@ background GCs inside the measured window; scoped runs have few because they hav
 at all. A stock fix rides along: a background GC that does not start releases the `last_bgc_info`
 slot it claimed.
 
+Keeping scopes working during a background GC is future work; a design is sketched under "Future
+work".
+
 ### The wrong-hint rule
 
 Per thread, the last 16 closes that reset or folded are kept as bits. When more than 2 of them
@@ -691,6 +694,40 @@ all fixed.
   notification can come later than for the same program without scopes (notes (b)).
 - **Measurement.** One machine, with the load generator on the same machine, under WSL2. Three
   repetitions per row.
+
+## Future work
+
+Neither item is built, measured or reviewed.
+
+### Scopes that keep working during a background GC
+
+Today every open scope folds at a background GC's start and no scope opens until it ends. There are
+two reasons: the background GC installs the write-watch barrier flavour, which records no escapes,
+and its concurrent mark could trace into a region that a close is resetting. A design that would
+remove this fallback:
+
+1. a combined barrier flavour, escape recording and write watch together, installed for the
+   background GC's duration;
+2. the concurrent mark skips pointers into scope regions. They are private to one thread and are
+   gen0, which a background GC does not collect;
+3. the background GC's final mark, which runs with the EE suspended and rescans stacks, traces the
+   open scopes and then clears the mark bits for their ranges;
+4. foreground ephemeral GCs during a background GC still fold every open scope, as every blocking
+   collection does today.
+
+**Expected gain:** bounded by the share of time a background GC is running. It has not been
+measured. In the server web benchmark the scoped runs recorded 0 to 2 background GCs per 20 s
+measured window, a lower bound on the count.
+
+**Risk:** it changes background GC marking, the most safety-critical path in the collector. Today
+the concurrent mark and sweep are stock code and never see an arena object; this design gives that
+up. It would need its own deliberate-violation tests, like the ones for the current rules, and its
+own review.
+
+### Store and restore across `await`
+
+Carrying a scope's regions across a suspension and restoring them on the resuming thread, so that a
+scope around an `await` can reset. See "Ownership and `await`".
 
 ## Where each headline number comes from
 

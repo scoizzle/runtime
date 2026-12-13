@@ -47,7 +47,7 @@ In the prototype the type is internal, behind `DOTNET_GCArenaScopes=1` (off by d
   nothing. Otherwise the scope folds.
 - **The collector never sees an arena object.** Every collection folds every open scope before it
   marks, and no scope is open during a background GC.
-- **Fatal checks in every build** protect these invariants, in Release too.
+- **Fatal checks in every build** protect these invariants.
 - **Wrong hints are bounded.** A thread whose scopes keep escaping stops opening them for its next
   1,024 attempts.
 - **`await`.** `Dispose` closes only its own scope; a scope spills into gen0 where its code really
@@ -57,7 +57,7 @@ In the prototype the type is internal, behind `DOTNET_GCArenaScopes=1` (off by d
 ## Measurements
 
 Ryzen 5 2600X (6 cores, 12 threads), WSL2, Release, background GC on, medians of 3. Each comparison
-is with stock in the same GC mode, its gen0 budget chosen so that peak memory matches the scoped run.
+is with stock in the same GC mode, its gen0 budget chosen to match the scoped run's peak memory.
 An ASP.NET Core endpoint allocates about 172 KB per request inside one scope. Requests per second:
 
 | | stock, matched | scopes |
@@ -71,7 +71,7 @@ An ASP.NET Core endpoint allocates about 172 KB per request inside one scope. Re
 First row: paused 0.9 % against 14.7 %, p99 14.0 against 20.3 ms, peak resident memory
 236 against 230 MB.
 
-Unused means free, as far as we can measure: with the switch off, or on with no scope opened,
+Unused means free, as far as measured: with the switch off, or on with no scope opened,
 requests per second are within stock's run-to-run range. With it on, instructions per request are 3
 to 4 % higher.
 
@@ -84,25 +84,23 @@ to 4 % higher.
 - **Scopes that outlive a collection** fold and are not counted as wrong hints: 6 to 9 % on a loop
   built for it.
 - 100 KB scopes that always escape: no measurable cost.
-- The design document has more microbenchmark notes, including a 12-thread always-escaping 1 KB
-  loop that is 2 times slower under workstation GC.
+- More microbenchmark notes are in the design document, including a 12-thread always-escaping 1 KB
+  loop, 2 times slower under workstation GC.
 
 ## Status
 
 - Prototype, Linux x64.
-- 40 test projects. The acceptance campaign (both GC modes, background GC, heap verification, GC
-  stress, the GC and JIT test trees) is green after two test corrections, with 12 rows not
-  applicable for a stock limitation and no tree regression.
+- 40 test projects. The acceptance campaign is green after two test corrections, with 12 rows not
+  applicable for a stock limitation and no test-tree regression.
 - Measured on one machine, load generator included.
 - A Checked plan-phase assert (`size(xl) > 0`) seen in a server-GC heap-count stress test is a
-  stock defect: the same one-bit header corruption reproduced on upstream `6d574553e55`. It is being
-  reported upstream separately.
+  stock defect: the same one-bit header corruption reproduced on upstream `6d574553e55`; it is being
+  reported separately.
 
 ## Links
 
 - Code: https://github.com/scoizzle/runtime/tree/arena-scopes-min (on upstream `6d574553e55`)
-- Design: `docs/design/features/arena-scopes.md`; record of findings:
-  `src/tests/GC/Arena/STRIP-NOTES.md`
+- Design: `docs/design/features/arena-scopes.md`; findings: `src/tests/GC/Arena/STRIP-NOTES.md`
 
 ## Questions for the runtime team
 
@@ -114,3 +112,5 @@ to 4 % higher.
    the VM keep that contract?
 5. Across `await` the prototype folds. Is carrying a scope across a suspension wanted?
 6. API: name, namespace, a size hint?
+7. Scopes stand aside during a background GC. Keeping them working would change BGC marking (a
+   combined barrier; the concurrent mark skips scope regions). Acceptable?
