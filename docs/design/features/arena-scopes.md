@@ -54,7 +54,19 @@ Change in requests per second with scopes, as a range across 64 and 256 requests
 | ingest POST | 21 KB | +14 % to +26 % | −2 % to +3 % | +3 % to +5 % | +0 % to +1 % |
 | fortunes | 11 KB | +10 % to +15 % | −1.5 % to −2 % | +1 % to +30 % | −3 % to −4 % |
 
-- **Against out of the box, scopes are ahead in every row,** by 1 to 168 %.
+Peak memory in MB, out of the box / tuned / scopes, as ranges across the same rows:
+
+| Request | Workstation GC: peak resident | peak committed | Server GC: peak resident | peak committed |
+|---|--:|--:|--:|--:|
+| heavy | 173–180 / 172–183 / 174–177 | 167–175 / 166–177 / 165–168 | 220–237 / 227–231 / 210–219 | 212–228 / 220–223 / 193–197 |
+| JSON API page | 176–197 / 177–198 / 177–196 | 176–206 / 176–205 / 173–200 | 194–212 / 201–291 / 209–250 | 192–218 / 199–296 / 194–239 |
+| ingest POST | 167–173 / 187–196 / 195–197 | 158–163 / 178–186 / 174–178 | 185–192 / 196–205 / 208–216 | 174–178 / 187–195 / 184–194 |
+| fortunes | 160–165 / 187–194 / 198–200 | 155–160 / 181–189 / 173–183 | 156–181 / 189–196 / 186–188 | 150–174 / 182–189 / 168–173 |
+
+- **Against out of the box, scopes are ahead in every row,** by 1 to 168 %. On the small shapes part
+  of that is memory: scopes run with 7 to 38 MB more peak resident memory than out of the box on
+  fortunes, 23 to 28 MB on ingest, and 15 and 38 MB on the JSON API page under server GC. The tuned
+  column is the like-for-like comparison.
 - **Against tuned, the benefit that is not just memory scales with what a request allocates:** large
   for allocation-heavy request work, 16 to 24 % for a typical JSON API under workstation GC, and
   none at about 20 KB per request and below.
@@ -576,32 +588,38 @@ per workload.
 |  | scopes | 4 | 84,080 (83,858–84,947) | 7.66 (7.57–7.74) | 7.25 (7.16–7.89) | 188 (186–192) | 173 (168–173) | 11,168 (11,168–11,169) |
 
 Scopes against out of the box and against tuned (as defined above the first table), from the
-medians above:
+medians above. The three-part cells are out of the box / tuned / scopes:
 
-| GC | Request | In flight | KB/request | Requests/s against out of the box | against tuned | Paused %: scopes / tuned / out of the box | p99 ms: scopes / tuned / out of the box | Peak resident MB: scopes / tuned / out of the box |
-|---|---|--:|--:|--:|--:|--:|--:|--:|
-| Workstation | heavy | 64 | 145.2 | +145.9% | +101.5% | 1.60 / 38.32 / 46.43 | 5.62 / 10.52 / 14.17 | 174 / 172 / 173 |
-| Workstation | heavy | 256 | 145.2 | +167.5% | +126.0% (8 MB; see the caveats) | 2.35 / 41.26 / 47.28 | 15.06 / 40.54 / 45.19 | 177 / 183 / 180 |
-| Workstation | JSON API page | 64 | 52.3 | +29.9% | +16.3% (+29.3% against 4 MB) | 1.55 / 13.87 / 22.06 | 9.52 / 11.30 / 12.20 | 177 / 177 / 176 |
-| Workstation | JSON API page | 256 | 52.3 | +32.0% | +24.3% | 2.18 / 18.93 / 26.89 | 32.47 / 41.10 / 39.69 | 196 / 198 / 197 |
-| Workstation | ingest POST | 64 | 20.9 | +13.6% | −2.2% | 1.85 / 2.55 / 16.35 | 5.23 / 4.94 / 6.29 | 195 / 196 / 167 |
-| Workstation | ingest POST | 256 | 20.9 | +25.8% | +3.2% | 3.31 / 9.07 / 27.18 | 15.01 / 15.47 / 18.77 | 197 / 187 / 173 |
-| Workstation | fortunes | 64 | 10.9 | +15.3% | −1.8% | 2.71 / 2.64 / 17.27 | 2.34 / 2.19 / 2.51 | 198 / 187 / 160 |
-| Workstation | fortunes | 256 | 10.9 | +10.1% | −1.5% | 4.86 / 5.25 / 35.52 | 6.47 / 6.08 / 6.68 | 200 / 194 / 165 |
-| Server | heavy | 64 | 145.2 | +46.5% | +32.1% | 0.56 / 10.40 / 19.66 | 5.68 / 7.76 / 8.90 | 219 / 227 / 220 |
-| Server | heavy | 256 | 145.2 | +64.2% | +43.1% | 0.79 / 14.15 / 19.94 | 13.73 / 22.15 / 26.17 | 210 / 231 / 237 |
-| Server | JSON API page | 64 | 52.3 | +9.7% | +2.1% | 0.95 / 4.46 / 9.19 | 9.83 / 9.87 / 11.09 | 209 / 201 / 194 |
-| Server | JSON API page | 256 | 52.3 | +10.4% | +0.4% | 1.23 / 2.66 / 13.24 | 32.53 / 32.50 / 35.33 | 250 / 291 / 212 |
-| Server | ingest POST | 64 | 20.9 | +2.7% | +0.3% | 1.36 / 2.91 / 5.45 | 5.02 / 5.07 / 5.40 | 208 / 196 / 185 |
-| Server | ingest POST | 256 | 20.9 | +5.4% | +0.5% | 1.79 / 4.17 / 10.89 | 15.26 / 14.84 / 15.85 | 216 / 205 / 192 |
-| Server | fortunes | 64 | 10.9 | +30.3% | −4.1% | 3.95 / 2.75 / 26.96 | 2.43 / 2.22 / 2.86 | 186 / 189 / 156 |
-| Server | fortunes | 256 | 10.9 | +1.4% | −3.4% | 7.66 / 5.29 / 11.83 | 7.25 / 6.16 / 6.91 | 188 / 196 / 181 |
+| GC | Request | In flight | KB/request | Requests/s against out of the box | against tuned | Paused % | p99 ms | Peak resident MB | Peak committed MB |
+|---|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| Workstation | heavy | 64 | 145.2 | +145.9% | +101.5% | 46.43 / 38.32 / 1.60 | 14.17 / 10.52 / 5.62 | 173 / 172 / 174 | 167 / 166 / 165 |
+| Workstation | heavy | 256 | 145.2 | +167.5% | +126.0% (8 MB; see the caveats) | 47.28 / 41.26 / 2.35 | 45.19 / 40.54 / 15.06 | 180 / 183 / 177 | 175 / 177 / 168 |
+| Workstation | JSON API page | 64 | 52.3 | +29.9% | +16.3% (+29.3% against 4 MB) | 22.06 / 13.87 / 1.55 | 12.20 / 11.30 / 9.52 | 176 / 177 / 177 | 176 / 176 / 173 |
+| Workstation | JSON API page | 256 | 52.3 | +32.0% | +24.3% | 26.89 / 18.93 / 2.18 | 39.69 / 41.10 / 32.47 | 197 / 198 / 196 | 206 / 205 / 200 |
+| Workstation | ingest POST | 64 | 20.9 | +13.6% | −2.2% | 16.35 / 2.55 / 1.85 | 6.29 / 4.94 / 5.23 | 167 / 196 / 195 | 158 / 186 / 174 |
+| Workstation | ingest POST | 256 | 20.9 | +25.8% | +3.2% | 27.18 / 9.07 / 3.31 | 18.77 / 15.47 / 15.01 | 173 / 187 / 197 | 163 / 178 / 178 |
+| Workstation | fortunes | 64 | 10.9 | +15.3% | −1.8% | 17.27 / 2.64 / 2.71 | 2.51 / 2.19 / 2.34 | 160 / 187 / 198 | 155 / 181 / 173 |
+| Workstation | fortunes | 256 | 10.9 | +10.1% | −1.5% | 35.52 / 5.25 / 4.86 | 6.68 / 6.08 / 6.47 | 165 / 194 / 200 | 160 / 189 / 183 |
+| Server | heavy | 64 | 145.2 | +46.5% | +32.1% | 19.66 / 10.40 / 0.56 | 8.90 / 7.76 / 5.68 | 220 / 227 / 219 | 212 / 220 / 197 |
+| Server | heavy | 256 | 145.2 | +64.2% | +43.1% | 19.94 / 14.15 / 0.79 | 26.17 / 22.15 / 13.73 | 237 / 231 / 210 | 228 / 223 / 193 |
+| Server | JSON API page | 64 | 52.3 | +9.7% | +2.1% | 9.19 / 4.46 / 0.95 | 11.09 / 9.87 / 9.83 | 194 / 201 / 209 | 192 / 199 / 194 |
+| Server | JSON API page | 256 | 52.3 | +10.4% | +0.4% | 13.24 / 2.66 / 1.23 | 35.33 / 32.50 / 32.53 | 212 / 291 / 250 | 218 / 296 / 239 |
+| Server | ingest POST | 64 | 20.9 | +2.7% | +0.3% | 5.45 / 2.91 / 1.36 | 5.40 / 5.07 / 5.02 | 185 / 196 / 208 | 174 / 187 / 184 |
+| Server | ingest POST | 256 | 20.9 | +5.4% | +0.5% | 10.89 / 4.17 / 1.79 | 15.85 / 14.84 / 15.26 | 192 / 205 / 216 | 178 / 195 / 194 |
+| Server | fortunes | 64 | 10.9 | +30.3% | −4.1% | 26.96 / 2.75 / 3.95 | 2.86 / 2.22 / 2.43 | 156 / 189 / 186 | 150 / 182 / 168 |
+| Server | fortunes | 256 | 10.9 | +1.4% | −3.4% | 11.83 / 5.29 / 7.66 | 6.91 / 6.16 / 7.25 | 181 / 196 / 188 | 174 / 189 / 173 |
 
 **What it shows.**
 
 - **Against out of the box, scopes are ahead in every row,** from +1.4 % to +167.5 %, and time
   paused is lower in every row. For the small shapes most of that is what a larger gen0 budget also
   buys, which is what the tuned rows show.
+- **Against out of the box, part of the gain on the small shapes is memory.** Scopes run with more
+  peak resident memory than out of the box on fortunes (7 to 38 MB more), on ingest (23 to 28 MB)
+  and on the JSON API page under server GC (15 and 38 MB); peak committed memory is up to 23 MB
+  higher on those rows. On the heavy request and on the JSON API page under workstation GC, scopes
+  are within 3 MB of out of the box or below it (27 MB below on the heavy request under server GC at
+  256 in flight). The tuned rows are the like-for-like comparison.
 - **Against tuned, the benefit scales with allocation per request.** The heavy request gains +101 %
   and +126 % under workstation GC and +32 % and +43 % under server GC; the JSON API page +16 % and
   +24 % under workstation GC and +2 % and +0 % under server GC; the ingest POST is a tie (−2 % to

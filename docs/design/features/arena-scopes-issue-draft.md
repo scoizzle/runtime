@@ -32,16 +32,21 @@ budget (`DOTNET_GCgen0size`) set per row to the power-of-two size whose peak mem
 the scoped run (stock's better result where two tie). It answers "just give the GC more memory"; it
 is not set by default and has to be chosen per workload.
 
-| Request, KB | GC | vs out of the box, % | vs tuned, % | paused %, out of the box → tuned → scopes |
-|---|---|--:|--:|--:|
-| Heavy (synthetic), 145 | workstation | +146 to +168 | +101 to +126 | 46–47 → 38–41 → 1.6–2.4 |
-| | server | +46 to +64 | +32 to +43 | 20 → 10–14 → 0.6–0.8 |
-| JSON API page, 52 | workstation | +30 to +32 | +16 to +24 | 22–27 → 14–19 → 1.6–2.2 |
-| | server | +10 | +0 to +2 | 9–13 → 2.7–4.5 → 0.9–1.2 |
-| Ingest POST, 21 | workstation | +14 to +26 | −2 to +3 | 16–27 → 2.6–9.1 → 1.9–3.3 |
-| | server | +3 to +5 | +0 to +1 | 5.5–11 → 2.9–4.2 → 1.4–1.8 |
-| Fortunes, 11 | workstation | +10 to +15 | −1.5 to −2 | 17–36 → 2.6–5.3 → 2.7–4.9 |
-| | server | +1 to +30 | −3 to −4, worse p99 | 12–27 → 2.8–5.3 → 4.0–7.7 |
+| Request, KB | GC | vs out of the box, % | vs tuned, % | paused %, out of the box → tuned → scopes | peak RSS, MB: out of the box → tuned → scopes |
+|---|---|--:|--:|--:|--:|
+| Heavy (synthetic), 145 | workstation | +146 to +168 | +101 to +126 | 46–47 → 38–41 → 1.6–2.4 | 173–180 → 172–183 → 174–177 |
+| | server | +46 to +64 | +32 to +43 | 20 → 10–14 → 0.6–0.8 | 220–237 → 227–231 → 210–219 |
+| JSON API page, 52 | workstation | +30 to +32 | +16 to +24 | 22–27 → 14–19 → 1.6–2.2 | 176–197 → 177–198 → 177–196 |
+| | server | +10 | +0 to +2 | 9–13 → 2.7–4.5 → 0.9–1.2 | 194–212 → 201–291 → 209–250 |
+| Ingest POST, 21 | workstation | +14 to +26 | −2 to +3 | 16–27 → 2.6–9.1 → 1.9–3.3 | 167–173 → 187–196 → 195–197 |
+| | server | +3 to +5 | +0 to +1 | 5.5–11 → 2.9–4.2 → 1.4–1.8 | 185–192 → 196–205 → 208–216 |
+| Fortunes, 11 | workstation | +10 to +15 | −1.5 to −2 | 17–36 → 2.6–5.3 → 2.7–4.9 | 160–165 → 187–194 → 198–200 |
+| | server | +1 to +30 | −3 to −4, worse p99 | 12–27 → 2.8–5.3 → 4.0–7.7 | 156–181 → 189–196 → 186–188 |
+
+Scopes use more memory than out of the box on the small shapes: 7 to 38 MB more peak RSS on
+fortunes, 23 to 28 MB on ingest, and 15 and 38 MB on the JSON API under server GC. Part of the
+out-of-the-box gain there is memory; the tuned column is the like-for-like one. Peak committed
+memory is in the design document.
 
 Fortunes against tuned is under investigation. Medians of 3 to 6 runs.
 
