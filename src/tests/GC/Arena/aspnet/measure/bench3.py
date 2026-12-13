@@ -153,16 +153,34 @@ def lock_holders():
     return sorted(p for p in pids if p not in mine)
 
 
+def cpu_idle_pct(seconds=0.3):
+    """Share of all CPUs idle over a short sample (/proc/stat's idle+iowait over total)."""
+    def snap():
+        v = list(map(int, open("/proc/stat").readline().split()[1:]))
+        return v[3] + v[4], sum(v)
+    i0, t0 = snap()
+    time.sleep(seconds)
+    i1, t1 = snap()
+    return 100.0 * (i1 - i0) / max(1, t1 - t0)
+
+
 def guard_idle():
-    """Before a timed run: record the load average and other lock holders; wait while another job holds the
-    machine lock (or its shared/timed marker, i.e. is queued). Never starts a timed run beside another one."""
+    """Before a timed run: record the load average, other lock holders and the CPU's own idleness right now;
+    wait while another job holds the machine lock (or its shared/timed marker, i.e. is queued) or the CPUs
+    are busy. Never starts a timed run beside another one. The load average carries the preceding row of
+    this campaign (the same processes are gone; the CPU sample is the instantaneous check)."""
     while True:
         la, others = loadavg(), lock_holders()
-        if not others:
-            return {"loadavg": la, "other_lock_holders": []}
-        print(f"[guard] another job is on the machine (lock holders {others}, load {' '.join(la)}); waiting",
-              flush=True)
-        time.sleep(15)
+        if others:
+            print(f"[guard] another job is on the machine (lock holders {others}, load {' '.join(la)}); waiting",
+                  flush=True)
+            time.sleep(15)
+            continue
+        idle = cpu_idle_pct()
+        if idle >= 95.0:
+            return {"loadavg": la, "other_lock_holders": [], "cpu_idle_pct": round(idle, 1)}
+        print(f"[guard] the CPUs are busy ({idle:.0f} % idle, load {' '.join(la)}); waiting", flush=True)
+        time.sleep(5)
 
 
 def harness_ids():
@@ -278,7 +296,8 @@ kill -TERM $S 2>/dev/null; wait $S 2>/dev/null; echo server=$?
            "rate": rate, "env": env_extra, "gen0_mb": gen0, "limit_mb": limit_mb, "path": path, "warm": warm, "dur": dur,
            "rc": p.returncode, "started": num("started"), "client_rc": num("client"), "alive": num("alive"),
            "server_rc": num("server"), "ok": False, "complete": False, "why": [],
-           "loadavg": guard.get("loadavg"), "other_lock_holders": guard.get("other_lock_holders")}
+           "loadavg": guard.get("loadavg"), "other_lock_holders": guard.get("other_lock_holders"),
+           "cpu_idle_pct": guard.get("cpu_idle_pct")}
     log = open(sl, errors="replace").read() if os.path.exists(sl) else ""
     for key, rx in (("probe_enter", r"probe enter=(True|False)"), ("probe_open", r"probe open=(True|False)")):
         m = re.search(rx, log)
