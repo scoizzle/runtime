@@ -32,50 +32,80 @@ budget (`DOTNET_GCgen0size`) set per row to the power-of-two size whose peak mem
 the scoped run (stock's better result where two tie). It answers "just give the GC more memory"; it
 is not set by default and has to be chosen per workload.
 
-Requests per second with scopes, change in %, as a range across 64 and 256 in flight. The last
-column is peak RSS with scopes minus out of the box, in MB, at 64 / 256 in flight. Heavy is a
-synthetic endpoint.
+Ranges are across 64 and 256 in flight. Heavy is a synthetic endpoint.
 
-**Workstation GC**
+**Requests per second with scopes, change**
 
-| Request, KB | vs out of the box | vs tuned | RSS, MB |
-|---|--:|--:|--:|
-| Heavy, 145 | +146 to +168 | +101 to +126 | +1 / −3 |
-| JSON API, 52 | +30 to +32 | +16 to +24 | +1 / −1 |
-| Ingest, 21 | +14 to +26 | −2 to +3 | +28 / +24 |
-| Fortunes, 11 | +10 to +15 | −1.5 to −2 | +38 / +35 |
+Workstation GC:
 
-**Server GC**
+| Request, KB | req/s vs out of the box | req/s vs tuned |
+|---|--:|--:|
+| Heavy, 145 | +146 to +168 % | +101 to +126 % |
+| JSON API, 52 | +30 to +32 % | +16 to +24 % |
+| Ingest, 21 | +14 to +26 % | −2 to +3 % |
+| Fortunes, 11 | +10 to +15 % | −1.5 to −2 % |
 
-| Request, KB | vs out of the box | vs tuned | RSS, MB |
-|---|--:|--:|--:|
-| Heavy, 145 | +46 to +64 | +32 to +43 | −1 / −27 |
-| JSON API, 52 | +10 | +0 to +2 | +15 / +38 |
-| Ingest, 21 | +3 to +5 | +0 to +1 | +23 / +24 |
-| Fortunes, 11 | +1 to +30 | −3 to −4 | +30 / +7 |
+Server GC:
 
-Time paused, %, workstation GC:
+| Request, KB | req/s vs out of the box | req/s vs tuned |
+|---|--:|--:|
+| Heavy, 145 | +46 to +64 % | +32 to +43 % |
+| JSON API, 52 | +10 % | +0 to +2 % |
+| Ingest, 21 | +3 to +5 % | +0 to +1 % |
+| Fortunes, 11 | +1 to +30 % | −3 to −4 % |
 
-| Request, KB | out of the box | tuned | scopes |
+**Time paused, %**
+
+Workstation GC:
+
+| Request, KB | out of the box, % | tuned, % | scopes, % |
 |---|--:|--:|--:|
 | Heavy, 145 | 46–47 | 38–41 | 1.6–2.4 |
 | JSON API, 52 | 22–27 | 14–19 | 1.6–2.2 |
 | Ingest, 21 | 16–27 | 2.6–9.1 | 1.9–3.3 |
 | Fortunes, 11 | 17–36 | 2.6–5.3 | 2.7–4.9 |
 
-Time paused, %, server GC:
+Server GC:
 
-| Request, KB | out of the box | tuned | scopes |
+| Request, KB | out of the box, % | tuned, % | scopes, % |
 |---|--:|--:|--:|
 | Heavy, 145 | 20 | 10–14 | 0.6–0.8 |
 | JSON API, 52 | 9–13 | 2.7–4.5 | 0.9–1.2 |
 | Ingest, 21 | 5.5–11 | 2.9–4.2 | 1.4–1.8 |
 | Fortunes, 11 | 12–27 | 2.8–5.3 | 4.0–7.7 |
 
-Scopes use more memory than out of the box on the small shapes: 7 to 38 MB more peak RSS on
-fortunes, 23 to 28 MB on ingest, and 15 and 38 MB on the JSON API under server GC. Part of the
-out-of-the-box gain there is memory; the tuned column is the like-for-like one. Peak committed
-memory is in the design document.
+**Peak memory, MB (RSS / committed)**
+
+Workstation GC:
+
+| Request KB, in flight | out of the box, MB | tuned, MB | scopes, MB |
+|---|--:|--:|--:|
+| Heavy 145, 64 | 173 / 167 | 172 / 166 | 174 / 165 |
+| Heavy 145, 256 | 180 / 175 | 183 / 177 | 177 / 168 |
+| JSON API 52, 64 | 176 / 176 | 177 / 176 | 177 / 173 |
+| JSON API 52, 256 | 197 / 206 | 198 / 205 | 196 / 200 |
+| Ingest 21, 64 | 167 / 158 | 196 / 186 | 195 / 174 |
+| Ingest 21, 256 | 173 / 163 | 187 / 178 | 197 / 178 |
+| Fortunes 11, 64 | 160 / 155 | 187 / 181 | 198 / 173 |
+| Fortunes 11, 256 | 165 / 160 | 194 / 189 | 200 / 183 |
+
+Server GC:
+
+| Request KB, in flight | out of the box, MB | tuned, MB | scopes, MB |
+|---|--:|--:|--:|
+| Heavy 145, 64 | 220 / 212 | 227 / 220 | 219 / 197 |
+| Heavy 145, 256 | 237 / 228 | 231 / 223 | 210 / 193 |
+| JSON API 52, 64 | 194 / 192 | 201 / 199 | 209 / 194 |
+| JSON API 52, 256 | 212 / 218 | 291 / 296 | 250 / 239 |
+| Ingest 21, 64 | 185 / 174 | 196 / 187 | 208 / 184 |
+| Ingest 21, 256 | 192 / 178 | 205 / 195 | 216 / 194 |
+| Fortunes 11, 64 | 156 / 150 | 189 / 182 | 186 / 168 |
+| Fortunes 11, 256 | 181 / 174 | 196 / 189 | 188 / 173 |
+
+The memory tables show that scopes use more memory than out of the box on the small shapes: 7 to
+38 MB more peak RSS on fortunes, 23 to 28 MB on ingest, and 15 and 38 MB on the JSON API under
+server GC. Part of the out-of-the-box gain there is memory; the tuned column is the like-for-like
+one.
 
 Fortunes against tuned, where p99 is also worse, is under investigation. Medians of 3 to 6 runs.
 
