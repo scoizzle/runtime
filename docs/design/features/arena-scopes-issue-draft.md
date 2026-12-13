@@ -1,64 +1,30 @@
-# Issue draft (not posted): arena scopes
+# Issue draft (not posted): arena scopes, API proposal
 
-*Not to be posted as it stands. Numbers are from [`arena-scopes.md`](arena-scopes.md).*
+*In the form of dotnet/runtime's API proposal template. Not to be posted as it stands: the numbers
+are preliminary.*
 
 ---
 
-**Title:** [Proposal] Arena scopes: a scope whose allocations the GC can reset without a collection
+**Title:** [API Proposal]: ArenaScope, a scope whose allocations the GC can reset without a collection
 
-## Problem
+### Background and motivation
 
 Much server allocation is dead by the end of a stretch of synchronous code, such as building a
-response. The GC finds that out one gen0 collection at a time. In our allocation-heavy test, stock
-server GC is paused 21 % of the time and workstation GC 48 %. A larger gen0 budget trades the pause
-for memory.
+response. The GC finds that out one gen0 collection at a time, and a larger gen0 budget only trades
+the pause for memory.
 
-## Proposal
+An arena scope lets code mark such a stretch. While it is open, the thread's small allocations come
+from GC regions of its own. At close the runtime either **resets** the scope (nothing outside refers
+into it: the regions are emptied and reused, with no collection and no charge to the gen0 budget) or
+**folds** it (the regions become ordinary gen0 regions, as if there had been no scope). It is a hint,
+not a manual lifetime: a reachable object is never freed.
 
-Let code mark such a stretch. While the scope is open, the thread's small allocations come from GC
-regions of its own. At close the runtime either
+A prototype exists: https://github.com/scoizzle/runtime/tree/arena-scopes-min, with design, measurements and limitations in
+[`docs/design/features/arena-scopes.md`](https://github.com/scoizzle/runtime/blob/arena-scopes-min/docs/design/features/arena-scopes.md).
 
-- **resets** it: if nothing outside refers into the scope, its regions are emptied and reused, with no
-  collection and no charge to the gen0 budget; or
-- **folds** it: the regions become ordinary gen0 regions, as if there had been no scope.
-
-It is a hint, not a manual lifetime: a reachable object is never freed.
-
-## API shape
-
-```csharp
-public readonly struct ArenaScope : IDisposable   // System.Runtime
-{
-    public static ArenaScope Open();   // inactive if no scope can open
-    public bool IsActive { get; }
-    public void Dispose();
-}
-
-using (ArenaScope.Open()) { /* ordinary allocations */ }
-```
-
-In the prototype the type is internal, behind `DOTNET_GCArenaScopes=1` (off by default).
-
-## Safety model
-
-- **Two independent checks before a reset.** A write-barrier flavour records any store of a scope
-  object outside its region, as do handle and sync block creation. At close, a check of the closing
-  thread's roots (a conservative stack scan, then the GC's precise walk on any hit) must find
-  nothing. Otherwise the scope folds.
-- **The collector never sees an arena object.** Every collection folds every open scope before it
-  marks, and no scope is open during a background GC.
-- **Fatal checks in every build** protect these invariants.
-- **Wrong hints are bounded.** A thread whose scopes keep escaping stops opening them for its next
-  1,024 attempts.
-- **`await`.** `Dispose` closes only its own scope; a scope spills into gen0 where its code really
-  suspends. A scope around an `await` is safe and gains nothing.
-- **Outside the contract**, as for the GC today: references moved by raw memory writes.
-
-## Measurements
-
-Ryzen 5 2600X (6 cores, 12 threads), WSL2, Release, background GC on, medians of 3. Each comparison
-is with stock in the same GC mode, its gen0 budget chosen to match the scoped run's peak memory.
-An ASP.NET Core endpoint allocates about 172 KB per request inside one scope. Requests per second:
+**Preliminary measurements.** An ASP.NET Core endpoint that allocates about 145 KB per request, its
+synchronous work inside one scope; Release, background GC on, medians of 3. Each row compares with
+stock in the same GC mode, its gen0 budget chosen to match the scoped run's peak memory. Requests/s:
 
 | | stock, matched | scopes |
 |---|--:|--:|
@@ -68,40 +34,119 @@ An ASP.NET Core endpoint allocates about 172 KB per request inside one scope. Re
 | Server GC, `await` before the scope, 256 in flight | 23,726 | 31,070 (+31 %) |
 | the same, 64 in flight | 13,935 | 15,839 (+14 %) |
 
-First row: paused 0.9 % against 14.7 %, p99 14.0 against 20.3 ms, peak memory
-236 against 230 MB.
+First row: paused 0.9 % against 14.7 %, p99 14.0 against 20.3 ms, peak memory 236
+against 230 MB.
 
-Unused means free, as far as measured: with the switch off, or on with no scope opened,
-requests per second are within stock's run-to-run range. With it on, instructions per request are 3
-to 4 % higher.
+`[numbers to be confirmed on sound hardware]` These were measured on one machine (load generator
+included) that was later found to have an intermittent memory fault. They will be rerun on sound
+hardware before posting.
 
-## Costs
+### API Proposal
 
-- **A fixed cost per scope,** about 0.3 microseconds on one thread. A 1 KB microbenchmark shows
-  it: 626 against 311 ns per iteration (workstation GC), 629 against 362 ns (server GC). Scopes are
-  for request-sized work: a loop of 100 KB scopes takes 1.5 to 13 times less time than matched
-  stock.
-- **Scopes that outlive a collection** fold and are not counted as wrong hints: 6 to 9 % on a loop
-  built for it.
-- 100 KB scopes that always escape: no measurable cost.
-- More microbenchmark notes are in the design document, including a 12-thread always-escaping 1 KB
-  loop, 2 times slower under workstation GC.
+```csharp
+namespace System.Runtime;
 
-## Status
+public readonly struct ArenaScope : IDisposable
+{
+    public static ArenaScope Open();
+    public bool IsActive { get; }
+    public void Dispose();
+}
+```
 
-- Prototype, Linux x64.
-- 40 test projects. The acceptance campaign is green after two test corrections, with 12 rows not
-  applicable for a stock limitation and no test-tree regression.
-- Measured on one machine (load generator included), later found to have an intermittent memory
-  fault: a rare Checked plan-phase assert (`size(xl) > 0`) was traced to one faulty memory cell, not
-  to software. The headline benchmark will be repeated on sound hardware.
+On the prototype branch the type, `Open` and `IsActive` are `internal` to CoreLib, with no reference
+assembly entry; the proposal is to make them public as above.
 
-## Links
+- **`Open()`** opens a scope on the current thread and returns a value holding its token, a 64-bit
+  number unique in the process. It returns an inactive value (token 0) when
+  no scope can open: the feature is off, the platform is unsupported, a scope holding objects is
+  already open on the thread, a background GC is running, or the thread's recent scopes kept
+  escaping.
+- **`Dispose()`** closes the current thread's scope only when the value's token is that scope's.
+  Otherwise it does nothing: an inactive value, a copy disposed twice, a `Dispose` on another thread
+  or after the method resumed elsewhere.
+- There is no size hint and no way to ask whether a scope reset.
+- **Switch:** `DOTNET_GCArenaScopes=1` (GC setting `GCArenaScopes`, off by default; no
+  `runtimeconfig.json` name yet). With it off, `Open()` always returns an inactive value.
 
-- Code: https://github.com/scoizzle/runtime/tree/arena-scopes-min (on upstream `6d574553e55`)
-- Design: `docs/design/features/arena-scopes.md`; findings: `src/tests/GC/Arena/STRIP-NOTES.md`
+### API Usage
 
-## Questions for the runtime team
+```csharp
+// A handler: I/O first, then the scope around the synchronous work.
+app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
+{
+    Order order = await store.LoadAsync(id);
+    byte[] buffer = ArrayPool<byte>.Shared.Rent(4096);   // rented outside the scope
+    int length;
+    using (ArenaScope.Open())
+    {
+        length = Render(order, buffer);                  // only bytes leave the scope
+    }
+    await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, length));
+    ArrayPool<byte>.Shared.Return(buffer);
+});
+
+// A batch loop: one scope per batch, not per item.
+foreach (string[] batch in File.ReadLines(path).Chunk(1_000))
+{
+    using (ArenaScope.Open())
+    {
+        foreach (string line in batch)
+            total += Parse(line).Amount;                 // only values leave the scope
+    }
+}
+
+// Not this: the work is smaller than the scope's fixed cost, and `key` is still referenced, so it folds.
+using (ArenaScope.Open()) { key = id.ToString(); }
+
+// Not this: a scope around an await. It spills at the suspension; nothing resets.
+using (ArenaScope.Open())
+{
+    Order order = await store.LoadAsync(id);
+    return Render(order);
+}
+```
+
+### Alternative Designs
+
+- **A larger gen0 budget.** This is what the "stock, matched" column measures: stock tuned to the
+  same peak memory.
+- **Object pooling.** Code changes per type, a manual lifetime the runtime does not check, and no
+  cover for allocations inside libraries. Not measured.
+- **A region per request without escape tracking.** The prototype had such an unchecked mode and
+  removed it: a missed escape there is a use after free.
+- **Carrying a scope across `await`** (store and restore). Future work.
+- **Scopes that keep working during a background GC.** Future work; it would change BGC marking.
+
+### Risks
+
+- **Safety.** A reset needs two independent checks to agree: a write-barrier flavour records any
+  store of a scope object outside its region, and at close a check of the closing thread's roots (a
+  conservative stack scan, then the GC's precise walk on any hit) must find nothing. Every
+  collection folds every open scope before it marks, and no scope is open during a background GC, so
+  the collector never sees an arena object.
+- **How violations are caught.** The invariants have fatal checks in every build. Checked builds add
+  an oracle that re-derives reachability at each reset, a poison mode that makes any use of reset
+  memory fault, and hooks that break a rule on purpose to show its check fires. A test catalogue
+  covers every kind of reference store C# can perform.
+- **Outside the contract**, as for the GC today: references moved by raw memory writes.
+- **Costs.** A fixed cost of about 0.3 microseconds per scope on one thread (a 1 KB microbenchmark:
+  626 against 311 ns per iteration on workstation GC, 629 against 362 ns on server GC). A scope that
+  always outlives a collection folds each time: 6 to 9 % on a loop built for it. With the switch on
+  and no scope opened, 2.8 to 4.0 % more instructions per request, with requests per second inside
+  stock's range. A thread whose scopes keep escaping stops opening them for its next 1,024 attempts.
+- **Fewer collections.** A reset charges nothing to the gen0 budget, so finalizers and weak
+  references wait longer; a backstop starts a gen0 GC after 1 GB of resets.
+- **Platform scope.** x64 Linux with regions. Elsewhere, and under conservative stack scanning,
+  `Open()` returns an inactive value.
+- **Reviewable surface.** 47 product files change. The poison mode adds a hook in the PAL's SIGSEGV
+  handler, in Checked and Debug builds only.
+- **Version skew.** The GC interface's minor version goes from 10 to 14. The EE tests it before it
+  calls an arena method or touches an arena field, so an older standalone GC runs with scopes off.
+  No test covers that case.
+- **Breaking changes.** None known: a new type, off by default.
+
+### Open questions for the runtime team
 
 1. Would the GC take a reset-or-fold hint in principle?
 2. Is folding every open scope at every collection acceptable as the permanent rule?

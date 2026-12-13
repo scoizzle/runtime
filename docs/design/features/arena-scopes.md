@@ -35,7 +35,7 @@ not a manual lifetime.
 Measured against stock .NET in the same GC mode, with stock given a gen0 budget that brings it to the
 same peak memory (medians of 3 runs; ranges are in "Measurements"):
 
-- **Server GC, requests that allocate about 172 KB each, 256 in flight:** 38,194 against 27,131
+- **Server GC, requests that allocate about 145 KB each, 256 in flight:** 38,194 against 27,131
   requests per second (+41 %), time paused 0.9 % against 14.7 %, p99 14.0 against 20.3 ms, at 236
   against 230 MB peak resident memory.
 - **Workstation GC, the same requests at 256 in flight:** 2.2 times the requests per second
@@ -418,9 +418,11 @@ are in units of 2^20 bytes.
 ### ASP.NET requests
 
 The request builds an order of small objects, touches every line and writes a summary of about 200
-bytes. The scoped endpoint puts the build and the serialisation inside one scope, about 172 KB of
-allocation (notes (g)), and writes the response after the scope has closed. "Await first" is the same request with `await Task.Delay(1)`
-before the work, so the scope opens after the resume.
+bytes. A request allocates about 145 KB in all (148,700 bytes per request in every run of these
+rows, stock and scoped alike; 149,250 with the await first). The scoped endpoint puts the build and
+the serialisation inside one scope and writes the response after the scope has closed. "Await
+first" is the same request with `await Task.Delay(1)` before the work, so the scope opens after the
+resume.
 
 | Row | Configuration | Requests/s | Paused % | p99 ms | Peak resident MB |
 |---|---|--:|--:|--:|--:|
@@ -757,6 +759,7 @@ checkout, with one JSON file per run under `runs/`; not committed). Row names ar
 | await first, server, +31 % (31,070 against 23,726) | `svr-bgc-late-c256-on` against `svr-bgc-late-c256-stock-gen0x64` |
 | await first, server, +14 % (15,839 against 13,935) | `svr-bgc-late-c64-on` against `svr-bgc-late-c64-stock-gen0` |
 | fixed cost per scope: 626 against 311 ns and 629 against 362 ns (315 and 267 ns more) | `wks-bgc-reset-b1024-t1-on` and `svr-bgc-reset-b1024-t1-on`, each against its `-stock-gen0` row, column ns/iter/thread |
+| about 145 KB allocated per request (148,700 bytes; 149,250 with the await first) | the per-run JSON files of the request rows, field `bytesPerRequest` of the server section: the process's allocated bytes over the requests served, 148,688 to 148,721 in the 77 runs of the heavy rows and 149,240 to 149,266 in the 66 runs of the await-first rows |
 | 100 KB loop, 1.5 to 13 times less time | `*-reset-b102400-t1-on` and `-t12-on`, each against its `-stock-gen0` row |
 | profile shares of the 1 KB loop | the table's profile sections `loop-svr-bgc-reset-b1024-t12-cycles` and `loop-wks-bgc-reset-b1024-t12-cycles`, top symbols |
 | always-escaping 1 KB microbenchmark, 14,163 against 7,183 ns, 55 against 33 MB, 45 % against 72 % paused, cycles 4.4 times and instructions 2.3 times | `wks-bgc-wronghint-b1024-t12-on` against `-stock` (columns ns/iter/thread, peak RSS, pause share, cycles/iter, instr/iter); the inert-enter count is in that row's first per-run JSON; the reading of the mechanism is notes (t) |
