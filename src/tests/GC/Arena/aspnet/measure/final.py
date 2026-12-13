@@ -576,7 +576,8 @@ def table():
             bad.append(r["name"])
             continue
         key = re.sub(r"-r\d+$", "", r["name"])
-        pf = r.get("perf") or {}
+        # perf names a counter it could only count in user mode (perf_event_paranoid) with a :u suffix
+        pf = {EVNAMES.get(k.removesuffix(":u"), k.removesuffix(":u")): v for k, v in (r.get("perf") or {}).items()}
         g = lambda k: pf.get(k, float("nan"))
         if r["kind"] == "asp":
             s, c = r["server"], r["client"]
