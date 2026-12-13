@@ -1366,6 +1366,9 @@ static class Instr
                 // and enters whose site could not be found.
                 ["inertEnters_100"] = delta[100], ["probes_101"] = delta[101], ["sitesBackedOff_102"] = delta[102],
                 ["sitesReadmitted_103"] = delta[103], ["siteUnknown_104"] = delta[104],
+                // A site usually goes inert during the warm-up, before the window, so its transition is not
+                // in the delta; the absolute count says whether the shape's site is inert now.
+                ["sitesInert_102"] = now[102],
             } : null,
             ["regionsAcquired_5"] = delta[5],
             ["regionsFoldedSpill_7"] = delta[7],
