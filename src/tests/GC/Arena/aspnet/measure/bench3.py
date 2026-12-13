@@ -19,6 +19,8 @@ Usage (W = the worktree; every machine step takes the lock exclusively, one run 
   bench3.py export FILE                             one compact line per run (no machine)
 Filters: --flavours wks-bgc,svr-bgc  --shapes heavy,api,ingest,fortunes  --loads c64,c256,l50,l75
 Env: LOCK = the machine lock script (required except derive/table/export); DRY=1 prints the commands.
+Before every timed run the driver records /proc/loadavg and the PIDs holding the machine lock's files in the
+record, and waits while any other process holds them: only one worker uses the machine at a time.
 
 Loads:
   c64, c256   closed loop, 64 and 256 requests in flight (the client's default mode).
@@ -31,6 +33,8 @@ Configurations:
   tuned       the same with a FIXED gen0 budget (GCgen0size = GCGen0MaxBudget, final.gen0_env), the value
               found by `probe` for the row; every such run checks what the runtime reports (final.gen0_check)
   on-NAME     the product root NAME (add-root), scopes on, the endpoint whose work runs in ArenaScope.Open()
+  on-NAME-nobackoff  the same with DOTNET_GCArenaSiteBackoffBytes=0 (the fixes branch's per-call-site
+              size back-off off; only meaningful for a product that has the setting)
   X-lim       X (stock or on-NAME) under DOTNET_GCHeapHardLimit = out-of-the-box stock's median peak committed
               of the same closed-loop row, rounded up to the next 16 MB (limits.json); X-lim80: 80 % of that.
               Closed loop only. `tuned` has no limited row: a fixed gen0 budget fights the limit's own budget
@@ -68,6 +72,12 @@ CLIENT_ENV = "DOTNET_gcServer=0"
 POW2 = (4, 8, 16, 32, 64, 128, 256, 512)
 WARM, DUR, PROBE_WARM, PROBE_DUR = 10, 20, 5, 10
 PORT = 5077
+# The machine lock's files (with-build-lock.sh): the main lock and the "a shared/timed run is waiting or
+# active" markers. Before a timed run the driver refuses to start while another process holds any of them
+# (only one worker uses the machine at a time), and records the load average it saw.
+LOCK_FILES = (os.environ.get("ARENA_LOCK_FILE", "/tmp/arena-build.lock"),
+              os.environ.get("ARENA_SHARED_MARK", "/tmp/arena-shared.mark"),
+              os.environ.get("ARENA_TIMED_MARK", "/tmp/arena-timed.mark"))
 
 
 # ---------------------------------------------------------------- state
@@ -109,6 +119,50 @@ def check_stamps(names=None):
 
 def sha256(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def loadavg():
+    try:
+        return open("/proc/loadavg").read().split()[:3]
+    except OSError:
+        return ["?", "?", "?"]
+
+
+def lock_holders():
+    """PIDs holding any of the machine lock's files, minus this process and its ancestors. None when fuser
+    is unavailable. The lock script keeps a file open (flock) for as long as a run is waiting or active, so
+    a holder is another worker's queued or running job."""
+    import shutil
+    if not shutil.which("fuser"):
+        return None
+    pids = set()
+    for f in LOCK_FILES:
+        if not os.path.exists(f):
+            continue
+        p = subprocess.run(["fuser", f], capture_output=True, text=True)
+        for w in (p.stdout + " " + p.stderr).replace(":", " ").split():
+            if w.isdigit():
+                pids.add(int(w))
+    mine, pid = set(), os.getpid()
+    while pid > 1:
+        mine.add(pid)
+        try:
+            pid = int(open(f"/proc/{pid}/stat").read().split()[3])
+        except OSError:
+            break
+    return sorted(p for p in pids if p not in mine)
+
+
+def guard_idle():
+    """Before a timed run: record the load average and other lock holders; wait while another job holds the
+    machine lock (or its shared/timed marker, i.e. is queued). Never starts a timed run beside another one."""
+    while True:
+        la, others = loadavg(), lock_holders()
+        if not others:
+            return {"loadavg": la, "other_lock_holders": []}
+        print(f"[guard] another job is on the machine (lock holders {others}, load {' '.join(la)}); waiting",
+              flush=True)
+        time.sleep(15)
 
 
 def harness_ids():
@@ -180,6 +234,7 @@ def asp_run(name, root, fl, env_extra, path, load, rate=None, gen0=None, limit_m
     os.makedirs(RUNS, exist_ok=True)
     if not force and (r := done(name)):
         return r
+    guard = {} if DRY else guard_idle()
     cj, sl, cl = (os.path.join(RUNS, name + e) for e in (".client.json", ".server.log", ".client.log"))
     for f in (cj, sl, cl):
         if os.path.exists(f):
@@ -222,7 +277,8 @@ kill -TERM $S 2>/dev/null; wait $S 2>/dev/null; echo server=$?
     rec = {"name": name, "start": t0, "root": root, "stamp": got, "fl": fl, "shape": shape, "load": load, "cfg": cfg,
            "rate": rate, "env": env_extra, "gen0_mb": gen0, "limit_mb": limit_mb, "path": path, "warm": warm, "dur": dur,
            "rc": p.returncode, "started": num("started"), "client_rc": num("client"), "alive": num("alive"),
-           "server_rc": num("server"), "ok": False, "complete": False, "why": []}
+           "server_rc": num("server"), "ok": False, "complete": False, "why": [],
+           "loadavg": guard.get("loadavg"), "other_lock_holders": guard.get("other_lock_holders")}
     log = open(sl, errors="replace").read() if os.path.exists(sl) else ""
     for key, rx in (("probe_enter", r"probe enter=(True|False)"), ("probe_open", r"probe open=(True|False)")):
         m = re.search(rx, log)
@@ -245,7 +301,7 @@ kill -TERM $S 2>/dev/null; wait $S 2>/dev/null; echo server=$?
             rec["gc_config"] = (s.get("gcConfig") or {}).get("all")
             a = s.get("arena") or {}
             rec["arena"] = {k: a.get(k) for k in ("scopesOpened", "scopesClosed", "scopesReset", "scopesFolded", "resetShare",
-                                                 "inertEnters", "bytesPerScope", "foldReasons")}
+                                                 "inertEnters", "bytesPerScope", "foldReasons", "siteCounters")}
             cc = c["client"]
             failures = (cc.get("errors") or 0) + (cc.get("non200") or 0)
             if failures and not limit_mb:
@@ -352,9 +408,15 @@ def spec(fl, shape, load, cfg, match_product):
             sys.exit(f"no matched budget for {base} against {match_product}: run `probe --product {match_product}` first")
         root, path, env, gen0, nm = "asp-stock", plain, "", g["mb"], f"tuned{g['mb']}"
     elif core.startswith("on-"):
-        root, path, env, gen0, nm = "asp-" + core[3:], scoped, SCOPES_ENV, None, core
+        # on-NAME is the scoped configuration at its default; on-NAME-nobackoff turns the product's
+        # per-call-site size back-off off (GCArenaSiteBackoffBytes=0, the fixes branch). Both are reported.
+        prod, extra, nm = core[3:], "", core
+        if prod.endswith("-nobackoff"):
+            prod = prod[:-len("-nobackoff")]
+            extra, nm = " DOTNET_GCArenaSiteBackoffBytes=0", f"on-{prod}-nobackoff"
+        root, path, env, gen0 = "asp-" + prod, scoped, SCOPES_ENV + extra, None
         if root not in roots():
-            sys.exit(f"no product root {core[3:]}: add-root first")
+            sys.exit(f"no product root {prod}: add-root first")
     else:
         sys.exit(f"unknown configuration {cfg}")
     name = f"{base}-{nm}" + (f"-lim{lim}" if lim else "")
@@ -575,7 +637,10 @@ def table(products):
                     who = [q for q in products if tuned_of(fl, shape, load, q)[0] == mb]
                     lines.append((f"tuned, gen0 fixed at {mb} MB" + (f" (matches {' and '.join(lab[q].split(',')[1].strip().split(' ')[0] for q in who)})" if len(products) > 1 else ""), t, None, mb))
         for p in products:
-            lines.append((lab[p], rows.get((fl, shape, load, f"on-{p}" + suffix, None)), p, None))
+            for extra, tag in (("", ""), ("-nobackoff", ", back-off off")):
+                r = rows.get((fl, shape, load, f"on-{p}{extra}" + suffix, None))
+                if r:
+                    lines.append((lab[p] + tag, r, p, None))
         return lines
 
     for fl in FLAVOURS:
@@ -670,7 +735,8 @@ def export(path):
                     "bytes_per_request": s.get("bytesPerRequest"), "gen0_budget": s.get("gen0Budget"), "oom_thrown": s.get("oomThrown"),
                     "gen0_max_reported": (r.get("gc_config") or {}).get("GCGen0MaxBudget"),
                     "hard_limit_reported": (r.get("gc_config") or {}).get("GCHeapHardLimit"),
-                    "scopes_closed": a.get("scopesClosed"), "scopes_reset": a.get("scopesReset"), "inert_enters": a.get("inertEnters")})
+                    "scopes_closed": a.get("scopesClosed"), "scopes_reset": a.get("scopesReset"), "inert_enters": a.get("inertEnters"),
+                    "site_counters": a.get("siteCounters")})
     json.dump({"state": jload("state.json"), "rates": jload("rates.json"), "limits": jload("limits.json"), "match": jload("match.json"),
                "runs": out}, open(path, "w"), indent=0)
     print(f"{len(out)} runs -> {path}")
