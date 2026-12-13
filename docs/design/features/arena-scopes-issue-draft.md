@@ -19,20 +19,89 @@ regions of its own, and at close the runtime resets them if nothing outside refe
 collection, no gen0 charge) and otherwise folds them into gen0. It is a hint, not a manual lifetime:
 a reachable object is never freed.
 
-Against .NET out of the box, scopes are ahead in every row measured, by 1 to 168 % in requests per
-second. Against a tuned GC, the benefit that is not just memory scales with what a request
-allocates: large for allocation-heavy work, 16 to 24 % for a JSON API under workstation GC, none
-below about 20 KB per request.
-
-**Preliminary** `[numbers to be confirmed on sound hardware]`: ASP.NET Core endpoints at 64 and 256
-in flight.
+**Preliminary** `[numbers to be confirmed on sound hardware]`: ASP.NET Core endpoints, requests per
+second with scopes, ranges across 64 and 256 in flight.
 
 **Out of the box:** stock .NET at its default GC settings. **Tuned:** stock .NET with its gen0
-budget (`DOTNET_GCgen0size`) set per row to the power-of-two size whose peak memory is closest to
+budget (`DOTNET_GCgen0size`) set per row to match the scoped run's peak memory.
+
+| Request, KB | workstation GC, req/s vs tuned | server GC, req/s vs tuned |
+|---|--:|--:|
+| Heavy, 145 | +101 to +126 % | +32 to +43 % |
+| JSON API, 52 | +16 to +24 % | +0 to +2 % |
+| Ingest, 21 | −2 to +3 % | +0 to +1 % |
+| Fortunes, 11 | −1.5 to −2 % | −3 to −4 % |
+
+Scopes beat out of the box in every row (+1 % to +168 % requests per second) and pause less in all
+16; on the small shapes part of that is memory. The full tables are at the end.
+
+### API Proposal
+
+```csharp
+namespace System.Runtime;
+
+public readonly struct ArenaScope : IDisposable
+{
+    public static ArenaScope Open();
+    public bool IsActive { get; }
+    public void Dispose();
+}
+```
+
+- `Open()` returns an inactive value when no scope can open.
+- `Dispose()` closes only the scope it opened, on the thread that opened it.
+- Switch: `DOTNET_GCArenaScopes=1`, off by default. In the prototype the type is internal.
+
+### API Usage
+
+```csharp
+app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
+{
+    Order order = await store.LoadAsync(id);             // I/O first
+    byte[] buffer = ArrayPool<byte>.Shared.Rent(4096);
+    int length;
+    using (ArenaScope.Open())
+    {
+        length = Render(order, buffer);                  // only bytes leave the scope
+    }
+    await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, length));
+    ArrayPool<byte>.Shared.Return(buffer);
+});
+```
+
+### Alternative Designs
+
+- JIT escape analysis: it removes allocations the JIT proves never leave a method; scopes cover
+  whole call trees, library code and run-time lifetimes, and the two compose.
+- A larger gen0 budget: that is the tuned baseline above.
+- Object pooling: code changes per type, and an unchecked lifetime.
+- Regions without escape tracking: removed, because a missed escape is a use after free.
+
+### Risks
+
+- Safety: two independent checks before any reset (a write-barrier escape record, a scan of the
+  closing thread's roots), with fatal checks in every build.
+- A fixed cost of about 0.3 microseconds per scope, and no gain over tuned for small requests.
+- x64 Linux with regions only.
+- Fewer gen0 collections, so finalizers run later (backstop: 1 GB of resets).
+
+### Open questions
+
+1. Would the GC take a reset-or-fold hint in principle?
+2. Is folding every open scope at every collection acceptable as the permanent rule?
+3. Is the gain for allocation-heavy request work worth the mechanism's cost?
+4. API name and namespace?
+
+More in the
+[design document](https://github.com/scoizzle/runtime/blob/arena-scopes-min/docs/design/features/arena-scopes.md).
+
+<details>
+<summary>Measurements: throughput, time paused and peak memory</summary>
+
+Preliminary `[numbers to be confirmed on sound hardware]`. Ranges are across 64 and 256 in flight.
+Heavy is a synthetic endpoint. Tuned is the power-of-two gen0 budget whose peak memory is closest to
 the scoped run (stock's better result where two tie). It answers "just give the GC more memory"; it
 is not set by default and has to be chosen per workload.
-
-Ranges are across 64 and 256 in flight. Heavy is a synthetic endpoint.
 
 **Requests per second with scopes, change**
 
@@ -109,62 +178,4 @@ one.
 
 Fortunes against tuned, where p99 is also worse, is under investigation. Medians of 3 to 6 runs.
 
-### API Proposal
-
-```csharp
-namespace System.Runtime;
-
-public readonly struct ArenaScope : IDisposable
-{
-    public static ArenaScope Open();
-    public bool IsActive { get; }
-    public void Dispose();
-}
-```
-
-- `Open()` returns an inactive value when no scope can open.
-- `Dispose()` closes only the scope it opened, on the thread that opened it.
-- Switch: `DOTNET_GCArenaScopes=1`, off by default. In the prototype the type is internal.
-
-### API Usage
-
-```csharp
-app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
-{
-    Order order = await store.LoadAsync(id);             // I/O first
-    byte[] buffer = ArrayPool<byte>.Shared.Rent(4096);
-    int length;
-    using (ArenaScope.Open())
-    {
-        length = Render(order, buffer);                  // only bytes leave the scope
-    }
-    await ctx.Response.Body.WriteAsync(buffer.AsMemory(0, length));
-    ArrayPool<byte>.Shared.Return(buffer);
-});
-```
-
-### Alternative Designs
-
-- JIT escape analysis: it removes allocations the JIT proves never leave a method; scopes cover
-  whole call trees, library code and run-time lifetimes, and the two compose.
-- A larger gen0 budget: that is the tuned baseline above.
-- Object pooling: code changes per type, and an unchecked lifetime.
-- Regions without escape tracking: removed, because a missed escape is a use after free.
-
-### Risks
-
-- Safety: two independent checks before any reset (a write-barrier escape record, a scan of the
-  closing thread's roots), with fatal checks in every build.
-- A fixed cost of about 0.3 microseconds per scope, and no gain over tuned for small requests.
-- x64 Linux with regions only.
-- Fewer gen0 collections, so finalizers run later (backstop: 1 GB of resets).
-
-### Open questions
-
-1. Would the GC take a reset-or-fold hint in principle?
-2. Is folding every open scope at every collection acceptable as the permanent rule?
-3. Is the gain for allocation-heavy request work worth the mechanism's cost?
-4. API name and namespace?
-
-More in the
-[design document](https://github.com/scoizzle/runtime/blob/arena-scopes-min/docs/design/features/arena-scopes.md).
+</details>
