@@ -20,9 +20,18 @@ them (nothing outside refers in: no collection, no charge to the gen0 budget) or
 gen0 as if there had been no scope. It is a hint, not a manual lifetime: a reachable object is never
 freed.
 
-**Preliminary** `[numbers to be confirmed on sound hardware]`: server GC, requests allocating about
-145 KB, 256 in flight, against stock with a matched gen0 budget: +41 % requests per second, time
-paused 14.7 % → 0.9 %, equal memory.
+**Preliminary** `[numbers to be confirmed on sound hardware]`: requests per second at 256 in
+flight, against stock in the same GC mode with a matched gen0 budget.
+
+| GC and shape | stock, matched | scopes | change | time paused |
+|---|--:|--:|--:|--:|
+| Server, heavy request | 27,131 | 38,194 | +41 % | 14.7 % → 0.9 % |
+| Server, `await` first | 23,726 | 31,070 | +31 % | 16.7 % → 1.0 % |
+| Workstation, heavy request | 17,325 | 38,144 | 2.2× | 41.7 % → 2.4 % |
+| Workstation, `await` first | 12,255 | 30,823 | 2.5× | 47.6 % → 2.9 % |
+
+Peak memory is equal within each GC mode (−4 % to +5 %). About 145 KB allocated per request;
+Release, background GC on, medians of 3.
 
 ### API Proposal
 
