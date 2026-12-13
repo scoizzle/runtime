@@ -10,6 +10,9 @@
 //                              (GC._EnterArenaScope / GC._ExitArenaScope, bound by reflection);
 //                              the scope is closed before the first await
 //   /ctl/dump                  also reports the arena counters (deltas over the measured window)
+//   /heavy-sync-open, /heavy-late-open   /heavy-sync-scoped and /heavy-late-scoped through the shipped
+//                              API instead of the raw calls: System.Runtime.ArenaScope.Open() and Dispose()
+//                              (ArenaScopeApi, bound by reflection; the type is internal to CoreLib)
 using System.Buffers;
 using System.Diagnostics;
 using System.Reflection;
@@ -32,6 +35,8 @@ var app = builder.Build();
 ArenaApi.Bind();
 Console.WriteLine($"ARENA API: _EnterArenaScope {(ArenaApi.Present ? "found" : "NOT found")}; " +
     $"probe enter={ArenaApi.Probe()} switches=[{ArenaApi.Switches()}] runtime={System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory()}");
+ArenaScopeApi.Bind();
+Console.WriteLine($"ARENA SCOPE: ArenaScope.Open {(ArenaScopeApi.Present ? "found" : "NOT found")}; probe open={ArenaScopeApi.Probe()}");
 
 // The same serializer options and type metadata the minimal-API result writer uses, resolved
 // at startup as RequestDelegateFactory does when it builds the endpoint.
@@ -121,6 +126,8 @@ app.MapGet("/heavy-sync", static (HttpContext ctx, ILogger<OrderService> log) =>
 app.MapGet("/heavy-sync-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Sync(ctx, log, scoped: true));
 app.MapGet("/heavy-late", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Late(ctx, log, scoped: false));
 app.MapGet("/heavy-late-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Late(ctx, log, scoped: true));
+app.MapGet("/heavy-sync-open", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.SyncOpen(ctx, log));
+app.MapGet("/heavy-late-open", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.LateOpen(ctx, log));
 app.MapGet("/heavy-json", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: false));
 app.MapGet("/heavy-json-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: true));
 
@@ -449,6 +456,26 @@ static class Heavy
         await Sync(ctx, log, scoped);
     }
 
+    // /heavy-sync-open: /heavy-sync-scoped with `using (ArenaScope.Open())` in place of the raw enter
+    // and exit calls. Open returns the scope's token; Dispose closes the scope only when the token is
+    // the thread's (and does nothing for a scope that opened nothing), as the using statement would.
+    public static Task SyncOpen(HttpContext ctx, ILogger<OrderService> log)
+    {
+        byte[] buf = ArrayPool<byte>.Shared.Rent(SummaryBufferSize);
+        int len;
+        ulong scope = ArenaScopeApi.Open();
+        try { len = SyncBody(buf, log); }
+        finally { ArenaScopeApi.Dispose(scope); }
+        return Buffered.Write(ctx, buf, len);
+    }
+
+    // /heavy-late-open: /heavy-late-scoped through the same API.
+    public static async Task LateOpen(HttpContext ctx, ILogger<OrderService> log)
+    {
+        await Task.Delay(1);
+        await SyncOpen(ctx, log);
+    }
+
     public static Task Json(HttpContext ctx, ILogger<OrderService> log, bool scoped)
     {
         byte[] buf = ArrayPool<byte>.Shared.Rent(JsonBufferSize);
@@ -637,6 +664,57 @@ static class FlowMiddleware
         {
             done.SetResult();
         }
+    }
+}
+
+// The shipped API: System.Runtime.ArenaScope (an internal struct of CoreLib holding one ulong token).
+// Two dynamic methods stand in for `using (ArenaScope.Open())`: Open calls ArenaScope.Open() and returns
+// the struct's token, Dispose rebuilds the struct from the token and calls its Dispose(). Each is one
+// delegate call, as ArenaApi.Enter and ArenaApi.Exit are, so the two variants differ by the API only.
+static class ArenaScopeApi
+{
+    public static bool Present;
+    public static Func<ulong> Open = static () => 0;
+    public static Action<ulong> Dispose = static _ => { };
+
+    public static void Bind()
+    {
+        Type? t = typeof(object).Assembly.GetType("System.Runtime.ArenaScope");
+        MethodInfo? open = t?.GetMethod("Open", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static, Type.EmptyTypes);
+        MethodInfo? dispose = t?.GetMethod("Dispose", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Instance, Type.EmptyTypes);
+        FieldInfo? token = t?.GetField("_token", BindingFlags.NonPublic | BindingFlags.Instance);
+        if (open == null || dispose == null || token == null || token.FieldType != typeof(ulong))
+        {
+            return;
+        }
+        var o = new System.Reflection.Emit.DynamicMethod("ArenaScopeOpen", typeof(ulong), Type.EmptyTypes, typeof(ArenaScopeApi).Module, skipVisibility: true);
+        var il = o.GetILGenerator();
+        il.DeclareLocal(t!);
+        il.Emit(System.Reflection.Emit.OpCodes.Call, open);
+        il.Emit(System.Reflection.Emit.OpCodes.Stloc_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldloca_S, (byte)0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldfld, token);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        var d = new System.Reflection.Emit.DynamicMethod("ArenaScopeDispose", typeof(void), new[] { typeof(ulong) }, typeof(ArenaScopeApi).Module, skipVisibility: true);
+        il = d.GetILGenerator();
+        il.DeclareLocal(t!);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldloca_S, (byte)0);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldarg_0);
+        il.Emit(System.Reflection.Emit.OpCodes.Stfld, token);
+        il.Emit(System.Reflection.Emit.OpCodes.Ldloca_S, (byte)0);
+        il.Emit(System.Reflection.Emit.OpCodes.Call, dispose);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        Open = (Func<ulong>)o.CreateDelegate(typeof(Func<ulong>));
+        Dispose = (Action<ulong>)d.CreateDelegate(typeof(Action<ulong>));
+        Present = true;
+    }
+
+    // Whether ArenaScope.Open() really opens a scope on this thread (a zero token opened nothing).
+    public static bool Probe()
+    {
+        ulong scope = Open();
+        Dispose(scope);
+        return scope != 0;
     }
 }
 
@@ -1063,6 +1141,10 @@ static class Instr
         d["pausePerGcP99Ms"] = Pct(pauses, 0.99);
         d["pausePerGcMaxMs"] = pauses.Length > 0 ? pauses.Max() : 0;
         d["recordedByGen"] = new[] { gcs.Count(g => g.Gen == 0), gcs.Count(g => g.Gen == 1), gcs.Count(g => g.Gen == 2) };
+        // Collections of the measured window by kind: ephemeral, full blocking, background. And the index
+        // of the process's last background GC (0: none since the process started).
+        d["recordedByKind"] = new[] { gcs.Count(g => g.Kind == 0), gcs.Count(g => g.Kind == 1), gcs.Count(g => g.Kind == 2) };
+        d["lastBackgroundGcIndex"] = GC.GetGCMemoryInfo(GCKind.Background).Index;
 
         // M2: transient promotion through gen1, between consecutive observed gen1 GCs with no gap.
         long dead = 0, enteredFromGen0 = 0; int intervals = 0;
