@@ -68,7 +68,7 @@ An ASP.NET Core endpoint allocates about 172 KB per request inside one scope. Re
 | Server GC, `await` before the scope, 256 in flight | 23,726 | 31,070 (+31 %) |
 | the same, 64 in flight | 13,935 | 15,839 (+14 %) |
 
-First row: paused 0.9 % against 14.7 %, p99 14.0 against 20.3 ms, peak resident memory
+First row: paused 0.9 % against 14.7 %, p99 14.0 against 20.3 ms, peak memory
 236 against 230 MB.
 
 Unused means free, as far as measured: with the switch off, or on with no scope opened,
@@ -92,10 +92,9 @@ to 4 % higher.
 - Prototype, Linux x64.
 - 40 test projects. The acceptance campaign is green after two test corrections, with 12 rows not
   applicable for a stock limitation and no test-tree regression.
-- Measured on one machine, load generator included.
-- A Checked plan-phase assert (`size(xl) > 0`) seen in a server-GC heap-count stress test is a
-  stock defect: the same one-bit header corruption reproduced on upstream `6d574553e55`; it is being
-  reported separately.
+- Measured on one machine (load generator included), later found to have an intermittent memory
+  fault: a rare Checked plan-phase assert (`size(xl) > 0`) was traced to one faulty memory cell, not
+  to software. The headline benchmark will be repeated on sound hardware.
 
 ## Links
 
@@ -111,6 +110,6 @@ to 4 % higher.
 4. The close check walks the closing thread's stack with the GC's callback outside a collection. Can
    the VM keep that contract?
 5. Across `await` the prototype folds. Is carrying a scope across a suspension wanted?
-6. API: name, namespace, a size hint?
+6. API: name, namespace, size hint?
 7. Scopes stand aside during a background GC. Keeping them working would change BGC marking (a
    combined barrier; the concurrent mark skips scope regions). Acceptable?

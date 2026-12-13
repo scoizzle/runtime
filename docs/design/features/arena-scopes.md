@@ -657,6 +657,11 @@ all fixed.
   12 December it does not.
 - **The reset budget.** Earlier text proposed 4 times the gen0 budget. That was measured and
   rejected; the rule is the fixed 1 GB backstop described above.
+- **The plan-phase assert is not a stock defect.** A published version of this document said that a
+  rare Checked assert (`size (xl) > 0`) was a defect in stock .NET, reproduced on upstream, and was
+  being reported upstream. That was wrong. A memory sweep of the test machine found a faulty memory
+  cell with the identical one-bit signature; the three crash dumps, two on this change and one on
+  upstream, came from that hardware fault. Nothing is reported upstream.
 
 ## Known limitations and open items
 
@@ -670,12 +675,13 @@ all fixed.
   reference-copy microbenchmark is slower than stock with the switch off. Both fall short of P3; in
   requests per second neither is resolved.
 - **The fold charge** counts a kept committed tail (about 78 KB for a 48 KB fold).
-- **A Checked assert in the plan phase (`size (xl) > 0`, under `find_next_marked`) is a stock
-  defect.** It was seen once earlier in this work and reproduced in a server-GC heap-count stress
+- **A rare Checked assert in the plan phase (`size (xl) > 0`, under `find_next_marked`) was a
+  faulty memory cell on the test machine.** It was seen rarely in a server-GC heap-count stress
   test: 2 aborts in 237 runs of the final build with scopes on, none in 81 with scopes off, and 1 in
-  71 on upstream `6d574553e55`. All three dumps show the same corruption: one bit cleared in an
-  object's method-table word. A code search of this change found no write that can cause it. It is
-  being reported upstream separately (notes (t)).
+  71 on upstream `6d574553e55`. All three dumps show one bit cleared in an object's method-table
+  word, at the same offset within a page. A memory sweep of the machine then reproduced exactly that
+  one-bit signature in one faulty cell. It is not a software defect, in this change or in .NET, and
+  nothing is reported upstream (notes (t)).
 - **GC stress.** The three stress rounds assert safety only. The repository's long GC stress runs
   have not been done.
 - **The acceptance campaign** is green only as described above.
@@ -694,6 +700,12 @@ all fixed.
   notification can come later than for the same program without scopes (notes (b)).
 - **Measurement.** One machine, with the load generator on the same machine, under WSL2. Three
   repetitions per row.
+- **The test machine has an intermittent memory fault.** All measurements and test runs in this
+  document come from a machine later found to have one faulty memory cell (the item above). A fault
+  of this kind shows in correctness tests as rare spurious failures, not as false passes. The
+  benchmark medians repeated across sessions: the four scoped request rows at 256 in flight, run
+  again in a second session, were within 1.1 % of the first. The headline benchmark will be repeated
+  on sound hardware.
 
 ## Future work
 
