@@ -8,9 +8,12 @@ to support a design discussion with the runtime team, not as a change that is re
 a cleanup of phase 2 (notes (v)) and documentation. This document describes phase 2 with that
 cleanup.
 
-**Where the numbers come from:** every performance number is from the final measurement campaign of
-12 December 2026 (runtime build `8877dae3d02`, whose product code is identical to the published
-phase 2) unless the text names another record. Design findings cite the section of the design record,
+**Where the numbers come from:** two measurement campaigns. The first, of 12 December 2026 (runtime
+build `8877dae3d02`, whose product code is identical to the published phase 2), gives the loops, the
+await-first rows, the unused-means-free figures and the microbenchmarks. The second, of 13 December
+2026 (runtime build `57612b33a23`, the published product code after the cleanup), gives the request
+shapes, and its figures replace the first campaign's for the heavy request. Other numbers name their
+record. Design findings cite the section of the design record,
 [`src/tests/GC/Arena/STRIP-NOTES.md`](../../../src/tests/GC/Arena/STRIP-NOTES.md), as "notes (x)". The
 last section maps each headline number to its source row.
 
@@ -33,18 +36,30 @@ been there). A reset happens only when two independent checks find no reference 
 reachable object is never freed: the scope is a hint, in the same class as `GC.TryStartNoGCRegion`,
 not a manual lifetime.
 
-Measured against stock .NET in the same GC mode, with stock given a gen0 budget that brings it to the
-same peak memory (medians of 3 runs; ranges are in "Measurements"):
+Measured against stock .NET in the same GC mode, with stock given a gen0 budget that brings it to
+about the same peak memory, the benefit scales with what a request allocates. Change in requests per
+second, as a range across 64 and 256 requests in flight (medians; "Realistic request shapes"):
 
-- **Server GC, requests that allocate about 145 KB each, 256 in flight:** 38,194 against 27,131
-  requests per second (+41 %), time paused 0.9 % against 14.7 %, p99 14.0 against 20.3 ms, at 236
-  against 230 MB peak resident memory.
-- **Workstation GC, the same requests at 256 in flight:** 2.2 times the requests per second
-  (38,144 against 17,325); with an `await` before the scoped work, 2.5 times (30,823 against 12,255).
+| Request | Allocated per request | Workstation GC | Server GC |
+|---|--:|--:|--:|
+| heavy (a synthetic endpoint) | 145 KB | +101 % to +126 % | +32 % to +43 % |
+| JSON API page | 52 KB | +16 % to +24 % | +0 % to +2 % |
+| ingest POST | 21 KB | −2 % to +3 % | +0 % to +1 % |
+| fortunes | 11 KB | −1.5 % to −2 % | −3 % to −4 % |
 
-Scopes are meant for request-sized work, and that is where they pay: the rows above, and a loop of
-100 KB scopes (1.5 to 13 times less time per iteration than stock at matched memory). What a scope
-costs:
+- **The gain is large for allocation-heavy request work**, 16 to 24 % for a typical JSON API under
+  workstation GC, and there is none at about 20 KB per request and below.
+- **Time paused is lower with scopes in 13 of the 16 rows.** On the heavy request under server GC at
+  256 in flight: 0.8 % against 14.2 % paused, p99 13.7 against 22.2 ms, at 210 against 231 MB peak
+  resident memory.
+- **The fortunes request is slower with scopes** than matched stock, by 1.5 to 4 %, with a worse p99
+  and, in three of its four rows, more time paused. This is under investigation.
+- **With an `await` before the scoped work** (first campaign, heavy request, 256 in flight): server
+  GC +31 %, workstation GC 2.5 times.
+
+Scopes are meant for request-sized work that allocates a lot, and that is where they pay: the heavy
+and JSON rows above, and a loop of 100 KB scopes (1.5 to 13 times less time per iteration than stock
+at matched memory). What a scope costs:
 
 - **A fixed cost per scope** of about 0.3 microseconds on one thread, for the enter, the close check
   and the reset. A microbenchmark of 1 KB scopes shows it: 626 against 311 ns per iteration on
@@ -440,7 +455,8 @@ safe and are bounded by the wrong-hint rule. No product change was made for the 
 - **Machine:** AMD Ryzen 5 2600X, 6 cores and 12 hardware threads, Linux under WSL2. Server and load
   generator ran on the same machine: the server process pinned to logical CPUs 0 to 7, the load
   generator to 8 to 11.
-- **Builds:** Release. Stock is upstream `6d574553e55`. The branch build is `8877dae3d02`.
+- **Builds:** Release. Stock is upstream `6d574553e55`. The branch build is `8877dae3d02` in the
+  first campaign and `57612b33a23` in the second.
 - **GC modes:** workstation and server GC, each with background GC on (the default).
 - **Configurations:** *stock*; *stock, matched* (stock with the gen0 budget, from 4 to 512 MB per
   heap, whose peak resident memory was closest to the scoped run of the same row; set with
@@ -450,7 +466,10 @@ safe and are bounded by the wrong-hint rule. No product change was made for the 
   measured, loops 8 s. Every run had the machine to itself. 240 runs in the first session and 99
   supplementary ones; none excluded. The script is `src/tests/GC/Arena/aspnet/measure/final.py` on
   the measurement branch.
-- **Figures:** median, with the minimum and maximum of the 3 repetitions in brackets.
+- **Figures:** median, with the minimum and maximum of the repetitions in brackets.
+- **The second campaign** ("Realistic request shapes") used the same harness, pinning and run
+  lengths: 281 runs in one session, 3 repetitions of the heavy rows and 4 of the others, with more
+  (up to 6) for a row that had an odd repetition. No run is removed.
 - **Matched budgets that matched poorly.** For three rows the probed budget did not bring stock to
   the scoped run's memory, and a supplementary stock row was added. Workstation GC at 256 in flight:
   the probe chose 4 MB, which behaves like the default; 8 MB gives the same peak memory and is
@@ -464,35 +483,165 @@ single 10 s probe runs at 256 in flight, stock server GC with a 128 MB gen0 budg
 GC with 32 MB reached 24,012 at 196 MB (scoped: 38,191 at 175 MB). Memory figures in this document
 are in units of 2^20 bytes.
 
-### ASP.NET requests
+### Realistic request shapes
 
-The request builds an order of small objects, touches every line and writes a summary of about 200
-bytes. A request allocates about 145 KB in all (148,700 bytes per request in every run of these
-rows, stock and scoped alike; 149,250 with the await first). The scoped endpoint puts the build and
-the serialisation inside one scope and writes the response after the scope has closed. "Await
-first" is the same request with `await Task.Delay(1)` before the work, so the scope opens after the
-resume.
+Second campaign, 13 December 2026: stock `6d574553e55` against the published product code
+`57612b33a23`, in one session. The question is how much of a real service looks like the 145 KB
+endpoint the first campaign used, which is synthetic. Four shapes, each as an unscoped endpoint and a
+twin whose synchronous work runs inside one scope and which writes its response after the scope has
+closed:
 
-| Row | Configuration | Requests/s | Paused % | p99 ms | Peak resident MB |
-|---|---|--:|--:|--:|--:|
-| Server, 256 in flight | stock | 23,634 (23,577–23,870) | 21.17 | 24.16 | 241 |
-| | stock, matched | 27,131 (26,747–27,264) | 14.74 (14.24–15.10) | 20.27 (20.20–21.40) | 230 (229–231) |
-| | scopes | 38,194 (38,083–39,003) | 0.913 (0.815–0.945) | 14.01 (13.66–15.09) | 236 (221–238) |
-| Server, 64 in flight | stock | 23,929 (23,851–24,086) | 20.66 | 7.82 | 194 |
-| | stock, matched | 26,175 (26,052–26,227) | 11.09 (10.66–11.73) | 7.31 (7.01–7.35) | 228 (226–230) |
-| | scopes | 34,998 (34,482–35,676) | 0.577 (0.560–0.585) | 5.19 (5.03–5.28) | 201 (195–224) |
-| Workstation, 256 in flight | stock | 13,649 (13,542–13,972) | 48.32 | 46.41 | 181 |
-| | stock, matched (8 MB) | 17,325 (16,920–17,387) | 41.65 (41.34–41.66) | 35.61 (34.88–37.44) | 183 (183–183) |
-| | scopes | 38,144 (37,990–38,457) | 2.41 (2.37–2.49) | 14.17 (14.11–14.34) | 176 (175–176) |
-| Workstation, 64 in flight | stock | 13,814 (13,708–13,886) | 46.16 | 13.52 | 172 |
-| | stock, matched | 17,112 (16,948–17,149) | 38.64 (37.90–38.76) | 10.31 (10.25–10.40) | 171 (170–173) |
-| | scopes | 34,673 (32,596–34,984) | 1.67 (1.62–1.68) | 5.32 (5.25–6.07) | 174 (171–176) |
+- **heavy:** builds an order of small objects, touches every line and writes a summary of about 200
+  bytes. 145.2 KB allocated per request.
+- **JSON API page:** a page of 50 to 100 orders serialised with System.Text.Json. 52.3 KB.
+- **ingest POST:** a 4 KB JSON body read from the socket, then parsed, validated, priced and
+  answered. 20.9 KB.
+- **fortunes:** the TechEmpower fortunes shape. 10.9 KB.
 
-Against the matched row: server GC +41 % at 256 in flight and +34 % at 64; workstation GC 2.2 times
-at 256 and 2.0 times at 64. Peak committed memory on the server row at 256 was 205 MB with scopes
-against 223 MB matched.
+"Bytes/request" is the process's allocated bytes over the requests served. Memory is in units of
+2^20 bytes, KB in units of 1,024.
 
-**The await first.**
+| Row | Configuration | n | Requests/s | Paused % | p99 ms | Peak resident MB | Peak committed MB | Bytes/request |
+|---|---|--:|--:|--:|--:|--:|--:|--:|
+| Workstation, heavy, 64 in flight | stock | 3 | 13,399 (12,562–13,438) | 46.43 (46.18–46.73) | 14.17 (14.04–16.05) | 173 (173–176) | 167 (166–170) | 148,716 (148,715–148,718) |
+|  | stock, matched (8 MB) | 3 | 16,354 (15,882–16,702) | 38.32 (37.67–38.70) | 10.52 (10.37–11.09) | 172 (172–174) | 166 (166–167) | 148,714 (148,713–148,714) |
+|  | scopes | 3 | 32,951 (32,059–33,096) | 1.60 (1.60–1.63) | 5.62 (5.50–5.93) | 174 (173–176) | 165 (164–167) | 148,703 (148,703–148,703) |
+| Workstation, heavy, 256 in flight | stock | 3 | 13,554 (13,414–13,785) | 47.28 (47.07–47.55) | 45.19 (42.85–49.38) | 180 (180–182) | 175 (174–175) | 148,717 (148,717–148,718) |
+|  | stock, 4 MB (closest in memory, not used as the match) | 3 | 13,838 (13,482–13,912) | 47.20 (46.78–47.31) | 43.81 (42.69–44.26) | 180 (179–181) | 174 (174–175) | 148,715 (148,714–148,715) |
+|  | stock, matched (8 MB) | 3 | 16,048 (16,002–16,416) | 41.26 (40.56–41.82) | 40.54 (37.31–41.35) | 183 (183–184) | 177 (176–177) | 148,711 (148,711–148,713) |
+|  | scopes | 3 | 36,262 (36,083–36,642) | 2.35 (2.30–2.36) | 15.06 (14.90–15.12) | 177 (174–182) | 168 (165–169) | 148,703 (148,702–148,703) |
+| Workstation, JSON API page, 64 in flight | stock | 4 | 13,122 (12,946–13,354) | 22.06 (21.33–22.37) | 12.20 (11.38–12.99) | 176 (176–177) | 176 (175–178) | 53,597 (53,596–53,602) |
+|  | stock, matched (8 MB) | 4 | 14,649 (14,521–14,722) | 13.87 (13.72–14.24) | 11.30 (10.99–11.76) | 177 (176–178) | 176 (175–177) | 53,598 (53,596–53,603) |
+|  | stock, 4 MB (not the match) | 4 | 13,177 (13,092–13,257) | 21.91 (21.76–22.25) | 11.98 (11.54–12.35) | 177 (176–178) | 177 (176–178) | 53,598 (53,597–53,603) |
+|  | scopes | 4 | 17,039 (16,022–17,171) | 1.55 (1.52–1.74) | 9.52 (9.38–11.07) | 177 (174–179) | 173 (171–173) | 53,603 (53,598–53,606) |
+| Workstation, JSON API page, 256 in flight | stock | 4 | 13,018 (12,942–13,092) | 26.89 (26.73–27.30) | 39.69 (39.14–41.09) | 197 (195–198) | 206 (200–206) | 53,604 (53,602–53,610) |
+|  | stock, matched (8 MB) | 4 | 13,824 (13,070–14,342) | 18.93 (18.55–19.30) | 41.10 (38.10–58.39) | 198 (198–200) | 205 (203–205) | 53,604 (53,597–53,607) |
+|  | scopes | 4 | 17,179 (17,037–17,296) | 2.18 (2.12–2.19) | 32.47 (32.16–33.23) | 196 (191–197) | 200 (194–202) | 53,604 (53,604–53,606) |
+| Workstation, ingest POST, 64 in flight | stock | 4 | 27,978 (27,170–28,399) | 16.35 (16.06–17.05) | 6.29 (6.18–6.70) | 167 (165–167) | 158 (156–158) | 21,364 (21,364–21,364) |
+|  | stock, matched (32 MB) | 4 | 32,491 (32,373–32,930) | 2.55 (2.53–2.67) | 4.94 (4.79–5.13) | 196 (195–196) | 186 (186–186) | 21,361 (21,360–21,361) |
+|  | scopes | 4 | 31,773 (29,818–32,285) | 1.85 (1.77–1.90) | 5.23 (5.10–6.37) | 195 (194–197) | 174 (170–178) | 21,360 (21,360–21,360) |
+| Workstation, ingest POST, 256 in flight | stock | 4 | 28,657 (28,281–29,249) | 27.18 (26.71–27.62) | 18.77 (18.14–20.19) | 173 (173–174) | 163 (163–165) | 21,362 (21,362–21,363) |
+|  | stock, matched (16 MB) | 4 | 34,945 (33,893–35,298) | 9.07 (8.86–9.38) | 15.47 (15.17–18.35) | 187 (186–191) | 178 (177–180) | 21,360 (21,360–21,360) |
+|  | scopes | 4 | 36,048 (35,631–36,245) | 3.31 (2.94–3.54) | 15.01 (14.78–15.29) | 197 (193–200) | 178 (177–181) | 21,359 (21,359–21,360) |
+| Workstation, fortunes, 64 in flight | stock | 4 | 68,784 (68,240–69,350) | 17.27 (16.77–17.46) | 2.51 (2.50–2.58) | 160 (160–161) | 155 (155–155) | 11,170 (11,170–11,171) |
+|  | stock, matched (32 MB) | 4 | 80,789 (79,607–81,573) | 2.64 (2.63–2.68) | 2.19 (2.12–2.23) | 187 (185–187) | 181 (181–181) | 11,168 (11,168–11,168) |
+|  | scopes | 4 | 79,328 (78,148–80,099) | 2.71 (2.58–2.77) | 2.34 (2.25–2.36) | 198 (196–201) | 173 (169–177) | 11,168 (11,168–11,168) |
+| Workstation, fortunes, 256 in flight | stock | 4 | 78,875 (77,040–79,225) | 35.52 (35.01–36.00) | 6.68 (6.62–6.85) | 165 (164–166) | 160 (159–160) | 11,170 (11,170–11,170) |
+|  | stock, matched (32 MB) | 4 | 88,172 (87,061–89,208) | 5.25 (5.14–5.32) | 6.08 (5.99–6.21) | 194 (194–196) | 189 (189–189) | 11,168 (11,168–11,168) |
+|  | scopes | 4 | 86,875 (81,498–87,376) | 4.86 (4.70–4.92) | 6.47 (6.28–7.96) | 200 (194–204) | 183 (174–184) | 11,168 (11,168–11,168) |
+| Server, heavy, 64 in flight | stock | 6 | 22,453 (22,157–23,319) | 19.66 (18.88–20.36) | 8.90 (8.19–9.53) | 220 (193–223) | 212 (185–216) | 148,706 (148,705–148,707) |
+|  | stock, matched (64 MB) | 3 | 24,895 (24,514–25,387) | 10.40 (10.38–13.04) | 7.76 (7.72–8.13) | 227 (227–228) | 220 (220–221) | 148,704 (148,704–148,704) |
+|  | scopes | 3 | 32,890 (32,865–33,079) | 0.559 (0.507–0.561) | 5.68 (5.49–5.80) | 219 (214–222) | 197 (194–199) | 148,703 (148,703–148,703) |
+| Server, heavy, 256 in flight | stock | 3 | 22,745 (22,578–22,985) | 19.94 (19.80–22.95) | 26.17 (25.45–27.20) | 237 (233–246) | 228 (226–234) | 148,704 (148,704–148,705) |
+|  | stock, matched (64 MB) | 3 | 26,099 (25,052–26,256) | 14.15 (13.90–14.88) | 22.15 (21.24–23.50) | 231 (230–232) | 223 (223–223) | 148,704 (148,703–148,704) |
+|  | scopes | 3 | 37,340 (37,041–37,363) | 0.793 (0.782–0.803) | 13.73 (13.67–14.37) | 210 (207–221) | 193 (191–193) | 148,703 (148,702–148,703) |
+| Server, JSON API page, 64 in flight | stock | 4 | 15,328 (15,312–15,454) | 9.19 (9.04–9.37) | 11.09 (10.90–11.19) | 194 (192–196) | 192 (186–194) | 53,603 (53,601–53,604) |
+|  | stock, matched (32 MB) | 4 | 16,476 (16,434–16,992) | 4.46 (4.37–4.71) | 9.87 (9.16–9.92) | 201 (200–203) | 199 (199–200) | 53,601 (53,599–53,604) |
+|  | scopes | 4 | 16,821 (16,505–17,387) | 0.948 (0.861–1.34) | 9.83 (9.16–10.16) | 209 (199–216) | 194 (190–198) | 53,601 (53,594–53,604) |
+| Server, JSON API page, 256 in flight | stock | 4 | 15,807 (15,716–15,977) | 13.24 (12.31–13.42) | 35.33 (34.57–35.67) | 212 (207–215) | 218 (209–220) | 53,606 (53,605–53,608) |
+|  | stock, matched (64 MB) | 6 | 17,378 (16,783–17,534) | 2.66 (1.43–4.25) | 32.50 (31.81–33.31) | 291 (254–328) | 296 (259–334) | 53,609 (53,604–53,628) |
+|  | scopes | 6 | 17,444 (17,044–17,570) | 1.23 (0.742–1.61) | 32.53 (30.94–34.99) | 250 (245–256) | 239 (233–245) | 53,605 (53,603–53,611) |
+| Server, ingest POST, 64 in flight | stock | 4 | 31,385 (28,563–31,886) | 5.45 (4.95–7.02) | 5.40 (5.22–6.78) | 185 (177–201) | 174 (166–187) | 21,361 (21,361–21,361) |
+|  | stock, matched (32 MB) | 4 | 32,117 (31,924–32,189) | 2.91 (2.77–3.03) | 5.07 (4.95–5.12) | 196 (196–197) | 187 (187–187) | 21,360 (21,360–21,361) |
+|  | scopes | 4 | 32,223 (31,706–32,527) | 1.36 (1.27–1.43) | 5.02 (4.83–5.20) | 208 (206–208) | 184 (182–189) | 21,360 (21,360–21,361) |
+| Server, ingest POST, 256 in flight | stock | 4 | 34,263 (32,249–35,410) | 10.89 (8.85–14.11) | 15.85 (15.31–23.27) | 192 (187–195) | 178 (176–183) | 21,360 (21,359–21,360) |
+|  | stock, matched (32 MB) | 4 | 35,943 (34,999–36,676) | 4.17 (4.01–4.22) | 14.84 (14.35–15.43) | 205 (204–205) | 195 (194–196) | 21,360 (21,360–21,360) |
+|  | scopes | 4 | 36,111 (34,891–36,628) | 1.79 (1.71–1.86) | 15.26 (14.42–17.15) | 216 (214–219) | 194 (190–197) | 21,359 (21,359–21,359) |
+| Server, fortunes, 64 in flight | stock | 4 | 58,575 (58,064–59,174) | 26.96 (26.74–27.19) | 2.86 (2.84–2.91) | 156 (156–157) | 150 (150–150) | 11,172 (11,172–11,172) |
+|  | stock, matched (32 MB) | 4 | 79,522 (79,169–80,549) | 2.75 (2.71–2.78) | 2.22 (2.19–2.25) | 189 (188–189) | 182 (182–182) | 11,168 (11,168–11,168) |
+|  | scopes | 4 | 76,300 (65,398–77,691) | 3.95 (3.61–4.32) | 2.43 (2.34–3.04) | 186 (184–187) | 168 (167–169) | 11,168 (11,168–11,168) |
+| Server, fortunes, 256 in flight | stock | 4 | 82,940 (71,368–84,419) | 11.83 (11.58–19.14) | 6.91 (6.66–13.77) | 181 (180–182) | 174 (173–174) | 11,168 (11,168–11,168) |
+|  | stock, matched (32 MB) | 4 | 87,014 (86,219–88,589) | 5.29 (5.15–5.56) | 6.16 (5.92–6.45) | 196 (193–197) | 189 (185–189) | 11,168 (11,168–11,168) |
+|  | scopes | 4 | 84,080 (83,858–84,947) | 7.66 (7.57–7.74) | 7.25 (7.16–7.89) | 188 (186–192) | 173 (168–173) | 11,168 (11,168–11,169) |
+
+Scopes against matched stock and against stock, from the medians above:
+
+| GC | Request | In flight | KB/request | Requests/s against matched stock | against stock | Paused %: scopes / matched / stock | p99 ms: scopes / matched / stock | Peak resident MB: scopes / matched / stock |
+|---|---|--:|--:|--:|--:|--:|--:|--:|
+| Workstation | heavy | 64 | 145.2 | +101.5% | +145.9% | 1.60 / 38.32 / 46.43 | 5.62 / 10.52 / 14.17 | 174 / 172 / 173 |
+| Workstation | heavy | 256 | 145.2 | +126.0% (8 MB; see the caveats) | +167.5% | 2.35 / 41.26 / 47.28 | 15.06 / 40.54 / 45.19 | 177 / 183 / 180 |
+| Workstation | JSON API page | 64 | 52.3 | +16.3% (+29.3% against 4 MB) | +29.9% | 1.55 / 13.87 / 22.06 | 9.52 / 11.30 / 12.20 | 177 / 177 / 176 |
+| Workstation | JSON API page | 256 | 52.3 | +24.3% | +32.0% | 2.18 / 18.93 / 26.89 | 32.47 / 41.10 / 39.69 | 196 / 198 / 197 |
+| Workstation | ingest POST | 64 | 20.9 | −2.2% | +13.6% | 1.85 / 2.55 / 16.35 | 5.23 / 4.94 / 6.29 | 195 / 196 / 167 |
+| Workstation | ingest POST | 256 | 20.9 | +3.2% | +25.8% | 3.31 / 9.07 / 27.18 | 15.01 / 15.47 / 18.77 | 197 / 187 / 173 |
+| Workstation | fortunes | 64 | 10.9 | −1.8% | +15.3% | 2.71 / 2.64 / 17.27 | 2.34 / 2.19 / 2.51 | 198 / 187 / 160 |
+| Workstation | fortunes | 256 | 10.9 | −1.5% | +10.1% | 4.86 / 5.25 / 35.52 | 6.47 / 6.08 / 6.68 | 200 / 194 / 165 |
+| Server | heavy | 64 | 145.2 | +32.1% | +46.5% | 0.56 / 10.40 / 19.66 | 5.68 / 7.76 / 8.90 | 219 / 227 / 220 |
+| Server | heavy | 256 | 145.2 | +43.1% | +64.2% | 0.79 / 14.15 / 19.94 | 13.73 / 22.15 / 26.17 | 210 / 231 / 237 |
+| Server | JSON API page | 64 | 52.3 | +2.1% | +9.7% | 0.95 / 4.46 / 9.19 | 9.83 / 9.87 / 11.09 | 209 / 201 / 194 |
+| Server | JSON API page | 256 | 52.3 | +0.4% | +10.4% | 1.23 / 2.66 / 13.24 | 32.53 / 32.50 / 35.33 | 250 / 291 / 212 |
+| Server | ingest POST | 64 | 20.9 | +0.3% | +2.7% | 1.36 / 2.91 / 5.45 | 5.02 / 5.07 / 5.40 | 208 / 196 / 185 |
+| Server | ingest POST | 256 | 20.9 | +0.5% | +5.4% | 1.79 / 4.17 / 10.89 | 15.26 / 14.84 / 15.85 | 216 / 205 / 192 |
+| Server | fortunes | 64 | 10.9 | −4.1% | +30.3% | 3.95 / 2.75 / 26.96 | 2.43 / 2.22 / 2.86 | 186 / 189 / 156 |
+| Server | fortunes | 256 | 10.9 | −3.4% | +1.4% | 7.66 / 5.29 / 11.83 | 7.25 / 6.16 / 6.91 | 188 / 196 / 181 |
+
+**What it shows.**
+
+- The benefit scales with allocation per request. Against matched stock the heavy request gains
+  +101 % and +126 % under workstation GC and +32 % and +43 % under server GC; the JSON API page
+  +16 % and +24 % under workstation GC and +2 % and +0 % under server GC; the ingest POST is a tie
+  (−2 % to +3 %); fortunes loses 1.5 to 4 %.
+- Time paused is lower with scopes than with matched stock in 13 of the 16 rows. The three where it
+  is not are fortunes rows.
+- **Fortunes is a regression against matched stock:** 1.5 to 4 % fewer requests per second, a worse
+  p99 in all four rows (for example 7.25 against 6.16 ms under server GC at 256 in flight), and more
+  time paused in three. Its scopes reset (99.80 to 99.97 %), so this is not a wrong hint. It is
+  under investigation.
+- Against stock at its default budget, scopes are ahead in every row, from +1.4 % to +167.5 %. Most
+  of that for the small shapes is what a larger gen0 budget also buys.
+- 99.76 to 99.97 % of scopes reset in every scoped row.
+- The branch with the switch off is within −2.2 % and +0.8 % of stock in these rows.
+
+**Caveats.**
+
+- **The memory match is coarse.** The matched budget is a power of two per heap, so the matched row
+  can sit well off the scoped row's memory. The largest gap is the JSON API page under server GC at
+  256 in flight: the matched row peaks at 291 MB (254 to 328) against 250 MB with scopes. That stock
+  row ran in two modes, three runs near 255 MB and three near 325 MB; requests per second were the
+  same in both.
+- **Two matches were close calls.**
+  - JSON API page, workstation GC, 64 in flight: budgets of 4 MB and 8 MB both peak at 177 MB, the
+    same as the scoped row. The 8 MB row, the faster, is taken as the match (+16.3 %); against 4 MB
+    it would be +29.3 %.
+  - Heavy, workstation GC, 256 in flight: 4 MB is the closest in memory (180 MB against the scoped
+    177 MB) and is what the campaign's own table marks as the match. Against that 4 MB match, which
+    behaves like default stock (13,838 against 13,554 requests per second), scopes are +162.0 %.
+    This document uses the 8 MB row instead: it peaks at 183 MB and is faster, and against it
+    scopes are +126.0 %. That is the conservative figure, and the one comparable with the first
+    campaign's.
+- **Scopes cost resident memory on several small-shape rows:** 10 to 12 MB more than matched stock on
+  four of them (fortunes under workstation GC at 64 in flight, 198 against 187 MB; ingest under
+  workstation GC at 256, 197 against 187 MB; ingest under server GC, 208 against 196 MB and 216
+  against 205 MB), and 6 and 8 MB on two more. Peak committed memory is equal or lower with scopes
+  in each of these rows.
+- **Background GC is not exercised by the new shapes.** It is enabled in every row, but the server
+  recorded no background GC in the measured windows of the fortunes and ingest rows or of the JSON
+  rows in the table (25 in the heavy rows).
+- **The unscoped twin is not a weakened baseline.** On stock, the idiomatic handler that returns the
+  page and lets the framework serialise it ran at 12,425 and 9,477 requests per second under
+  workstation GC (64 and 256 in flight) and 14,503 and 15,060 under server GC, below the unscoped
+  twin's 13,122, 13,018, 15,328 and 15,807.
+- **The heavy scoped rows use the raw enter and exit calls.** The same rows through
+  `ArenaScope.Open()` ran at 33,118 and 36,167 requests per second under workstation GC and 32,470
+  and 36,757 under server GC, within 2 % of the rows in the table. The other three shapes use
+  `ArenaScope.Open()`.
+- **Odd repetitions.** 15 repetitions were more than 5 % from their row's median. They are kept in
+  the medians, and their rows show it in the ranges.
+- The machine has an intermittent memory fault (see the limitations); every number here is to be
+  repeated on sound hardware.
+
+**These heavy rows replace the first campaign's.** The first campaign measured the same endpoint on
+the earlier build: under server GC 38,194 against 27,131 requests per second at 256 in flight
+(+41 %) and 34,998 against 26,175 at 64 (+34 %); under workstation GC 38,144 against 17,325 at 256
+(8 MB budget; 2.2 times, +120 %) and 34,673 against 17,112 at 64 (2.0 times, +103 %). In the second
+session all three configurations ran 1 to 7 % slower and the ratios moved little: +43 % and +32 %
+under server GC, +126 % against the same 8 MB budget and +101 % under workstation GC.
+
+### The await first (first campaign)
+
+The heavy request with `await Task.Delay(1)` before the work, so the scope opens after the resume.
+First campaign, build `8877dae3d02`; a request allocates 149,250 bytes. The second campaign did not
+repeat this shape.
 
 | Row | Configuration | Requests/s | Paused % | p99 ms | Peak resident MB |
 |---|---|--:|--:|--:|--:|
@@ -728,6 +877,13 @@ all fixed.
   12 December it does not.
 - **The reset budget.** Earlier text proposed 4 times the gen0 budget. That was measured and
   rejected; the rule is the fixed 1 GB backstop described above.
+- **The heavy-request figures were replaced.** Earlier versions of this document led with the first
+  campaign's figures for the heavy request (server GC +41 % at 256 in flight; workstation GC 2.2
+  times). The second campaign measured the same request on the published product code together with
+  three other request shapes, and its figures are used now (server GC +43 %; workstation GC +126 %
+  against the same budget). The framing changed with them: the earlier text presented the heavy
+  request's gain as the result, and it is the top of a range that falls to nothing at about 20 KB
+  per request.
 - **The plan-phase assert is not a stock defect.** A published version of this document said that a
   rare Checked assert (`size (xl) > 0`) was a defect in stock .NET, reproduced on upstream, and was
   being reported upstream. That was wrong. A memory sweep of the test machine found a faulty memory
@@ -736,6 +892,11 @@ all fixed.
 
 ## Known limitations and open items
 
+- **Small requests do not gain, and the smallest measured one loses.** Against matched stock the
+  ingest request (21 KB) is a tie and the fortunes request (11 KB) is 1.5 to 4 % slower, with a
+  worse p99. The fortunes regression is under investigation.
+- **The heavy request is synthetic.** The largest realistic shape measured, a JSON API page of
+  52 KB, gains 16 to 24 % under workstation GC and 0 to 2 % under server GC.
 - **A scope has a fixed cost,** about 0.3 microseconds on one thread, so it is for request-sized
   work. The microbenchmark notes give the 1 KB figures, including a 12-thread always-escaping loop
   that is 2 times slower under workstation GC and was not pursued.
@@ -770,8 +931,8 @@ all fixed.
 - **Full-GC notification** for a program that allocates mostly inside scopes: the approach check
   runs ahead of the arena branch (test `ArenaFullGcNotify`), but a reset charges nothing, so the
   notification can come later than for the same program without scopes (notes (b)).
-- **Measurement.** One machine, with the load generator on the same machine, under WSL2. Three
-  repetitions per row.
+- **Measurement.** One machine, with the load generator on the same machine, under WSL2. Three to
+  six repetitions per row.
 - **The test machine has an intermittent memory fault.** All measurements and test runs in this
   document come from a machine later found to have one faulty memory cell (the item above). A fault
   of this kind shows in correctness tests as rare spurious failures, not as false passes. The
@@ -811,6 +972,9 @@ all fixed.
 7. Scopes stand aside during a background GC. Keeping them working would change background GC
    marking (a combined barrier; the concurrent mark skips scope regions). Is that acceptable?
 8. Which other platforms and configurations would be required first?
+9. Is the gain for allocation-heavy request work worth the mechanism's cost? The gain is large at
+   145 KB per request, 16 to 24 % for a JSON API page under workstation GC, and nothing at about
+   20 KB and below.
 
 ## Future work
 
@@ -848,16 +1012,18 @@ scope around an `await` can reset. See "Ownership and `await`".
 
 ## Where each headline number comes from
 
-All rows are in the final campaign's table (`artifacts/arena/final/table.md` of the measurement
+The first campaign's rows are in its table (`artifacts/arena/final/table.md` of the measurement
 checkout, with one JSON file per run under `runs/`; not committed). Row names are as in that table.
+The second campaign's rows are in `src/tests/GC/Arena/aspnet/results/bench2.md` on the measurement
+branch; its per-run JSON files are not committed.
 
 | Number in this document | Source |
 |---|---|
-| 38,194 against 27,131 requests/s (+41 %) | `svr-bgc-heavy-c256-on` against `svr-bgc-heavy-c256-stock-gen0`, column req/s |
-| paused 0.9 % against 14.7 % | the same rows, column pause share (0.913, 14.74) |
-| p99 14.0 against 20.3 ms | the same rows, column p99 (14.01, 20.27) |
-| 236 against 230 MB | the same rows, column peak RSS |
-| workstation 2.2 times (38,144 against 17,325) | `wks-bgc-heavy-c256-on` against `wks-bgc-heavy-c256-stock-gen0x8` |
+| request shapes: every figure of the summary table, of "Realistic request shapes" and of its two tables (heavy, JSON API page, ingest POST, fortunes) | second campaign: `src/tests/GC/Arena/aspnet/results/bench2.md` on the measurement branch (commit `47f373d2875`), its two tables; rows `wks-bgc` and `svr-bgc` × `api`, `fortunes`, `ingest`, `heavy` × 64 and 256 in flight, configurations stock, the matched gen0 budget, on |
+| heavy, server GC, 256 in flight: +43 %, paused 0.8 % against 14.2 %, p99 13.7 against 22.2 ms, 210 against 231 MB | the same file, row `svr-bgc`, `heavy`, 256: on 37,340 against matched 26,099 requests/s; 0.793 against 14.15; 13.73 against 22.15; peak RSS 210 against 231 |
+| heavy, workstation GC: +101 % and +126 % (+162 % against the 4 MB row) | the same file, rows `wks-bgc`, `heavy`, 64 and 256: on 32,951 against 16,354; on 36,262 against 16,048 (8 MB, used as the match here; the file marks it "not the match") and against 13,838 (4 MB, the file's match) |
+| time paused lower in 13 of 16 rows; switch off within −2.2 % and +0.8 % of stock; 99.76 to 99.97 % of scopes reset | the same file, second table (pause share, req/s off vs stock) and first table (scopes reset %) |
+| first campaign's heavy rows, now replaced (38,194 against 27,131, +41 %, and the others quoted with them) | first campaign's table, rows `svr-bgc-heavy-c256-on` and `-stock-gen0`, `svr-bgc-heavy-c64-*`, `wks-bgc-heavy-c256-on` and `-stock-gen0x8`, `wks-bgc-heavy-c64-*` |
 | workstation, await first, 2.5 times (30,823 against 12,255) | `wks-bgc-late-c256-on` against `wks-bgc-late-c256-stock-gen0x8` |
 | await first, server, +31 % (31,070 against 23,726) | `svr-bgc-late-c256-on` against `svr-bgc-late-c256-stock-gen0x64` |
 | await first, server, +14 % (15,839 against 13,935) | `svr-bgc-late-c64-on` against `svr-bgc-late-c64-stock-gen0` |
