@@ -23,8 +23,8 @@ Env: LOCK = the machine lock script (required except for plan/table); DRY=1 prin
 
 Configurations:
   stock       upstream 6d574553e55 (stamp checked), the unscoped endpoint or loop
-  stock-gen0  the same, with gen0 budget = the size whose peak resident memory is closest to the
-              final branch's scoped run of the same row (found by `probe`)
+  stock-gen0  the same, with a fixed gen0 budget (smallest = largest, see gen0_env) = the size whose peak
+              resident memory is closest to the final branch's scoped run of the same row (found by `probe`)
   off         the final branch, scopes off, the unscoped endpoint or loop
   on          the final branch, scopes on, the scoped endpoint or loop
   off-scoped, on-unscoped   (default GC flavours only) unused-means-free: the API called with scopes
@@ -287,7 +287,36 @@ def loop_run(name, root, flavour, mix, nbytes, threads, scopes, gen0=None, secon
 
 
 def gen0_env(mb):
-    return f"DOTNET_GCgen0size={hex(mb << 20)} DOTNET_GCgen0MaxBudget={hex(mb << 20)}"
+    """A FIXED gen0 budget: the smallest (GCgen0size) and the largest (GCGen0MaxBudget) set to the same value.
+    The names are the runtime's (src/coreclr/gc/gcconfig.h) and are case-sensitive on Linux. Until bench3 the
+    second was spelled GCgen0MaxBudget, which the runtime does not read: those rows (the first campaign's and
+    bench2's stock-gen0) ran with the smallest budget set and the largest at its default (200 MB per heap
+    under server GC; the larger of 6 MB and the smallest budget under workstation GC, so the workstation rows
+    with 8 MB or more were fixed anyway). gen0_check() reads the result back from the runtime."""
+    return f"DOTNET_GCgen0size={hex(mb << 20)} DOTNET_GCGen0MaxBudget={hex(mb << 20)}"
+
+
+def gen0_check(mb, server):
+    """Whether the runtime used the fixed budget of gen0_env(mb), from a server dump: the largest budget as the
+    GC reports it after its own adjustments (GC.GetConfigurationVariables), and, when the server reports it
+    (bench3 harness), the budget in force at every collection of the window (GC.GetGenerationBudget(0))."""
+    want = mb << 20
+    cfg = ((server.get("gcConfig") or {}).get("all") or {})
+    b = server.get("gen0Budget") or {}
+    out = {"want": want, "gen0size_reported": int(cfg.get("Gen0Size", -1)), "max_reported": int(cfg.get("GCGen0MaxBudget", -1)),
+           "heap_count": int(cfg.get("HeapCount", -1)),
+           "budget_min": b.get("min"), "budget_max": b.get("max"), "budget_samples": b.get("samples")}
+    # Both env variables must be in force. The largest budget (GCGen0MaxBudget) is what the GC computed at
+    # init and reports here, so this is the effective largest budget, not just the environment.
+    # The runtimes of this campaign do not list Gen0Size in GetConfigurationVariables (it is absent), so the
+    # smallest budget is checked through the budget the GC had in force at every collection instead: under
+    # workstation GC (one heap) a fixed smallest = largest budget shows as min = max = want over all samples.
+    out["max_ok"] = out["max_reported"] == want
+    if out["gen0size_reported"] >= 0:
+        out["max_ok"] = out["max_ok"] and out["gen0size_reported"] == want
+    if out["heap_count"] == 1 and (out["budget_samples"] or 0) > 0:
+        out["max_ok"] = out["max_ok"] and out["budget_min"] == want and out["budget_max"] == want
+    return out
 
 
 def asp_run(name, root, flavour, env_extra, path, conc, gen0=None, warm=ASP_WARM, dur=ASP_DUR, force=False):
@@ -333,7 +362,8 @@ kill -TERM $S; wait $S 2>/dev/null
         rec["server"] = {k: s.get(k) for k in ("rps", "requests", "gen0Count", "gen1Count", "gen2Count", "pauseTotalMs",
                                                "pauseShareWall", "peakRssBytes", "peakCommittedBytes", "allocatedBytes",
                                                "bytesPerRequest", "pausePerGcP99Ms", "pausePerGcMaxMs", "gcConfig",
-                                               "recordedByGen", "recordedByKind", "lastBackgroundGcIndex", "gcMissed")}
+                                               "recordedByGen", "recordedByKind", "lastBackgroundGcIndex", "gcMissed",
+                                               "gen0Budget")}
         a = s.get("arena") or {}
         rec["arena"] = {k: a.get(k) for k in ("scopesOpened", "scopesClosed", "scopesReset", "scopesFolded", "resetShare",
                                              "inertEnters", "bytesPerScope", "foldReasons", "escapesByPath")}
@@ -342,6 +372,9 @@ kill -TERM $S; wait $S 2>/dev/null
         rec["ok"] = clean and (root != "asp-final" or rec.get("probe_enter") is (SCOPES_ENV in env_extra))
         if path in ARENASCOPE_PATHS and SCOPES_ENV in env_extra:  # these rows must really open scopes through ArenaScope.Open()
             rec["ok"] = rec["ok"] and rec.get("probe_open") is True
+        if gen0:  # a tuned row is only a tuned row if the runtime took the budget
+            rec["gen0_check"] = gen0_check(gen0, s)
+            rec["ok"] = rec["ok"] and rec["gen0_check"]["max_ok"]
     if not DRY:
         json.dump(rec, open(os.path.join(RUNS, name + ".json"), "w"), indent=1)
     print(f"[{t0}] {name} rc={p.returncode} ok={rec['ok']} rps={rec.get('client', {}).get('rps')}", flush=True)

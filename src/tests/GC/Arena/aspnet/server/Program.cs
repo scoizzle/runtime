@@ -47,6 +47,9 @@ Buffered.Init(
 Heavy.Init((JsonTypeInfo<Order>)jsonOptions.GetTypeInfo(typeof(Order)));
 
 Instr.Init();
+// The GC settings the runtime really uses (bench3): the largest gen0 budget and the heap hard limit as the
+// GC reports them after its own adjustments, and the gen0 budget in force now (GC.GetGenerationBudget).
+Console.WriteLine($"GC CONFIG: {Instr.GcConfigLine()}");
 // Flow arenas (System.Runtime.ArenaFlowScope): /heavy-work-flow and /work-flow run inside a flow
 // begun by this middleware, outermost in the pipeline; the request's top-level Task is created
 // before the flow begins (FlowMiddleware).
@@ -896,6 +899,11 @@ static class Instr
     static long s_missed;
     static long s_lastEph, s_lastFull, s_lastBg;
     static long s_peakCommitted; // largest GCMemoryInfo.TotalCommittedBytes seen at a GC in the measured window
+    // bench3: the gen0 budget in force (GC.GetGenerationBudget(0), heap 0's desired gen0 allocation), read at
+    // every observed GC of the measured window; and the OutOfMemoryExceptions thrown (first chance).
+    static Func<int, long>? s_budget;
+    static long s_budgetMin, s_budgetMax, s_budgetSum, s_budgetN;
+    static long s_oom, s_oom0;
 
     // baselines
     static long s_t0, s_alloc0, s_pause0Ticks, s_req0;
@@ -929,6 +937,8 @@ static class Instr
             s_m3LastAfterGc = GC.GetTotalAllocatedBytes(true);
         }
         s_lastSeenIndex = GC.GetGCMemoryInfo(GCKind.Any).Index;
+        s_budget = typeof(GC).GetMethod("GetGenerationBudget", BindingFlags.NonPublic | BindingFlags.Static)?.CreateDelegate<Func<int, long>>();
+        AppDomain.CurrentDomain.FirstChanceException += static (_, e) => { if (e.Exception is OutOfMemoryException) Interlocked.Increment(ref s_oom); };
         // In M3 mode the sentinel is off: its finalizable object would itself be promoted by every forced GC.
         if (!s_m3) _ = new GcSentinel();
     }
@@ -1016,9 +1026,36 @@ static class Instr
         }
     }
 
+    public static long Gen0Budget() => s_budget?.Invoke(0) ?? -1;
+
+    public static string GcConfigLine()
+    {
+        var cfg = GC.GetConfigurationVariables();
+        string V(string k) => cfg.TryGetValue(k, out var v) ? v.ToString()! : "absent";
+        return $"server={GCSettings.IsServerGC} Gen0Size={V("Gen0Size")} GCGen0MaxBudget={V("GCGen0MaxBudget")} " +
+            $"GCHeapHardLimit={V("GCHeapHardLimit")} HeapCount={V("HeapCount")} " +
+            $"GCDynamicAdaptationMode={V("GCDynamicAdaptationMode")} gen0Budget={Gen0Budget()} " +
+            $"env.GCgen0size={Environment.GetEnvironmentVariable("DOTNET_GCgen0size") ?? "unset"} " +
+            $"env.GCGen0MaxBudget={Environment.GetEnvironmentVariable("DOTNET_GCGen0MaxBudget") ?? "unset"} " +
+            $"env.GCHeapHardLimit={Environment.GetEnvironmentVariable("DOTNET_GCHeapHardLimit") ?? "unset"}";
+    }
+
+    static void NoteBudget()
+    {
+        long b = Gen0Budget();
+        if (b < 0) return;
+        lock (s_gcLock)
+        {
+            if (s_budgetN == 0 || b < s_budgetMin) s_budgetMin = b;
+            if (s_budgetN == 0 || b > s_budgetMax) s_budgetMax = b;
+            s_budgetSum += b; s_budgetN++;
+        }
+    }
+
     public static void OnGc()
     {
         int inFlight = Volatile.Read(ref s_inFlight);
+        if (s_measuring) NoteBudget();
         var eph = GC.GetGCMemoryInfo(GCKind.Ephemeral);
         var full = GC.GetGCMemoryInfo(GCKind.FullBlocking);
         var bg = GC.GetGCMemoryInfo(GCKind.Background);
@@ -1076,7 +1113,9 @@ static class Instr
     public static void Reset()
     {
         s_measuring = false;
-        lock (s_gcLock) { s_gcN = 0; s_missed = 0; }
+        lock (s_gcLock) { s_gcN = 0; s_missed = 0; s_budgetN = 0; s_budgetSum = 0; s_budgetMin = s_budgetMax = 0; }
+        s_oom0 = Interlocked.Read(ref s_oom);
+        NoteBudget();
         s_peakCommitted = GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes;
         s_n = 0; s_m3N = 0;
         s_c0 = GC.CollectionCount(0); s_c1 = GC.CollectionCount(1); s_c2 = GC.CollectionCount(2);
@@ -1134,6 +1173,14 @@ static class Instr
         d["peakRssBytes"] = ProcStatusBytes("VmHWM:");
         d["peakCommittedBytes"] = Math.Max(Volatile.Read(ref s_peakCommitted), GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes);
         d["rssBytes"] = ProcStatusBytes("VmRSS:");
+        lock (s_gcLock)
+            d["gen0Budget"] = new Dictionary<string, object?>
+            {
+                ["now"] = Gen0Budget(), ["min"] = s_budgetMin, ["max"] = s_budgetMax,
+                ["mean"] = s_budgetN > 0 ? (double)s_budgetSum / s_budgetN : 0, ["samples"] = s_budgetN,
+            };
+        d["oomThrown"] = Interlocked.Read(ref s_oom) - s_oom0;
+        d["oomThrownSinceStart"] = Interlocked.Read(ref s_oom);
         d["arena"] = ArenaDump();
 
         // per-GC
