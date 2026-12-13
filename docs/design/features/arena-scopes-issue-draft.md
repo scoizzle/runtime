@@ -23,7 +23,7 @@ a reachable object is never freed.
 second with scopes, ranges across 64 and 256 in flight.
 
 **Out of the box:** stock .NET at its default GC settings. **Tuned:** stock .NET with its gen0
-budget (`DOTNET_GCgen0size`) set per row to match the scoped run's peak memory.
+budget (`DOTNET_GCgen0size` only) set per row to match the scoped run's peak memory.
 
 | Request, KB | workstation GC, req/s vs tuned | server GC, req/s vs tuned |
 |---|--:|--:|
@@ -33,7 +33,8 @@ budget (`DOTNET_GCgen0size`) set per row to match the scoped run's peak memory.
 | Fortunes, 11 | −1.5 to −2 % | −3 to −4 % |
 
 Scopes beat out of the box in every row (+1 % to +168 % requests per second) and pause less in all
-16; on the small shapes part of that is memory. The full tables are at the end.
+16; on the small shapes part of that is memory. The full tables are at the end. The tuned rows are
+being rerun with a fixed gen0 budget (smallest = largest), and the figures will be updated.
 
 ### API Proposal
 
@@ -99,9 +100,11 @@ More in the
 <summary>Measurements: throughput, time paused and peak memory</summary>
 
 Preliminary `[numbers to be confirmed on sound hardware]`. Ranges are across 64 and 256 in flight.
-Heavy is a synthetic endpoint. Tuned is the power-of-two gen0 budget whose peak memory is closest to
-the scoped run (stock's better result where two tie). It answers "just give the GC more memory"; it
-is not set by default and has to be chosen per workload.
+Heavy is a synthetic endpoint. Tuned is the power-of-two gen0 budget (`DOTNET_GCgen0size`, the only
+setting changed) whose peak memory is closest to the scoped run (stock's better result where two
+tie). It answers "just give the GC more memory"; it is not set by default and has to be chosen per
+workload. That setting is the smallest gen0 budget, so the budget was not fixed; the tuned rows are
+being rerun with a fixed one and the figures will be updated.
 
 **Requests per second with scopes, change**
 

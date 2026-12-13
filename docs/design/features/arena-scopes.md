@@ -39,10 +39,12 @@ not a manual lifetime.
 Scopes are compared with two baselines, both stock .NET in the same GC mode.
 
 **Out of the box:** stock .NET at its default GC settings. **Tuned:** stock .NET with its gen0
-budget (`DOTNET_GCgen0size`, and `DOTNET_GCgen0MaxBudget` at the same value) set per row to the
-power-of-two size whose peak memory is closest to the scoped run, taking stock's better result where
-two tie. It answers "just give the GC more memory"; it is not set by default and has to be chosen
-per workload.
+budget (`DOTNET_GCgen0size`, the only setting changed) set per row to the power-of-two size whose
+peak memory is closest to the scoped run, taking stock's better result where two tie. It answers
+"just give the GC more memory"; it is not set by default and has to be chosen per workload. That
+setting is the smallest gen0 budget; the largest stayed at its default, so the budget was not fixed.
+The tuned rows are being rerun with a fixed budget (smallest = largest), and the figures will be
+updated.
 
 The tables below are medians; ranges are across 64 and 256 requests in flight, and the rows are in
 "Realistic request shapes". Heavy is a synthetic endpoint.
@@ -127,7 +129,10 @@ Server GC:
   tuned, 19.9 % out of the box; p99 13.7, 22.2 and 26.2 ms; peak resident memory 210, 231 and
   237 MB.
 - **The fortunes request is slower with scopes than tuned,** by 1.5 to 4 %, with a worse p99 and, in
-  three of its four rows, more time paused. This is under investigation.
+  three of its four rows, more time paused. An investigation attributes about 1 % to the scope's
+  fixed cost and, under server GC, the rest to a defect in how scopes are charged to an adaptive
+  gen0 budget, which a fixed budget does not show ("The tuned budget was not fixed"). The rows are
+  being rerun.
 - **With an `await` before the scoped work** (first campaign, heavy request, 256 in flight, against
   tuned): server GC +31 %, workstation GC 2.5 times.
 
@@ -534,8 +539,9 @@ safe and are bounded by the wrong-hint rule. No product change was made for the 
 - **GC modes:** workstation and server GC, each with background GC on (the default).
 - **Configurations:** *out of the box* (stock at its default settings); *tuned (memory-matched)*
   (stock with the gen0 budget, a power of two from 4 to 512 MB per heap, whose peak resident memory
-  was closest to the scoped run of the same row; set with `DOTNET_GCgen0size` and
-  `DOTNET_GCgen0MaxBudget`); *off* (the branch with the switch off); *scopes* (the branch with the
+  was closest to the scoped run of the same row; set with `DOTNET_GCgen0size`, which is the
+  smallest gen0 budget, and nothing else; see "The tuned budget was not fixed" under "Realistic
+  request shapes"); *off* (the branch with the switch off); *scopes* (the branch with the
   switch on and the scoped endpoint or loop). "Stock" alone names the unmodified runtime.
 - **The two baselines.** Out of the box is what services run today. Tuned is chosen per row with
   hindsight, after the scoped run's memory is known; where two budgets tie or nearly tie on memory,
@@ -581,10 +587,12 @@ closed:
 2^20 bytes, KB in units of 1,024.
 
 **Out of the box:** stock .NET at its default GC settings. **Tuned:** stock .NET with its gen0
-budget (`DOTNET_GCgen0size`, and `DOTNET_GCgen0MaxBudget` at the same value) set per row to the
-power-of-two size whose peak memory is closest to the scoped run, taking stock's better result where
-two tie. It answers "just give the GC more memory"; it is not set by default and has to be chosen
-per workload.
+budget (`DOTNET_GCgen0size`, the only setting changed) set per row to the power-of-two size whose
+peak memory is closest to the scoped run, taking stock's better result where two tie. It answers
+"just give the GC more memory"; it is not set by default and has to be chosen per workload. That
+setting is the smallest gen0 budget; the largest stayed at its default, so the budget was not fixed.
+The tuned rows are being rerun with a fixed budget (smallest = largest), and the figures will be
+updated.
 
 | Row | Configuration | n | Requests/s | Paused % | p99 ms | Peak resident MB | Peak committed MB | Bytes/request |
 |---|---|--:|--:|--:|--:|--:|--:|--:|
@@ -680,8 +688,8 @@ medians above. The three-part cells are out of the box / tuned / scopes:
   fortunes rows.
 - **Fortunes is a regression against tuned:** 1.5 to 4 % fewer requests per second, a worse
   p99 in all four rows (for example 7.25 against 6.16 ms under server GC at 256 in flight), and more
-  time paused in three. Its scopes reset (99.80 to 99.97 %), so this is not a wrong hint. It is
-  under investigation.
+  time paused in three. Its scopes reset (99.80 to 99.97 %), so this is not a wrong hint. It has
+  been investigated; see "The tuned budget was not fixed" below.
 - 99.76 to 99.97 % of scopes reset in every scoped row.
 - The branch with the switch off is within −2.2 % and +0.8 % of out of the box in these rows.
 
@@ -718,6 +726,26 @@ medians above. The three-part cells are out of the box / tuned / scopes:
   `ArenaScope.Open()` ran at 33,118 and 36,167 requests per second under workstation GC and 32,470
   and 36,757 under server GC, within 2 % of the rows in the table. The other three shapes use
   `ArenaScope.Open()`.
+- **The tuned budget was not fixed.** The benchmark script set `DOTNET_GCgen0size` and
+  `DOTNET_GCgen0MaxBudget`. The runtime's name for the second is `GCGen0MaxBudget`, and environment
+  names are case-sensitive on Linux, so it was ignored. Every tuned row of both campaigns therefore
+  ran with the smallest gen0 budget set to the stated size and the largest at its default (200 MB,
+  read back from the GC's configuration in each run), not with a fixed budget. The memory match
+  itself is unaffected: it matched peak resident memory. What it matched was an adaptive budget.
+  - **The effect on fortunes** (investigation on the same runtime, server GC, 64 in flight; record
+    `src/tests/GC/Arena/aspnet/results/fortunes.md` on the investigation branch). At the 32 MB
+    setting the probe picked, the scoped run collected gen0 27 % more often than tuned (626 against
+    492 collections in 20 s). The record attributes this to the scopes' gen0 bookkeeping, which
+    charges about 41 KB per scope of about 10 KB, interacting with the adaptive budget, and calls it
+    a defect of the prototype: about 2.5 of the 3 to 4 % lost. With budgets that are really
+    fixed and matched on memory (scopes at 32 MB, 234 MB peak resident; stock at 64 MB, 225 MB),
+    scopes lose 0.9 % (69,411 against 70,050 requests per second) instead of 3 to 4 %, and pause
+    less (0.23 % against 1.17 % of the time) with a slightly better p99 (2.67 against 2.76 ms).
+  - **What remains** is the scope's fixed cost: about 2.1 microseconds of CPU per request on this
+    shape, 3.1 % of the server's CPU samples, more than half of it the close check's stack scan.
+    That is the whole of the workstation loss.
+  - **The tuned rows are being rerun** with a fixed budget (smallest = largest), for every shape,
+    and the figures in this document will be updated. The out-of-the-box rows are not affected.
 - **Odd repetitions.** 15 repetitions were more than 5 % from their row's median. They are kept in
   the medians, and their rows show it in the ranges.
 - The machine has an intermittent memory fault (see the limitations); every number here is to be
@@ -737,7 +765,8 @@ First campaign, build `8877dae3d02`; a request allocates 149,250 bytes. The seco
 repeat this shape.
 
 **Out of the box:** stock .NET at its default GC settings. **Tuned:** stock .NET with its gen0
-budget set per row to the size whose peak memory is closest to the scoped run.
+budget (`DOTNET_GCgen0size` only) set per row to the size whose peak memory is closest to the scoped
+run.
 
 | Row | Configuration | Requests/s | Paused % | p99 ms | Peak resident MB |
 |---|---|--:|--:|--:|--:|
@@ -764,7 +793,8 @@ A loop that allocates about 100 KB of small arrays per iteration and drops them,
 inside a scope ("scopes") or not. Nanoseconds per iteration per thread; lower is better.
 
 **Out of the box:** stock .NET at its default GC settings. **Tuned:** stock .NET with its gen0
-budget set per row to the size whose peak memory is closest to the scoped run.
+budget (`DOTNET_GCgen0size` only) set per row to the size whose peak memory is closest to the scoped
+run.
 
 | Threads | GC | out of the box | tuned | scopes | scopes against tuned |
 |---|---|--:|--:|--:|---|
@@ -977,6 +1007,10 @@ all fixed.
   12 December it does not.
 - **The reset budget.** Earlier text proposed 4 times the gen0 budget. That was measured and
   rejected; the rule is the fixed 1 GB backstop described above.
+- **The tuned rows did not fix the gen0 budget.** Earlier versions of this document said the tuned
+  (then "matched") rows set `DOTNET_GCgen0size` and `DOTNET_GCgen0MaxBudget`. Only the first took
+  effect; the second was misspelled in the benchmark script and ignored. See "The tuned budget was
+  not fixed". The tuned rows of both campaigns are being rerun.
 - **The heavy-request figures were replaced.** Earlier versions of this document led with the first
   campaign's figures for the heavy request (server GC +41 % at 256 in flight; workstation GC 2.2
   times). The second campaign measured the same request on the published product code together with
@@ -994,7 +1028,8 @@ all fixed.
 
 - **Small requests do not gain against tuned, and the smallest measured one loses.** Against tuned the
   ingest request (21 KB) is a tie and the fortunes request (11 KB) is 1.5 to 4 % slower, with a
-  worse p99. The fortunes regression is under investigation.
+  worse p99. With really fixed budgets the fortunes loss under server GC was 0.9 %; the tuned rows
+  are being rerun ("The tuned budget was not fixed").
 - **The heavy request is synthetic.** The largest realistic shape measured, a JSON API page of
   52 KB, gains 16 to 24 % under workstation GC and 0 to 2 % under server GC.
 - **A scope has a fixed cost,** about 0.3 microseconds on one thread, so it is for request-sized
@@ -1122,6 +1157,7 @@ branch; its per-run JSON files are not committed.
 | request shapes: every figure of the summary table, of "Realistic request shapes" and of its two tables (heavy, JSON API page, ingest POST, fortunes) | second campaign: `src/tests/GC/Arena/aspnet/results/bench2.md` on the measurement branch (commit `47f373d2875`), its two tables; rows `wks-bgc` and `svr-bgc` × `api`, `fortunes`, `ingest`, `heavy` × 64 and 256 in flight, configurations stock (out of the box here), the gen0 budget rows (tuned here) and on (scopes here); the changes against out of the box are the file's "on vs stock" column |
 | heavy, server GC, 256 in flight: +43 %, paused 0.8 % against 14.2 %, p99 13.7 against 22.2 ms, 210 against 231 MB | the same file, row `svr-bgc`, `heavy`, 256: on 37,340 against tuned 26,099 requests/s; 0.793 against 14.15; 13.73 against 22.15; peak RSS 210 against 231 |
 | heavy, workstation GC: +101 % and +126 % (+162 % against the 4 MB row) | the same file, rows `wks-bgc`, `heavy`, 64 and 256: on 32,951 against 16,354; on 36,262 against 16,048 (8 MB, used as the match here; the file marks it "not the match") and against 13,838 (4 MB, the file's match) |
+| fortunes with fixed budgets: 69,411 against 70,050 requests/s (−0.9 %), paused 0.23 % against 1.17 %, p99 2.67 against 2.76 ms, 234 against 225 MB; 626 against 492 gen0 collections; about 41 KB charged per 10 KB scope; 2.1 microseconds and 3.1 % of CPU | `src/tests/GC/Arena/aspnet/results/fortunes.md` on the investigation branch, sections 0 to 2 |
 | time paused lower in 13 of 16 rows; switch off within −2.2 % and +0.8 % of stock; 99.76 to 99.97 % of scopes reset | the same file, second table (pause share, req/s off vs stock) and first table (scopes reset %) |
 | first campaign's heavy rows, now replaced (38,194 against 27,131, +41 %, and the others quoted with them) | first campaign's table, rows `svr-bgc-heavy-c256-on` and `-stock-gen0`, `svr-bgc-heavy-c64-*`, `wks-bgc-heavy-c256-on` and `-stock-gen0x8`, `wks-bgc-heavy-c64-*` |
 | workstation, await first, 2.5 times (30,823 against 12,255) | `wks-bgc-late-c256-on` against `wks-bgc-late-c256-stock-gen0x8` |
