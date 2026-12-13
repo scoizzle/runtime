@@ -17,6 +17,7 @@ Filters (any subcommand; they only choose which rows exist, never what a run doe
   --wronghint-threads 12       the wrong-hint loop at these thread counts only (default: --threads)
   --extras heavy:256           off-scoped and on-unscoped for these shape:conc rows only (default: all)
   --configs on-rerun,on-open   only these configurations (default: the six of the first campaign)
+  --no-loops                   no loop rows (ASP.NET rows only)
 Env: LOCK = the machine lock script (required except for plan/table); DRY=1 prints the commands instead.
      SCOPES_ENV = the switch that turns scopes on (default DOTNET_GCArenaScopes=1).
 
@@ -34,13 +35,22 @@ Configurations:
   on-rerun, off-rerun   (only with --configs) `on` and `off` again under another name, for a later session:
               the same binaries as on-open (the harness as rebuilt, the loop from FoldCostOpen.dll), so
               on-open minus on-rerun is the cost of the API. They also record background GCs.
+  stock-gen0x (only with --configs) stock at the next larger gen0 budget, only for the rows whose probe ended
+              at the smallest budget (the probe could not go lower, so the match may be one-sided); the
+              report takes whichever of stock-gen0 and stock-gen0x is closer in peak resident memory to `on`.
+  stock-direct (only with --configs) stock on the shape's idiomatic endpoint (the handler returns the object
+              and the framework serialises it: /api-orders-direct); only the shapes that have one.
 GC flavours: workstation and server, each with background GC on (the default) and off.
 ASP.NET rows: heavy (/heavy-sync[-scoped]), light (/sync-buf, /sync-scoped), late (the await first:
   /heavy-late[-scoped]), at 64 and 256 in flight. Server on cores 0-7, client on 8-11.
+  Bench2 (only with --shapes; server/Bench2.cs): api (/api-orders[-scoped], a JSON page of 50-100 orders),
+  fortunes (/fortunes[-scoped], the TechEmpower shape), ingest (POST /ingest[-scoped] with the body
+  measure/bench2-ingest.json). Their scoped endpoints open the scope through ArenaScope.Open().
 Loop rows (FoldCostM4): reset loops at 1 KB and 100 KB per scope, and the wrong-hint loop (every
   scope keeps an object and folds), at 1, 6 and 12 threads.
 Every run records: pause time and pause share, p99 (ASP.NET), requests per second or ns per iteration,
-  peak resident and peak committed, and perf stat cycles, instructions, L2 misses, DRAM fills.
+  peak resident and peak committed, and perf stat cycles, instructions, L2 misses, DRAM fills; ASP.NET runs
+  also the bytes allocated per request and the share of the closed scopes that were reset (the rest folded).
 Outputs: artifacts/arena/final/{state.json,gen0.json,runs/*.json,prof/*.data}."""
 import json, os, re, shutil, statistics, subprocess, sys, time
 
@@ -68,8 +78,14 @@ DEFAULT_FLAVOURS = ("wks-bgc", "svr-bgc")
 SHAPES = {"heavy": ("/heavy-sync", "/heavy-sync-scoped"), "light": ("/sync-buf", "/sync-scoped"),
           "late": ("/heavy-late", "/heavy-late-scoped")}
 OPEN_PATHS = {"heavy": "/heavy-sync-open", "late": "/heavy-late-open"}  # the scoped endpoint through ArenaScope
-CONFIGS = ("stock", "stock-gen0", "off", "on", "off-scoped", "on-unscoped")  # --configs; also on-open, on-rerun, off-rerun
-ALL_CONFIGS = CONFIGS + ("on-open", "on-rerun", "off-rerun")
+# Bench2: chosen with --shapes only, so the default matrix is the first campaign's.
+BENCH2_SHAPES = {"api": ("/api-orders", "/api-orders-scoped"), "fortunes": ("/fortunes", "/fortunes-scoped"),
+                 "ingest": ("/ingest", "/ingest-scoped")}
+DIRECT_PATHS = {"api": "/api-orders-direct"}  # the idiomatic endpoint of a shape (stock-direct)
+BODY_FILES = {"/ingest": "measure/bench2-ingest.json", "/ingest-scoped": "measure/bench2-ingest.json"}  # POST bodies, in the harness
+ARENASCOPE_PATHS = set(OPEN_PATHS.values()) | {scoped for _, scoped in BENCH2_SHAPES.values()}  # scoped through ArenaScope.Open()
+CONFIGS = ("stock", "stock-gen0", "off", "on", "off-scoped", "on-unscoped")  # --configs; also the rest of ALL_CONFIGS
+ALL_CONFIGS = CONFIGS + ("on-open", "on-rerun", "off-rerun", "stock-gen0x", "stock-direct")
 CONCS = (64, 256)
 LOOPS = {"reset": ("plain-reset", "reset"), "wronghint": ("plain-fold", "fold")}  # (unscoped mix, scoped mix)
 LOOP_BYTES = (1024, 102400)
@@ -288,7 +304,8 @@ def asp_run(name, root, flavour, env_extra, path, conc, gen0=None, warm=ASP_WARM
     server = (f"{env} ASPNETCORE_URLS=http://127.0.0.1:5077 taskset -c 0-7 {R[root]}/dotnet "
               f"{H}/server/bin/Release/net12.0/Server.dll")
     client = (f"{BASE_ENV} DOTNET_gcServer=0 taskset -c 8-11 {R['asp-client']}/dotnet {H}/client/bin/Release/net12.0/Client.dll "
-              f"--url http://127.0.0.1:5077 --path {path} --conc {conc} --warmup {warm} --duration {dur} --out {cj}")
+              f"--url http://127.0.0.1:5077 --path {path} --conc {conc} --warmup {warm} --duration {dur} --out {cj}"
+              + (f" --body-file {os.path.join(H, BODY_FILES[path])}" if path in BODY_FILES else ""))
     script = f"""
 {server} > {sl} 2>&1 &
 S=$!
@@ -317,10 +334,13 @@ kill -TERM $S; wait $S 2>/dev/null
                                                "pauseShareWall", "peakRssBytes", "peakCommittedBytes", "allocatedBytes",
                                                "bytesPerRequest", "pausePerGcP99Ms", "pausePerGcMaxMs", "gcConfig",
                                                "recordedByGen", "recordedByKind", "lastBackgroundGcIndex", "gcMissed")}
+        a = s.get("arena") or {}
+        rec["arena"] = {k: a.get(k) for k in ("scopesOpened", "scopesClosed", "scopesReset", "scopesFolded", "resetShare",
+                                             "inertEnters", "bytesPerScope", "foldReasons", "escapesByPath")}
         clean = not c["client"].get("errors") and not c["client"].get("non200")
         # On the final branch the server's start-up probe must enter exactly when scopes are switched on.
         rec["ok"] = clean and (root != "asp-final" or rec.get("probe_enter") is (SCOPES_ENV in env_extra))
-        if path in OPEN_PATHS.values():  # the ArenaScope rows must really open scopes through ArenaScope.Open()
+        if path in ARENASCOPE_PATHS and SCOPES_ENV in env_extra:  # these rows must really open scopes through ArenaScope.Open()
             rec["ok"] = rec["ok"] and rec.get("probe_open") is True
     if not DRY:
         json.dump(rec, open(os.path.join(RUNS, name + ".json"), "w"), indent=1)
@@ -338,7 +358,12 @@ def asp_specs(gen0):
             for conc in CONCS:
                 b = f"asp-{fl}-{shape}-c{conc}"
                 out.append((f"{b}-stock", "asp-stock", fl, "", plain, conc, None))
-                out.append((f"{b}-stock-gen0", "asp-stock", fl, "", plain, conc, gen0.get(f"asp:{fl}:{shape}:{conc}", "?")))
+                g = gen0.get(f"asp:{fl}:{shape}:{conc}", "?")
+                out.append((f"{b}-stock-gen0", "asp-stock", fl, "", plain, conc, g))
+                if g == GEN0_MB[0]:  # the probe ended at the smallest budget: the next one up as well
+                    out.append((f"{b}-stock-gen0x", "asp-stock", fl, "", plain, conc, GEN0_MB[1]))
+                if shape in DIRECT_PATHS:
+                    out.append((f"{b}-stock-direct", "asp-stock", fl, "", DIRECT_PATHS[shape], conc, None))
                 out.append((f"{b}-off", "asp-final", fl, "", plain, conc, None))
                 out.append((f"{b}-on", "asp-final", fl, SCOPES_ENV, scoped, conc, None))
                 if fl in DEFAULT_FLAVOURS and (EXTRAS is None or (shape, conc) in EXTRAS):
@@ -559,6 +584,8 @@ def table():
             asp.setdefault(key, []).append({
                 "pause ms": s["pauseTotalMs"], "pause share %": 100 * s["pauseShareWall"], "p99 ms": c["latP99Us"] / 1000,
                 "req/s": c["rps"], "peak RSS MB": s["peakRssBytes"] / 2**20, "peak committed MB": s["peakCommittedBytes"] / 2**20,
+                "bytes/req": s["bytesPerRequest"],
+                "scopes reset %": (lambda a: 100 * a["scopesReset"] / a["scopesClosed"] if a.get("scopesClosed") else float("nan"))(r.get("arena") or {}),
                 "cycles/req": g("cycles") / n, "instr/req": g("instructions") / n, "L2 miss/req": g("l2_miss") / n,
                 "DRAM fills/req": g("fills_dram") / n, "GCs": s["gen0Count"] + s["gen1Count"] + s["gen2Count"],
                 "gen2 GCs": s["gen2Count"],
@@ -622,9 +649,11 @@ if __name__ == "__main__":
     if csv("--flavours"):
         FLAVOURS = keep(FLAVOURS, csv("--flavours"), "flavour")
     if csv("--shapes"):
-        SHAPES = keep(SHAPES, csv("--shapes"), "shape")
+        SHAPES = keep({**SHAPES, **BENCH2_SHAPES}, csv("--shapes"), "shape")
     if csv("--loops"):
         LOOPS = keep(LOOPS, csv("--loops"), "loop")
+    if "--no-loops" in sys.argv:
+        LOOPS = {}
     if csv("--concs"):
         CONCS = tuple(int(x) for x in csv("--concs"))
     if csv("--loop-bytes"):

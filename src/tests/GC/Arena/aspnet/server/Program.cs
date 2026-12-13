@@ -131,6 +131,17 @@ app.MapGet("/heavy-late-open", static (HttpContext ctx, ILogger<OrderService> lo
 app.MapGet("/heavy-json", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: false));
 app.MapGet("/heavy-json-scoped", static (HttpContext ctx, ILogger<OrderService> log) => Heavy.Json(ctx, log, scoped: true));
 
+// Bench2 (Bench2.cs): a JSON API page, the fortunes page and a JSON ingest, each with a twin inside
+// `using (ArenaScope.Open())` (through ArenaScopeApi).
+Bench2.Init(jsonOptions);
+app.MapGet("/api-orders", static (HttpContext ctx) => Bench2.Orders(ctx, scoped: false));
+app.MapGet("/api-orders-scoped", static (HttpContext ctx) => Bench2.Orders(ctx, scoped: true));
+app.MapGet("/api-orders-direct", static () => Bench2.BuildOrdersPage(Bench2.NextSeed()));
+app.MapGet("/fortunes", static (HttpContext ctx) => Bench2.Fortunes(ctx, scoped: false));
+app.MapGet("/fortunes-scoped", static (HttpContext ctx) => Bench2.Fortunes(ctx, scoped: true));
+app.MapPost("/ingest", static (HttpContext ctx) => Bench2.Ingest(ctx, scoped: false));
+app.MapPost("/ingest-scoped", static (HttpContext ctx) => Bench2.Ingest(ctx, scoped: true));
+
 app.MapGet("/ctl/ping", static () => "ok");
 app.MapGet("/ctl/gc", static () => { GC.Collect(0); return "gc"; });
 app.MapGet("/ctl/reset", static () => { Instr.Reset(); return "reset"; });

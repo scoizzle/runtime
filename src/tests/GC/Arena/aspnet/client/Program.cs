@@ -1,6 +1,7 @@
 // Closed-loop HTTP/1.1 keep-alive load generator.
 // Usage: Client --url http://127.0.0.1:5077 --path /json --conc 8 --warmup 10 --duration 20 --out run.json
 //        [--count N: measure N requests instead of a duration] [--body N: POST N bytes instead of GET]
+//        [--body-file F: POST the bytes of F instead of GET]
 using System.Diagnostics;
 using System.Net;
 using System.Text.Json;
@@ -16,6 +17,7 @@ double duration = double.Parse(opts.GetValueOrDefault("duration", "20"));
 string? outFile = opts.GetValueOrDefault("out");
 long count = long.Parse(opts.GetValueOrDefault("count", "0"));
 byte[]? body = int.TryParse(opts.GetValueOrDefault("body"), out int bodyBytes) && bodyBytes > 0 ? new byte[bodyBytes] : null;
+if (opts.GetValueOrDefault("body-file") is string bodyFile) body = File.ReadAllBytes(bodyFile); // POST this file's bytes
 
 HttpClient MakeClient(int maxConn) => new(new SocketsHttpHandler
 {
