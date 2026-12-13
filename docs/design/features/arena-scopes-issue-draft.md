@@ -15,29 +15,35 @@ on the fork branch `arena-scopes-min`.
 
 Much server allocation is dead by the end of a stretch of synchronous code, and the GC finds that
 out one gen0 collection at a time. An arena scope marks such a stretch: the thread allocates from GC
-regions of its own, and at close the runtime either resets them (nothing outside refers in: no
-collection, no gen0 charge) or folds them into gen0 as if there had been no scope. It is a hint, not
-a manual lifetime: a reachable object is never freed.
+regions of its own, and at close the runtime resets them if nothing outside refers in (no
+collection, no gen0 charge) and otherwise folds them into gen0. It is a hint, not a manual lifetime:
+a reachable object is never freed.
 
-The benefit scales with what a request allocates: large for allocation-heavy request work, 16 to
-24 % for a typical JSON API under workstation GC, none below about 20 KB per request. Time paused
-drops in 13 of the 16 rows.
+Against .NET out of the box, scopes are ahead in every row measured, by 1 to 168 % in requests per
+second. Against a tuned GC, the benefit that is not just memory scales with what a request
+allocates: large for allocation-heavy work, 16 to 24 % for a JSON API under workstation GC, none
+below about 20 KB per request.
 
-**Preliminary** `[numbers to be confirmed on sound hardware]`: ASP.NET Core endpoints against stock
-in the same GC mode with a matched gen0 budget, at 64 and 256 in flight.
+**Preliminary** `[numbers to be confirmed on sound hardware]`: ASP.NET Core endpoints at 64 and 256
+in flight.
 
-| Request, KB allocated | GC | requests/s, % | paused %, matched → scopes |
-|---|---|--:|--:|
-| Heavy (synthetic), 145 | workstation | +101 to +126 | 38–41 → 1.6–2.4 |
-| | server | +32 to +43 | 10–14 → 0.6–0.8 |
-| JSON API page, 52 | workstation | +16 to +24 | 14–19 → 1.6–2.2 |
-| | server | +0 to +2 | 2.7–4.5 → 0.9–1.2 |
-| Ingest POST, 21 | workstation | −2 to +3 | 2.6–9.1 → 1.9–3.3 |
-| | server | +0 to +1 | 2.9–4.2 → 1.4–1.8 |
-| Fortunes, 11 | workstation | −1.5 to −2 | 2.6–5.3 → 2.7–4.9 |
-| | server | −3 to −4, worse p99 | 2.8–5.3 → 4.0–7.7 |
+**Out of the box:** stock .NET at its default GC settings. **Tuned:** stock .NET with its gen0
+budget (`DOTNET_GCgen0size`) set per row to the power-of-two size whose peak memory is closest to
+the scoped run (stock's better result where two tie). It answers "just give the GC more memory"; it
+is not set by default and has to be chosen per workload.
 
-Fortunes is under investigation. Release, background GC on, medians of 3 to 6 runs.
+| Request, KB | GC | vs out of the box, % | vs tuned, % | paused %, out of the box → tuned → scopes |
+|---|---|--:|--:|--:|
+| Heavy (synthetic), 145 | workstation | +146 to +168 | +101 to +126 | 46–47 → 38–41 → 1.6–2.4 |
+| | server | +46 to +64 | +32 to +43 | 20 → 10–14 → 0.6–0.8 |
+| JSON API page, 52 | workstation | +30 to +32 | +16 to +24 | 22–27 → 14–19 → 1.6–2.2 |
+| | server | +10 | +0 to +2 | 9–13 → 2.7–4.5 → 0.9–1.2 |
+| Ingest POST, 21 | workstation | +14 to +26 | −2 to +3 | 16–27 → 2.6–9.1 → 1.9–3.3 |
+| | server | +3 to +5 | +0 to +1 | 5.5–11 → 2.9–4.2 → 1.4–1.8 |
+| Fortunes, 11 | workstation | +10 to +15 | −1.5 to −2 | 17–36 → 2.6–5.3 → 2.7–4.9 |
+| | server | +1 to +30 | −3 to −4, worse p99 | 12–27 → 2.8–5.3 → 4.0–7.7 |
+
+Fortunes against tuned is under investigation. Medians of 3 to 6 runs.
 
 ### API Proposal
 
@@ -77,7 +83,7 @@ app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
 
 - JIT escape analysis: it removes allocations the JIT proves never leave a method; scopes cover
   whole call trees, library code and run-time lifetimes, and the two compose.
-- A larger gen0 budget: that is the matched baseline above.
+- A larger gen0 budget: that is the tuned baseline above.
 - Object pooling: code changes per type, and an unchecked lifetime.
 - Regions without escape tracking: removed, because a missed escape is a use after free.
 
@@ -85,7 +91,7 @@ app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
 
 - Safety: two independent checks before any reset (a write-barrier escape record, a scan of the
   closing thread's roots), with fatal checks in every build.
-- A fixed cost of about 0.3 microseconds per scope, and no gain for small requests.
+- A fixed cost of about 0.3 microseconds per scope, and no gain over tuned for small requests.
 - x64 Linux with regions only.
 - Fewer gen0 collections, so finalizers run later (backstop: 1 GB of resets).
 
@@ -96,5 +102,5 @@ app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
 3. Is the gain for allocation-heavy request work worth the mechanism's cost?
 4. API name and namespace?
 
-Costs, tests, limitations and more questions: the
+More in the
 [design document](https://github.com/scoizzle/runtime/blob/arena-scopes-min/docs/design/features/arena-scopes.md).
