@@ -149,7 +149,25 @@ app.MapPost("/ingest-scoped", static (HttpContext ctx) => Bench2.Ingest(ctx, sco
 app.MapGet("/ctl/ping", static () => "ok");
 app.MapGet("/ctl/gc", static () => { GC.Collect(0); return "gc"; });
 app.MapGet("/ctl/reset", static () => { Instr.Reset(); return "reset"; });
-app.MapGet("/ctl/dump", static () => Results.Text(Instr.Dump(), "application/json"));
+app.MapGet("/ctl/dump", static () =>
+{
+    // Under GCHeapHardLimit the measurement's own arrays leave little room, so the full dump's per-GC and
+    // request-level derivation (which allocate tens of megabytes) can push a nearly full heap over the
+    // limit and turn the dump into a 500 - exactly the rows that compare configurations under the limit.
+    // Use the compact dump there (the campaign reads the scalar and arena counters) and, if even that
+    // throws, collect and retry once.
+    bool limited = Environment.GetEnvironmentVariable("DOTNET_GCHeapHardLimit") is not null;
+    string json;
+    try { json = Instr.Dump(compact: limited); }
+    catch (OutOfMemoryException)
+    {
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
+        json = Instr.Dump(compact: true);
+    }
+    return Results.Text(json, "application/json");
+});
 
 app.Run();
 
@@ -1135,7 +1153,7 @@ static class Instr
         s_measuring = true;
     }
 
-    public static string Dump()
+    public static string Dump(bool compact = false)
     {
         s_measuring = false;
         long t1 = Stopwatch.GetTimestamp();
@@ -1190,12 +1208,32 @@ static class Instr
         d["oomThrownSinceStart"] = Interlocked.Read(ref s_oom);
         d["arena"] = ArenaDump();
 
-        // per-GC
-        GcRec[] gcs;
+        // Per-GC counters, read under the lock without a copy (the compact dump needs only these; the full
+        // per-GC and request-level derivations below allocate tens of megabytes).
+        int gcN, byGen0 = 0, byGen1 = 0, byGen2 = 0, byKind0 = 0, byKind1 = 0, byKind2 = 0;
         long missed;
-        lock (s_gcLock) { gcs = s_gc.AsSpan(0, s_gcN).ToArray(); missed = s_missed; }
-        d["gcRecorded"] = gcs.Length;
+        lock (s_gcLock)
+        {
+            gcN = s_gcN; missed = s_missed;
+            for (int i = 0; i < gcN; i++)
+            {
+                GcRec g = s_gc[i];
+                if (g.Gen == 0) byGen0++; else if (g.Gen == 1) byGen1++; else byGen2++;
+                if (g.Kind == 0) byKind0++; else if (g.Kind == 1) byKind1++; else byKind2++;
+            }
+        }
+        d["gcRecorded"] = gcN;
         d["gcMissed"] = missed;
+        d["recordedByGen"] = new[] { byGen0, byGen1, byGen2 };
+        // Collections of the measured window by kind: ephemeral, full blocking, background. And the index
+        // of the process's last background GC (0: none since the process started).
+        d["recordedByKind"] = new[] { byKind0, byKind1, byKind2 };
+        d["lastBackgroundGcIndex"] = GC.GetGCMemoryInfo(GCKind.Background).Index;
+        d["compact"] = compact;
+        if (compact)
+            return JsonSerializer.Serialize(d);
+        GcRec[] gcs;
+        lock (s_gcLock) { gcs = s_gc.AsSpan(0, s_gcN).ToArray(); }
         var ephProm = gcs.Where(g => g.Kind == 0).Select(g => (double)g.Promoted).ToArray();
         d["promotedPerEphemeralMean"] = Mean(ephProm);
         d["promotedPerEphemeralP99"] = Pct(ephProm, 0.99);
@@ -1205,11 +1243,6 @@ static class Instr
         d["pausePerGcP50Ms"] = Pct(pauses, 0.50);
         d["pausePerGcP99Ms"] = Pct(pauses, 0.99);
         d["pausePerGcMaxMs"] = pauses.Length > 0 ? pauses.Max() : 0;
-        d["recordedByGen"] = new[] { gcs.Count(g => g.Gen == 0), gcs.Count(g => g.Gen == 1), gcs.Count(g => g.Gen == 2) };
-        // Collections of the measured window by kind: ephemeral, full blocking, background. And the index
-        // of the process's last background GC (0: none since the process started).
-        d["recordedByKind"] = new[] { gcs.Count(g => g.Kind == 0), gcs.Count(g => g.Kind == 1), gcs.Count(g => g.Kind == 2) };
-        d["lastBackgroundGcIndex"] = GC.GetGCMemoryInfo(GCKind.Background).Index;
 
         // M2: transient promotion through gen1, between consecutive observed gen1 GCs with no gap.
         long dead = 0, enteredFromGen0 = 0; int intervals = 0;

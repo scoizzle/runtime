@@ -316,7 +316,7 @@ kill -TERM $S 2>/dev/null; wait $S 2>/dev/null; echo server=$?
                 "rps", "requests", "wallMs", "cpuMs", "cpuPerRequestUs", "gen0Count", "gen1Count", "gen2Count", "pauseTotalMs",
                 "pauseShareWall", "peakRssBytes", "peakCommittedBytes", "rssBytes", "allocatedBytes", "bytesPerRequest",
                 "pausePerGcP50Ms", "pausePerGcP99Ms", "pausePerGcMaxMs", "recordedByGen", "recordedByKind",
-                "lastBackgroundGcIndex", "gcMissed", "gen0Budget", "oomThrown", "oomThrownSinceStart")}
+                "lastBackgroundGcIndex", "gcMissed", "gen0Budget", "oomThrown", "oomThrownSinceStart", "compact")}
             rec["gc_config"] = (s.get("gcConfig") or {}).get("all")
             a = s.get("arena") or {}
             rec["arena"] = {k: a.get(k) for k in ("scopesOpened", "scopesClosed", "scopesReset", "scopesFolded", "resetShare",
@@ -752,6 +752,7 @@ def export(path):
                     "client_cores": c.get("cpuCores"), "pause_share": s.get("pauseShareWall"), "peak_rss": s.get("peakRssBytes"),
                     "peak_committed": s.get("peakCommittedBytes"), "gcs": [s.get("gen0Count"), s.get("gen1Count"), s.get("gen2Count")],
                     "bytes_per_request": s.get("bytesPerRequest"), "gen0_budget": s.get("gen0Budget"), "oom_thrown": s.get("oomThrown"),
+                    "compact_dump": s.get("compact"),
                     "gen0_max_reported": (r.get("gc_config") or {}).get("GCGen0MaxBudget"),
                     "hard_limit_reported": (r.get("gc_config") or {}).get("GCHeapHardLimit"),
                     "scopes_closed": a.get("scopesClosed"), "scopes_reset": a.get("scopesReset"), "inert_enters": a.get("inertEnters"),

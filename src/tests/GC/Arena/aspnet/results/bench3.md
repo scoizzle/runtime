@@ -31,6 +31,18 @@ any of those rows and every row of the campaign is measured fresh. The invalid s
   committed of the same closed-loop row rounded up to 16 MB, and count first-chance
   out-of-memory exceptions and requests made while the server was gone.
 
+## The heap-limit dump failure (fixed)
+
+Under `DOTNET_GCHeapHardLimit` the server answered `/ctl/dump` with HTTP 500 after the measured
+window: the dump built the full per-GC and request-level derivation (tens of megabytes) on a
+heap the limit had left little room in, and it ran out. Throughput and latency were clean (no
+client errors), but the server statistics were missing. Nine such `stock-lim` records are kept
+under `artifacts/arena/bench3/invalid-dump-under-limit/`, and the server now answers a compact
+dump (the scalars, GC configuration, budget samples, arena and site counters the campaign reads,
+`"compact": true`) whenever a hard limit is set, falling back to it after a forced collection if
+the full dump throws an out-of-memory exception. Verified at the affected limits in both GC modes
+and on an unlimited run; the nine rows are re-measured.
+
 ## Still to measure
 
 Every stock, tuned and limited-stock row; the `ref` (`57612b33a23`) scoped rows as the
