@@ -44,24 +44,77 @@ power-of-two size whose peak memory is closest to the scoped run, taking stock's
 two tie. It answers "just give the GC more memory"; it is not set by default and has to be chosen
 per workload.
 
-Change in requests per second with scopes, as a range across 64 and 256 requests in flight (medians;
-"Realistic request shapes"):
+The tables below are ranges across 64 and 256 requests in flight (medians; the rows are in
+"Realistic request shapes"). Heavy is a synthetic endpoint.
 
-| Request | Allocated per request | Workstation GC: out of the box | tuned | Server GC: out of the box | tuned |
-|---|--:|--:|--:|--:|--:|
-| heavy (a synthetic endpoint) | 145 KB | +146 % to +168 % | +101 % to +126 % | +46 % to +64 % | +32 % to +43 % |
-| JSON API page | 52 KB | +30 % to +32 % | +16 % to +24 % | +10 % | +0 % to +2 % |
-| ingest POST | 21 KB | +14 % to +26 % | −2 % to +3 % | +3 % to +5 % | +0 % to +1 % |
-| fortunes | 11 KB | +10 % to +15 % | −1.5 % to −2 % | +1 % to +30 % | −3 % to −4 % |
+**Requests per second with scopes, change in %.** The last column is peak resident memory with
+scopes minus out of the box, in MB, at 64 / 256 in flight.
 
-Peak memory in MB, out of the box / tuned / scopes, as ranges across the same rows:
+Workstation GC:
 
-| Request | Workstation GC: peak resident | peak committed | Server GC: peak resident | peak committed |
-|---|--:|--:|--:|--:|
-| heavy | 173–180 / 172–183 / 174–177 | 167–175 / 166–177 / 165–168 | 220–237 / 227–231 / 210–219 | 212–228 / 220–223 / 193–197 |
-| JSON API page | 176–197 / 177–198 / 177–196 | 176–206 / 176–205 / 173–200 | 194–212 / 201–291 / 209–250 | 192–218 / 199–296 / 194–239 |
-| ingest POST | 167–173 / 187–196 / 195–197 | 158–163 / 178–186 / 174–178 | 185–192 / 196–205 / 208–216 | 174–178 / 187–195 / 184–194 |
-| fortunes | 160–165 / 187–194 / 198–200 | 155–160 / 181–189 / 173–183 | 156–181 / 189–196 / 186–188 | 150–174 / 182–189 / 168–173 |
+| Request, KB | vs out of the box | vs tuned | RSS, MB |
+|---|--:|--:|--:|
+| Heavy, 145 | +146 to +168 | +101 to +126 | +1 / −3 |
+| JSON API, 52 | +30 to +32 | +16 to +24 | +1 / −1 |
+| Ingest, 21 | +14 to +26 | −2 to +3 | +28 / +24 |
+| Fortunes, 11 | +10 to +15 | −1.5 to −2 | +38 / +35 |
+
+Server GC:
+
+| Request, KB | vs out of the box | vs tuned | RSS, MB |
+|---|--:|--:|--:|
+| Heavy, 145 | +46 to +64 | +32 to +43 | −1 / −27 |
+| JSON API, 52 | +10 | +0 to +2 | +15 / +38 |
+| Ingest, 21 | +3 to +5 | +0 to +1 | +23 / +24 |
+| Fortunes, 11 | +1 to +30 | −3 to −4 | +30 / +7 |
+
+**Time paused, %.**
+
+Workstation GC:
+
+| Request, KB | out of the box | tuned | scopes |
+|---|--:|--:|--:|
+| Heavy, 145 | 46–47 | 38–41 | 1.6–2.4 |
+| JSON API, 52 | 22–27 | 14–19 | 1.6–2.2 |
+| Ingest, 21 | 16–27 | 2.6–9.1 | 1.9–3.3 |
+| Fortunes, 11 | 17–36 | 2.6–5.3 | 2.7–4.9 |
+
+Server GC:
+
+| Request, KB | out of the box | tuned | scopes |
+|---|--:|--:|--:|
+| Heavy, 145 | 20 | 10–14 | 0.6–0.8 |
+| JSON API, 52 | 9–13 | 2.7–4.5 | 0.9–1.2 |
+| Ingest, 21 | 5.5–11 | 2.9–4.2 | 1.4–1.8 |
+| Fortunes, 11 | 12–27 | 2.8–5.3 | 4.0–7.7 |
+
+**Peak memory, MB.** "res." is peak resident memory, "com." peak committed.
+
+Workstation GC:
+
+| Request | out of the box | tuned | scopes |
+|---|--:|--:|--:|
+| Heavy, res. | 173–180 | 172–183 | 174–177 |
+| Heavy, com. | 167–175 | 166–177 | 165–168 |
+| JSON API, res. | 176–197 | 177–198 | 177–196 |
+| JSON API, com. | 176–206 | 176–205 | 173–200 |
+| Ingest, res. | 167–173 | 187–196 | 195–197 |
+| Ingest, com. | 158–163 | 178–186 | 174–178 |
+| Fortunes, res. | 160–165 | 187–194 | 198–200 |
+| Fortunes, com. | 155–160 | 181–189 | 173–183 |
+
+Server GC:
+
+| Request | out of the box | tuned | scopes |
+|---|--:|--:|--:|
+| Heavy, res. | 220–237 | 227–231 | 210–219 |
+| Heavy, com. | 212–228 | 220–223 | 193–197 |
+| JSON API, res. | 194–212 | 201–291 | 209–250 |
+| JSON API, com. | 192–218 | 199–296 | 194–239 |
+| Ingest, res. | 185–192 | 196–205 | 208–216 |
+| Ingest, com. | 174–178 | 187–195 | 184–194 |
+| Fortunes, res. | 156–181 | 189–196 | 186–188 |
+| Fortunes, com. | 150–174 | 182–189 | 168–173 |
 
 - **Against out of the box, scopes are ahead in every row,** by 1 to 168 %. On the small shapes part
   of that is memory: scopes run with 7 to 38 MB more peak resident memory than out of the box on
