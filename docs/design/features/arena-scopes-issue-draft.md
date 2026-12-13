@@ -69,6 +69,9 @@ app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
 
 ### Alternative Designs
 
+- JIT escape analysis (object stack allocation): it removes allocations the JIT proves never leave
+  a method. Scopes cover whole call trees, library code and lifetimes known only at run time. The
+  two compose: what the JIT stack-allocates never reaches a scope.
 - A larger gen0 budget: that is the matched baseline above.
 - Object pooling: code changes per type and a lifetime the runtime does not check.
 - Regions without escape tracking: removed from the prototype, because a missed escape is a use

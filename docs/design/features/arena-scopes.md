@@ -781,6 +781,13 @@ all fixed.
 
 ## Alternatives considered
 
+- **JIT escape analysis and object stack allocation.** The JIT removes a heap allocation when it
+  can prove at compile time that the object never leaves its method. A scope covers what that proof
+  cannot reach: whole call trees, library code, and objects whose lifetime is known only at run
+  time, where the reset decision is made at the close from what the program actually did. The two
+  compose. An object the JIT allocates on the stack never reaches a scope, and a scope whose
+  objects were all stack-allocated closes empty (the tests pass their control objects to a method
+  that is not inlined for this reason, notes (g)). The two were not compared by measurement.
 - **A larger gen0 budget.** This is the "stock, matched" configuration in the measurements: stock
   tuned to the scoped run's peak memory.
 - **Object pooling.** It needs code changes per type, has a manual lifetime that the runtime does not
