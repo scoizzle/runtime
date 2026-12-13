@@ -179,7 +179,7 @@ cards the escape barrier sets (`vm/amd64/jithelpers_fastwritebarriers.S:372-383`
 
 ## 6. Verdict
 
-**Measured here** (`aspnet/results/matrix.md`; workstation non-concurrent, server on 8 cores,
+**Measured here** (`aspnet/results/matrix.md`; workstation non-concurrent, server on 8 of the machine's 12 hardware threads,
 client on 4; median of 3 runs). This is the best case for any arena: synchronous handlers, a scope
 closed on the opening thread, 100% of scopes reset, no escapes, and V2 counters 52/53 = 0:
 
@@ -193,7 +193,7 @@ closed on the opening thread, 100% of scopes reset, no escapes, and V2 counters 
 
 Scopes cut gen0 collections and pause share by 4×, and p99 by a third at concurrency 8, but
 throughput and p99 at 64/256 do not move: the time saved in GC is spent again in the close check
-and the enter/exit QCalls (+7–15% CPU per request), and neither server (5–5.6 of 8 cores) nor client
+and the enter/exit QCalls (+7–15% CPU per request), and neither server (5–5.6 of its 8 hardware threads) nor client
 is saturated. Server GC (E, stock, no contract) already reaches the same 4–5% pause share and the
 same throughput. Unsafe reuse (D) crashes in every cell on framework caches (`ArrayPool<char>`
 return in `DefaultInterpolatedStringHandler`, corrupted strings in `String.Concat`).

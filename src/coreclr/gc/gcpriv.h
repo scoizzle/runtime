@@ -164,8 +164,9 @@ inline void FATAL_GC_ERROR()
 
 #if defined(USE_REGIONS)
 // Experimental "arena scope" prototype (config GCArenaScopes, off by
-// default). It is only implemented with regions (workstation and server GC,
-// background GC off); in every other build the arena scope entry points are
+// default). It is only implemented with regions (workstation and server GC;
+// background GC is honoured: no scope opens while one runs, and open scopes
+// fold at its start); in every other build the arena scope entry points are
 // inert.
 #define ARENA_SCOPES
 #endif //USE_REGIONS

@@ -25,7 +25,8 @@
 #   --jobs N                run the rows that only say pass or fail up to N at a time (default 1:
 #                           every row alone, as before). With N > 1 those rows take the machine lock
 #                           shared (<lock> --shared; the test trees --shared-long, one tree run at a
-#                           time: they share one directory of test binaries). The rows whose verdict
+#                           time per tree, the GC and the JIT tree alongside; the shared rows then take
+#                           the other N - 2 slots). The rows whose verdict
 #                           depends on collection timing still run alone, after the shared ones:
 #                           ArenaFoldPressure, ArenaRouting, ArenaCloseCheck, ArenaBgc*,
 #                           ArenaHeapCount, ArenaCollectionFolds, ArenaEnterQuantum,
@@ -258,11 +259,14 @@ run_class() { # class lock-flag limit
     wait
 }
 
-# The tree runs, one after another, each followed by its comparison.
-run_trees() {
+# The tree runs of one tree (GC or JIT), one after another, each followed by its comparison. The GC and
+# JIT tree runs go alongside each other: the subtrees are disjoint, and two configurations of one tree
+# never run at once.
+run_trees() { # tree
     local i
     for ((i = 0; i < QN; i++)); do
         [ "${Q_CLASS[i]}" = tree ] || continue
+        case "${Q_ID[i]}" in "tree run ${1,,}-"*) ;; *) continue ;; esac
         run_queued "$i" --shared-long
         if [ -n "${Q_COMPARE[i]}" ]; then
             # shellcheck disable=SC2086
@@ -277,8 +281,11 @@ run_queue() {
     run_class build "" 1
     for ((i = 0; i < QN; i++)); do [ "${Q_CLASS[i]}" = tree ] && trees=1; done
     if [ "$trees" = 1 ]; then
-        run_trees &
-        shared_limit=$((JOBS - 1))
+        run_trees GC &
+        run_trees JIT &
+        # Both tree sequences count against the N slots.
+        shared_limit=$((JOBS - 2))
+        [ "$shared_limit" -ge 1 ] || shared_limit=1
     fi
     run_class shared --shared "$shared_limit"
     wait
@@ -406,19 +413,56 @@ bgc_note() {
     esac
 }
 
+# Campaign trimming (owner-approved, 12 Dec; from three independent reviews):
+#
+# - Projects that differ from their base project only in DOTNET_gcServer run no rows: with the outer GC
+#   mode over the project's own, their rows were the base project's rows again (same DLL, same final
+#   environment). The project files stay for the repository tree.
+SAME_AS_BASE=" ArenaAbandonedScopeServer ArenaFoldAtGcServer ArenaResetBudgetServer ArenaResetBudgetHighLoadServer "
+# - Projects whose work runs in child processes that set their own GC mode: the outer mode never reaches
+#   the work, so one row per build and heap verification (Release, Checked, Checked hv) instead of one per
+#   outer GC mode. None of them ever ran a background-GC child; background GC is covered by ArenaRouting,
+#   ArenaCloseCheck and the ArenaBgc projects. ArenaRegionDemand's children are server GC only.
+#   ArenaFoldPressure's oracle child runs about 36 to 45 s in Checked, not --seconds 20: its workers check
+#   the deadline once every 64 iterations (see the test).
+OWN_MODE=" ArenaFoldPressure ArenaRegionDemand ArenaFoldPinned "
+# - ArenaBgcServer sets DOTNET_GCHeapCount, which only server GC reads: no workstation rows.
+# - Full-GC notification with background GC on is not applicable (na_notify_bgc): one such row per project
+#   and GC mode (Release), not one per build and heap verification as well.
+
 for p in "${PROJECTS[@]}"; do
     source=${SRC[$p]}
     [ -n "$source" ] || continue
+    case "$SAME_AS_BASE" in *" $p "*) continue ;; esac
     dll="$OUT_DIR/${DLL[$p]}.dll"
     mapfile -t PROJ_ENV < <(printf '%s\n' "${ENVS[$p]}" | sed '/^$/d')
     TEST_ARGS=()
     if [ -n "${ARGS[$p]}" ]; then read -r -a TEST_ARGS <<< "${ARGS[$p]}"; fi
     RUN_TIMEOUT=$(short_timeout "$p")
+    case "$OWN_MODE" in
+        *" $p "*)
+            # The outer mode is neutral (background GC off); the children choose theirs.
+            if [ "$p" = ArenaRegionDemand ]; then mode=svr-bgc0; label="server GC children only"; tag=" svr"; else mode=wks-bgc0; label="children in both GC modes"; tag=""; fi
+            note="${p} csproj environment and arguments; its children set their own GC mode ($label)"
+            row "$p Release$tag" 100 "$note" "$(arena_cmd "$RELEASE_ROOT" "$mode" "$dll" "${TEST_ARGS[@]}")"
+            row "$p Checked$tag" 100 "$note" "$(arena_cmd "$CHECKED_ROOT" "$mode" "$dll" "${TEST_ARGS[@]}")"
+            EXTRA_ENV=(DOTNET_HeapVerify=1)
+            row "$p Checked$tag hv" 100 "DOTNET_HeapVerify=1; $note" "$(arena_cmd "$CHECKED_ROOT" "$mode" "$dll" "${TEST_ARGS[@]}")"
+            EXTRA_ENV=()
+            continue
+            ;;
+    esac
     for root in Release Checked; do
         r=$(root_of "$root")
         for mode in wks-bgc0 wks-bgc1 svr-bgc0 svr-bgc1; do
             # A project that sets gcConcurrent=1 itself is a background GC test: it has no bgc0 rows.
             if [ "${mode##*-}" = bgc0 ] && printf '%s\n' "${ENVS[$p]}" | grep -qx 'DOTNET_gcConcurrent=1'; then
+                continue
+            fi
+            if [ "$p" = ArenaBgcServer ] && [ "${mode%%-*}" = wks ]; then
+                continue
+            fi
+            if [[ "$p" == ArenaFullGcNotify* ]] && [ "${mode##*-}" = bgc1 ] && [ "$root" = Checked ]; then
                 continue
             fi
             note=$(bgc_note "$mode")

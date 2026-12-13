@@ -974,6 +974,10 @@ internal static class Program
                 // of three (9cac76d7bbd). The mixes stay; the check of every
                 // alternating scopes-on child is exact instead
                 // (--explained-pauses, see Child).
+                // The oracle child's real limit is not --seconds: its workers check the deadline once
+                // every 64 iterations (Worker), and with the oracle an iteration takes about half a
+                // second in Checked, so each worker runs exactly 64 iterations (1,024 in all) in about
+                // 36 to 45 s (final campaign, 8877dae3d02). The (seconds + 120) s child timeout covers it.
                 string controls = (mix == "alt") ? ((on == 2) ? " --controls 63" : " --controls 31") + ((on >= 1) ? " --explained-pauses" : "") : "";
                 string args1 = childArgs + $" --mix {mix}" + controls + ((on == 2) ? " --loh-every 2" : " --loh-every 0");
                 var (exit, output) = RunChild(args1, env, (seconds + 120) * 1000);
