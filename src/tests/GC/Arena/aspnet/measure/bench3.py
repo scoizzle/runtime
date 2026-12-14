@@ -843,6 +843,11 @@ if __name__ == "__main__":
     elif mode == "probe":
         probe(fls, shapes, loads, arg("--product"))
     elif mode == "run":
+        # A step-boundary pause: the step in flight (already imported this module) finishes its runs; the
+        # next `run` exits without starting anything. artifacts/arena/bench3/STOP is written by the manager
+        # or campaign driver and removed by the resume script.
+        if os.path.exists(os.path.join(B, "STOP")):
+            sys.exit("STOP: the bench3 campaign is paused at a step boundary (remove artifacts/arena/bench3/STOP)")
         configs = csv("--configs", ("stock",))
         prods = sorted(jload("state.json").get("products", {}))
         run(fls, shapes, loads, configs, int(arg("--reps", 3)), arg("--match", "fix" if "fix" in prods else "ref"), "--fourth" in sys.argv)
