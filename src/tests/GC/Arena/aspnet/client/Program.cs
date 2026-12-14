@@ -168,7 +168,9 @@ async Task<int> OpenLoop()
         long start = Clock.NowNs();
         try
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, path)
+            // With a body the shape is a POST (ingest); GET with a body would be routed to no endpoint and
+            // answered 405, which is what the first fixed-load ingest rows did.
+            using var req = new HttpRequestMessage(body is null ? HttpMethod.Get : HttpMethod.Post, path)
             {
                 Content = body is null ? null : new ByteArrayContent(body),
             };
