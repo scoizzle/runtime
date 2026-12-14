@@ -750,7 +750,18 @@ bool WriteBarrierManager::SwitchToArenaBarrier(bool isRuntimeSuspended)
 
     if (m_currentWriteBarrier != target)
     {
-        ChangeWriteBarrierTo(target, isRuntimeSuspended);
+        // The body was rewritten in place: invalidate the instruction cache
+        // before the EE restarts. arm64 instruction caches are not coherent
+        // with data writes, so a core that ran the stock body can otherwise
+        // keep executing stale lines of it mixed with the arena body (x64
+        // needs no flush). The StompWriteBarrier caller only flushes on the
+        // actions it is handed, and this op hands it none.
+        int actions = ChangeWriteBarrierTo(target, isRuntimeSuspended);
+        _ASSERTE_ALL_BUILDS((actions & SWB_EE_RESTART) == 0);
+        if ((actions & SWB_ICACHE_FLUSH) != 0)
+        {
+            FlushWriteBarrierInstructionCache();
+        }
     }
     return true;
 }
