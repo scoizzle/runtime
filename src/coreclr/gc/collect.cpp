@@ -994,7 +994,7 @@ void gc_heap::garbage_collect (int n)
         {
             arena_bgc_fatal ("background GC flag set with no background GC running");
         }
-        if (ARENA_BGC_HOOK (9) && (settings.condemned_generation == 1) && arena_enabled_p)
+        if (ARENA_BGC_HOOK (9) && (settings.condemned_generation == 1) && arena_safe_p)
         {
             // Hook 9: the gate set with no background GC.
             arena_bgc_p = true;
@@ -1257,7 +1257,7 @@ void gc_heap::garbage_collect (int n)
                 // server GC, in the joined section, after arena_on_gc_start
                 // folded every open scope and released every cached region,
                 // and before the write-watch barrier replaces the arena one.
-                if (arena_enabled_p)
+                if (arena_safe_p)
                 {
                     arena_bgc_start();
                 }

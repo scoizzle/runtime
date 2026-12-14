@@ -62,6 +62,28 @@ public:
     size_t GetCurrentWriteBarrierSize();
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
     bool IsArenaEscapeBarrierInstalled() { return m_currentWriteBarrier == WRITE_BARRIER_ARENA_REGIONS64; }
+    // Zero-cost gating: the current barrier is one of the region barriers the
+    // arena flavour replaces, so the arena barrier can be armed at the first
+    // Open (not the debug-only or a pre/post/SVR barrier).
+    bool IsArenaEscapeBarrierAvailable()
+    {
+        switch (m_currentWriteBarrier)
+        {
+            case WRITE_BARRIER_BYTE_REGIONS64:
+            case WRITE_BARRIER_BIT_REGIONS64:
+#ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
+            case WRITE_BARRIER_WRITE_WATCH_BYTE_REGIONS64:
+            case WRITE_BARRIER_WRITE_WATCH_BIT_REGIONS64:
+#endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
+                return true;
+            default:
+                return false;
+        }
+    }
+    // Arms the arena barrier: patches the barrier copy in place (already
+    // jitted code calls the copy) and its constants. Called with the runtime
+    // suspended, or with isRuntimeSuspended false to suspend it here.
+    int ArmArenaBarrier(bool isRuntimeSuspended);
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
 
 private:

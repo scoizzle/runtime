@@ -1336,24 +1336,91 @@ FCIMPLEND
 
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
 uint8_t* g_arena_escape_table = nullptr;
+uint8_t g_arenaArmed = 0;
 
 void ArenaNoteSyncBlockEntry(Object* obj)
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
 
+    // Zero-cost gating: one load and branch on the armed flag.
+    if (VolatileLoadWithoutBarrier(&g_arenaArmed) == 0)
+    {
+        return;
+    }
     uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
     BYTE* o = (BYTE*)obj;
-    if ((table == nullptr) || (o < g_lowest_address) || (o >= g_highest_address))
+    if ((o < g_lowest_address) || (o >= g_highest_address))
     {
         return;
     }
 
-    volatile uint8_t* escapeByte = table + ((size_t)o >> g_region_shr);
+    uint8_t* escapeByte = table + ((size_t)o >> g_region_shr);
     uint8_t value = *escapeByte;
     if (value == GC_ARENA_ESC_CLEAN)
     {
-        *escapeByte = GC_ARENA_ESC_SYNCBLOCK;
+        // Release ordering (STRIP-NOTES (x)).
+        VolatileStore(escapeByte, (uint8_t)GC_ARENA_ESC_SYNCBLOCK);
+    }
+}
+
+// The escape scan of a bulk copy, out of line behind the armed branch in
+// InlinedSetCardsAfterBulkCopyHelper (gchelpers.inl).
+//
+// After a bulk copy of references, only a reference that points into a CLEAN
+// arena region can need a first escape recorded. A reference to a CLEAN region
+// cannot exist outside that same region: storing one anywhere else goes
+// through a recording store path, which sets the region's byte above CLEAN
+// first. So the escaped region can be recognised from where the copied values
+// came from: if no region covering the source range is CLEAN, the per-word
+// scan cannot find a first escape and is skipped with a handful of checks for
+// the whole copy. A source that is not a heap array (the interpreter copies
+// stack slots) may hold a reference to a CLEAN region without any store path
+// having seen it, so it always scans.
+void ArenaNoteBulkCopyEscapes(Object** start, const void* source, size_t len)
+{
+    STATIC_CONTRACT_NOTHROW;
+    STATIC_CONTRACT_GC_NOTRIGGER;
+
+    uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
+    bool scan = (source == nullptr) ||
+                ((const uint8_t*)source < g_lowest_address) ||
+                ((const uint8_t*)source >= g_highest_address);
+    if (!scan)
+    {
+        size_t first = (size_t)source >> g_region_shr;
+        size_t last = ((size_t)source + len - 1) >> g_region_shr;
+        for (size_t index = first; index <= last; index++)
+        {
+            if (table[index] == GC_ARENA_ESC_CLEAN)
+            {
+                scan = true;
+                break;
+            }
+        }
+    }
+    if (!scan)
+    {
+        return;
+    }
+    // The range may hold the non-reference fields of value types; reading one
+    // as a reference can only record a spurious escape (a fold instead of a
+    // reset). The per-word work is one reference load, two region compares and,
+    // only for a CLEAN region, one byte write.
+    for (size_t i = 0; i < len / sizeof(Object*); i++)
+    {
+        Object* ref = VolatileLoadWithoutBarrier(&start[i]);
+        size_t address = (size_t)ref;
+        if ((address < (size_t)g_lowest_address) || (address >= (size_t)g_highest_address))
+        {
+            continue;
+        }
+        size_t region = address >> g_region_shr;
+        size_t slotRegion = ((size_t)&start[i] >> g_region_shr);
+        if ((region != slotRegion) && (table[region] == GC_ARENA_ESC_CLEAN))
+        {
+            VolatileStore(&table[region], (uint8_t)GC_ARENA_ESC_STORE);
+        }
     }
 }
 #endif // FEATURE_ARENA_ESCAPE_BARRIER

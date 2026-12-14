@@ -164,8 +164,19 @@ internal static class Program
         long closedBefore = s_getCounter(2);
         long inertBefore = s_getCounter(3);
 
+        // Zero-cost gating: before the first enter, nothing is armed: no
+        // escape table and no arena write barrier. The first enter that opens
+        // a scope arms both before any region exists (counter -14 armed, -7
+        // arena barrier installed); an inert one does not.
+        Check(s_getCounter(-14) == 0, "armed (counter -14) before the first enter", s_getCounter(-14));
+        Check(s_getCounter(-7) == 0, "arena write barrier installed (counter -7) before the first enter", s_getCounter(-7));
+        long armedBefore = s_getCounter(-14);
+
         bool entered = s_enter();
         Check(entered == expectActive, "enter did not return what was expected; it returned", entered ? 1 : 0);
+        Check(s_getCounter(-14) == (expectActive ? 1 : 0), "armed (counter -14) after the first enter", s_getCounter(-14));
+        Check(s_getCounter(-7) == (expectActive ? 1 : 0), "arena write barrier installed (counter -7) after the first enter", s_getCounter(-7));
+        Check(s_getCounter(-14) == armedBefore + (expectActive ? 1 : 0), "counter -14 moved wrongly at the first enter", s_getCounter(-14));
 
         if (expectActive)
         {

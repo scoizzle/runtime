@@ -37,11 +37,13 @@
 // scope's objects become gen0 when it is folded.
 FORCEINLINE bool ArenaNoteStore(void* dst, Object* ref, uint8_t escapeValue)
 {
-    uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
-    if (table == nullptr)
+    // Zero-cost gating: one load and branch on the armed flag; nothing else
+    // runs until the first Open has armed the arena.
+    if (VolatileLoadWithoutBarrier(&g_arenaArmed) == 0)
     {
         return false;
     }
+    uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
 
     BYTE* o = (BYTE*)ref;
     if ((o < g_lowest_address) || (o >= g_highest_address))
@@ -49,7 +51,7 @@ FORCEINLINE bool ArenaNoteStore(void* dst, Object* ref, uint8_t escapeValue)
         return false;
     }
 
-    volatile uint8_t* escapeByte = table + ((size_t)o >> g_region_shr);
+    uint8_t* escapeByte = table + ((size_t)o >> g_region_shr);
     uint8_t value = *escapeByte;
     if ((value == GC_ARENA_ESC_NONE) || ((((size_t)dst ^ (size_t)o) >> g_region_shr) == 0))
     {
@@ -58,32 +60,11 @@ FORCEINLINE bool ArenaNoteStore(void* dst, Object* ref, uint8_t escapeValue)
 
     if (value == GC_ARENA_ESC_CLEAN)
     {
-        *escapeByte = escapeValue;
+        // Release: on weakly ordered CPUs the store that handed the reference
+        // out must be visible before the escape byte (STRIP-NOTES (x)).
+        VolatileStore(escapeByte, escapeValue);
     }
     return true;
-}
-// Principle: after a bulk copy of references, only a reference that points
-// into a CLEAN arena region can need a first escape recorded. A reference to a
-// CLEAN region cannot exist outside that same region: storing one anywhere
-// else goes through a recording store path, which sets the region's byte above
-// CLEAN first. So the escaped region can be recognised from where the copied
-// values came from: if no region covering the source range is CLEAN, the
-// per-word scan cannot find a first escape and is skipped with a handful of
-// checks for the whole copy. A source that is not a heap array (the
-// interpreter copies stack slots) may hold a reference to a CLEAN region
-// without any store path having seen it, so it always scans.
-FORCEINLINE bool ArenaRangeHasCleanRegion(const void* source, size_t len, uint8_t* table)
-{
-    size_t first = (size_t)source >> g_region_shr;
-    size_t last = ((size_t)source + len - 1) >> g_region_shr;
-    for (size_t index = first; index <= last; index++)
-    {
-        if (table[index] == GC_ARENA_ESC_CLEAN)
-        {
-            return true;
-        }
-    }
-    return false;
 }
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
 
@@ -159,37 +140,12 @@ FORCEINLINE void InlinedSetCardsAfterBulkCopyHelper(Object **start, const void* 
 #endif
 
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
-    // Every slot's card is set above, so only escapes are left to record. The
-    // range may hold the non-reference fields of value types; reading one as a
-    // reference can only record a spurious escape (a fold instead of a reset).
-    uint8_t* escapeTable = VolatileLoadWithoutBarrier(&g_arena_escape_table);
-    if (escapeTable != nullptr)
+    // Zero-cost gating: one load and branch on the armed flag, and the escape
+    // scan is out of line, so with no scope the bulk copy pays that branch and
+    // nothing else (the scan inline here cost +3.7 % in state A).
+    if (VolatileLoadWithoutBarrier(&g_arenaArmed) != 0)
     {
-        bool scan = (source == nullptr) ||
-                    ((const uint8_t*)source < g_lowest_address) ||
-                    ((const uint8_t*)source >= g_highest_address) ||
-                    ArenaRangeHasCleanRegion(source, len, escapeTable);
-        if (scan)
-        {
-            // Hoisted table: the per-word work is one reference load, two
-            // region compares and, only for a CLEAN region, one byte write.
-            volatile uint8_t* table = escapeTable;
-            for (size_t i = 0; i < len / sizeof(Object*); i++)
-            {
-                Object* ref = VolatileLoadWithoutBarrier(&start[i]);
-                size_t address = (size_t)ref;
-                if ((address < (size_t)g_lowest_address) || (address >= (size_t)g_highest_address))
-                {
-                    continue;
-                }
-                size_t region = address >> g_region_shr;
-                size_t slotRegion = ((size_t)&start[i] >> g_region_shr);
-                if ((region != slotRegion) && (table[region] == GC_ARENA_ESC_CLEAN))
-                {
-                    table[region] = GC_ARENA_ESC_STORE;
-                }
-            }
-        }
+        ArenaNoteBulkCopyEscapes(start, source, len);
     }
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
 }

@@ -157,6 +157,8 @@ extern "C" uint8_t* g_gc_highest_address;
 // region to generation table, and the region shift. Null unless arena scopes are on.
 extern "C" uint8_t* g_gc_arena_escape_table;
 extern "C" uint8_t g_gc_arena_region_shr;
+// GCArenaScopes is on (the switch), read by the write barrier Initialize handshake.
+extern "C" bool g_gc_arena_scopes_requested;
 extern "C" GCHeapType g_gc_heap_type;
 extern "C" uint32_t g_max_generation;
 extern "C" MethodTable* g_gc_pFreeObjectMethodTable;

@@ -12,7 +12,7 @@
 // to bump the minor version number. GCs and EEs with minor version number
 // mismatches can still interoperate correctly, with some care.
 // 10 -> 14: the arena scope methods at the end of IGCHeap, one bump per prototype stage (4); the EE calls them only on a GC that reports 14 or more.
-#define GC_INTERFACE_MINOR_VERSION 14
+#define GC_INTERFACE_MINOR_VERSION 15
 
 // The major version of the IGCToCLR interface. Breaking changes to this interface
 // require bumps in the major version number.
@@ -133,6 +133,14 @@ struct WriteBarrierParameters
     // the fault address: it returns true after printing ARENA USE AFTER RESET when the
     // address is in memory of a reset scope that is still quarantined (the EE then aborts).
     bool (*arena_poison_fault)(void* address);
+
+    // Arena scope prototype (zero-cost gating). Used for WriteBarrierOp::Initialize only.
+    // GCArenaScopes is on: the EE checks that the platform has the escape-recording write
+    // barrier and reports it in arena_escape_barrier_installed (meaning "can arm"); the
+    // arena barrier and the escape table are installed at the first successful enter
+    // (IGCHeap::ArenaPrepareArm / ArenaNoteArmed). No arena barrier is installed and no
+    // escape table exists before that.
+    bool arena_scopes_enabled;
 };
 
 // Values of the arena escape table (see WriteBarrierParameters::arena_escape_table).
@@ -1141,13 +1149,26 @@ public:
     // fatally on every successful enter and at both ends of a background GC
     // (GetArenaCounter GC_ARENA_BARRIER_INSTALLED).
     virtual void ArenaNoteBarrierFlavour(bool arenaFlavour) PURE_VIRTUAL
+    // Arena arming at the first enter (zero-cost gating). ArenaPrepareArm allocates the
+    // escape table (once) and returns it in *table, or false when the feature cannot arm
+    // (it then turns the feature off for the process, as before); ArenaNoteArmed is called
+    // after the EE has installed the arena write barrier and published the table, and
+    // marks the GC's arena checks armed. Only called with the runtime in preemptive mode.
+    virtual bool ArenaPrepareArm(uint8_t** table) PURE_VIRTUAL
+    virtual void ArenaNoteArmed() PURE_VIRTUAL
 };
 
 // GetArenaCounter id -3 is retired (it was the unused bytes of a parked quantum;
 // nothing is parked since the gen0 quantum is retired at enter).
-// GetArenaCounter id (not a counter): 1 if scopes can open (GCArenaScopes is on
-// and every store path records escapes), 0 otherwise. Read by the EE's close check.
+// GetArenaCounter id (not a counter): 1 if scopes can open (GCArenaScopes is on,
+// every store path records escapes, and the escape table can be allocated), 0
+// otherwise. It is 1 before the first Open (armed is 0 until then); read by the
+// EE's close check and by the tests that skip when scopes cannot open.
 #define GC_ARENA_SCOPES_ENABLED (-2)
+// GetArenaCounter id (not a counter): 1 once the first successful enter has
+// armed the feature (escape table allocated and published, arena write barrier
+// patched in), 0 before. Read by the tests.
+#define GC_ARENA_ARMED (-14)
 // GetArenaCounter id (not a counter), per context: 1 if the last scope closed
 // on the context was reset, 0 if it was folded (at close, at a GC or by a
 // spill). Read by the tests right after an exit.

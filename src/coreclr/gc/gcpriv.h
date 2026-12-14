@@ -2955,9 +2955,12 @@ private:
     // line on stderr that the tests match (ArenaBgc.cs).
     PER_HEAP_ISOLATED_METHOD void arena_bgc_fatal (const char* what);
     PER_HEAP_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
-    // Escape tracking (see arena_state).
-    PER_HEAP_ISOLATED_METHOD void arena_initialize_escape_table ();
-    PER_HEAP_ISOLATED_METHOD void arena_note_escape_barrier (bool installed_p, const char* uncovered);
+    // Escape tracking (see arena_state). Zero-cost gating: the table is
+    // allocated at the first Open (arena_prepare_arm), not at startup.
+    PER_HEAP_ISOLATED_METHOD bool arena_allocate_escape_table ();
+    PER_HEAP_ISOLATED_METHOD bool arena_prepare_arm (uint8_t** table);
+    PER_HEAP_ISOLATED_METHOD void arena_note_armed ();
+    PER_HEAP_ISOLATED_METHOD void arena_note_escape_barrier (bool available_p, const char* uncovered);
     PER_HEAP_ISOLATED_METHOD void arena_set_escape_byte (heap_segment* region, uint8_t value);
     PER_HEAP_ISOLATED_METHOD uint8_t arena_escape_byte (heap_segment* region);
     PER_HEAP_ISOLATED_METHOD bool arena_escaped_p (arena_state* arena);
@@ -3073,13 +3076,19 @@ private:
     // without more_space_lock_soh by the lock-free reset; cleared with the EE
     // suspended at the start of every GC).
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_reset_bytes_since_gc;
-    // Escape tracking is complete: the escape table exists (x64 Unix) and the
-    // EE reported that every store path records escapes in it (see
-    // arena_note_escape_barrier). A scope opens only while this is true; with
-    // it a scope is reset at close only when no escape was recorded and the
-    // EE's check of the closing thread's roots found no reference into it,
-    // and folded otherwise.
+    // The arena is armed: the escape table exists (x64 Unix), the EE installed
+    // the arena write barrier and published the table, and ArenaNoteArmed set
+    // this (the first successful enter; zero-cost gating). Every runtime GC
+    // check of the feature tests this one flag, false until then. A scope
+    // opens only while this is true; with it a scope is reset at close only
+    // when no escape was recorded and the EE's check of the closing thread's
+    // roots found no reference into it, and folded otherwise.
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_safe_p;
+    // The EE reported at startup that it can arm the arena barrier: the switch
+    // is on, every store path records escapes, the platform has the barrier
+    // (arena_note_escape_barrier). Cleared if the escape table cannot be
+    // allocated at the first Open (arena_prepare_arm).
+    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_can_arm_p;
     // Allocated bytes handed out (or retired) by arena code that may run
     // without more_space_lock_soh. total_alloc_bytes_soh is only changed under
     // that lock, so these are kept apart and added to GetTotalAllocatedBytes.

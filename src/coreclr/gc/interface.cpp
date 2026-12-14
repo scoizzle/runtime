@@ -849,7 +849,7 @@ unsigned int GCHeap::WhichGeneration (Object* object)
     // gen0. The flag is tested before the
     // generation is read: a fold on another thread sets generation 0 before it
     // clears the flag, so a cleared flag means the generation read below is 0.
-    if (gc_heap::arena_enabled_p)
+    if (gc_heap::arena_safe_p)
     {
         if (gc_heap::arena_region_p (o))
         {
@@ -956,8 +956,9 @@ bool GCHeap::IsEphemeral (Object* object)
 #endif
     gc_heap* hp = gc_heap::heap_of (o);
 #ifdef ARENA_SCOPES
-    // Flag first, then the generation (see WhichGeneration).
-    if (gc_heap::arena_enabled_p)
+    // Flag first, then the generation (see WhichGeneration). Armed only
+    // (zero-cost gating): false until the first Open.
+    if (gc_heap::arena_safe_p)
     {
         if (gc_heap::arena_region_p (o))
         {
@@ -2038,7 +2039,7 @@ size_t GCHeap::GetTotalBytesInUse ()
     // which keeps states alive; their region chains change under their own
     // heap's lock meanwhile, which only makes the sum approximate (region
     // descriptors are never freed).
-    bool arena_locked_p = gc_heap::arena_enabled_p;
+    bool arena_locked_p = gc_heap::arena_safe_p;
     if (arena_locked_p)
     {
         gc_heap::arena_enter_list_lock();
@@ -2933,6 +2934,23 @@ void GCHeap::ArenaNoteBarrierFlavour(bool arenaFlavour)
     gc_heap::arena_note_barrier_flavour (arenaFlavour);
 #else
     (void)arenaFlavour;
+#endif //ARENA_SCOPES
+}
+
+bool GCHeap::ArenaPrepareArm(uint8_t** table)
+{
+#ifdef ARENA_SCOPES
+    return gc_heap::arena_prepare_arm (table);
+#else
+    (void)table;
+    return false;
+#endif //ARENA_SCOPES
+}
+
+void GCHeap::ArenaNoteArmed()
+{
+#ifdef ARENA_SCOPES
+    gc_heap::arena_note_armed ();
 #endif //ARENA_SCOPES
 }
 

@@ -3239,7 +3239,7 @@ void gc_heap::bgc_thread_function()
             // After gc_background_running (arena_bgc_end's flag ordering): an
             // enter that reads the gate clear also reads the background GC
             // finished. Under gc_lock, as the design requires.
-            if (arena_enabled_p)
+            if (arena_safe_p)
             {
                 arena_bgc_end();
             }

@@ -43,6 +43,8 @@ extern "C" bool (*g_arena_poison_fault_hook)(void* address);
 #include <generatedumpflags.h>
 #include "gcrefmap.h"
 #include "arenaclosecheck.h"
+#include "writebarriermanager.h"
+#include "yieldprocessornormalized.h"
 
 void GCToEEInterface::SuspendEE(SUSPEND_REASON reason)
 {
@@ -1030,6 +1032,78 @@ void GCToEEInterface::DiagWalkBGCSurvivors(void* gcContext)
 #endif //GC_PROFILING || FEATURE_EVENT_TRACE
 }
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+// Zero-cost gating (STRIP-NOTES (x)). At startup the arena barrier is not
+// installed and there is no escape table; the EE only knows whether it can
+// arm (g_arenaArmPossible). The first enter calls ArenaArmOnFirstEnter: one
+// thread wins the arm, allocates the escape table through the GC, patches the
+// write barrier copy in place (already-jitted code calls the copy, so
+// retargeting helpers would miss it) and its constants with the runtime
+// suspended, tells the GC it is armed, and sets the hook flag; only then does
+// the enter hand out the first region (the GC asserts armed before a region).
+static bool g_arenaScopesEnabled = false;
+static bool g_arenaArmPossible = false;
+// 0 unarmed, 1 arming, 2 armed, 3 cannot arm.
+static int g_arenaArmState = 0;
+
+bool ArenaArmOnFirstEnter()
+{
+    WRAPPER_NO_CONTRACT;
+
+    // Preemptive mode, called from the arena enter QCalls before GCX_COOP.
+    if (VolatileLoadWithoutBarrier(&g_arenaArmed) != 0)
+    {
+        return true;
+    }
+    if (!g_arenaArmPossible)
+    {
+        return false;
+    }
+    int state = InterlockedCompareExchange(&g_arenaArmState, 1, 0);
+    if (state != 0)
+    {
+        // Another thread is arming: wait for it (arming suspends the EE once).
+        while ((state = VolatileLoad(&g_arenaArmState)) == 1)
+        {
+            YieldProcessorNormalized();
+        }
+        return (state == 2);
+    }
+
+    uint8_t* table = nullptr;
+    if (!GCHeapUtilities::IsGCHeapInitialized() || !GCHeapUtilities::IsArenaScopeSupported() ||
+        !GCHeapUtilities::GetGCHeap()->ArenaPrepareArm(&table) || (table == nullptr))
+    {
+        g_arenaArmPossible = false;
+        InterlockedExchange(&g_arenaArmState, 3);
+        return false;
+    }
+
+    // Publish the escape table (release) before the barrier and the flag.
+    VolatileStore(&g_arena_escape_table, table);
+
+    // ArmArenaBarrier suspends the runtime, patches the barrier copy in place
+    // and its constants (including the escape table), notes the flavour to the
+    // GC, and asks for the icache flush and EE restart handled here.
+    int actions = g_WriteBarrierManager.ArmArenaBarrier(false /* isRuntimeSuspended */);
+    if (actions & SWB_ICACHE_FLUSH)
+    {
+        ::FlushWriteBarrierInstructionCache();
+    }
+    if (actions & SWB_EE_RESTART)
+    {
+        ThreadSuspend::RestartEE(true /* SuspendSucceeded */);
+    }
+
+    // Barrier live: tell the GC (release there), set the hooks' flag, release
+    // the threads waiting to enter. The first region is handed out only after.
+    GCHeapUtilities::GetGCHeap()->ArenaNoteArmed();
+    VolatileStore(&g_arenaArmed, (uint8_t)1);
+    InterlockedExchange(&g_arenaArmState, 2);
+    return true;
+}
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
 void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
 {
     assert(args != nullptr);
@@ -1207,17 +1281,16 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
         }
 #endif
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
-        // Arena scope prototype (GCArenaScopes): before the barrier is
-        // chosen, which picks the escape-recording flavour when this is set.
-        // The escape table is indexed with the region shift.
-        // The arena fields are at the end of WriteBarrierParameters and a GC
-        // built before the arena interface has a structure that ends before
-        // them, so they are read and written only when the GC has that
-        // interface (as for its methods, GCHeapUtilities::IsArenaScopeSupported).
-        // On an older GC no table is set and the stock barrier is installed.
+        // Arena scope prototype (zero-cost gating). The arena fields are at
+        // the end of WriteBarrierParameters and a GC built before the arena
+        // interface has a structure that ends before them, so they are read
+        // and written only when the GC has that interface (as for its
+        // methods, GCHeapUtilities::IsArenaScopeSupported). At startup no
+        // escape table exists and the stock region barrier is installed; the
+        // EE only records whether the arena can be armed at the first Open.
         if ((g_region_shr != 0) && GCHeapUtilities::IsArenaScopeSupported())
         {
-            g_arena_escape_table = args->arena_escape_table;
+            g_arenaScopesEnabled = args->arena_scopes_enabled;
         }
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
         stompWBCompleteActions |= ::StompWriteBarrierResize(true, false);
@@ -1237,10 +1310,19 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
         }
 #endif // TARGET_UNIX && _DEBUG
 
-        if (GCHeapUtilities::IsArenaScopeSupported() && (args->arena_escape_table != nullptr))
+        if (GCHeapUtilities::IsArenaScopeSupported())
         {
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
-            args->arena_escape_barrier_installed = IsArenaEscapeBarrierInstalled(&args->arena_escape_uncovered);
+            if (g_arenaScopesEnabled)
+            {
+                args->arena_escape_barrier_installed = IsArenaEscapeBarrierAvailable(&args->arena_escape_uncovered);
+            }
+            else
+            {
+                args->arena_escape_barrier_installed = false;
+                args->arena_escape_uncovered = nullptr;
+            }
+            g_arenaArmPossible = args->arena_escape_barrier_installed;
 #else
             args->arena_escape_barrier_installed = false;
             args->arena_escape_uncovered = "JIT_WriteBarrier (no escape-recording write barrier on this platform)";

@@ -206,6 +206,8 @@ public:
     void ExitArenaScopeChecked(gc_alloc_context* acontext, uint32_t flags);
     void SpillArenaScope(gc_alloc_context* acontext);
     void ArenaNoteBarrierFlavour(bool arenaFlavour);
+    bool ArenaPrepareArm(uint8_t** table);
+    void ArenaNoteArmed();
     enable_no_gc_region_callback_status EnableNoGCRegionCallback(NoGCRegionCallbackFinalizerWorkItem* callback, uint64_t callback_threshold);
     FinalizerWorkItem* GetExtraWorkForFinalization();
     uint64_t GetGenerationBudget(int generation);
