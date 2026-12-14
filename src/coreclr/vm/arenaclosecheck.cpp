@@ -97,10 +97,41 @@
 #include "eetwain.h"
 #include <minipal/time.h>
 #include <minipal/cpufeatures.h>
+#ifdef TARGET_UNIX
 #include <dlfcn.h>
 #include <unistd.h>
-#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+#endif // TARGET_UNIX
+#if defined(TARGET_AMD64)
 #include <immintrin.h>
+#endif
+
+// This file is compiled on every target. The check is built where the runtime
+// can express it in cross-architecture terms, and each target declares which
+// of its two shortcuts it has proven (docs/design/arena-arm64-port.md):
+//
+//   CALLSITE_SP   the conservative scan may start at the exit call's
+//                 call-site SP, because a method with an inlined P/Invoke
+//                 keeps every callee-saved register in its own prolog.
+//   SITE_CACHE    the per-site frame cache may assume the frame layout
+//                 relative to the call-site SP is fixed after the prolog.
+//
+// Without CALLSITE_SP the check declines every close, so every close folds
+// through the existing path (sound, no reset). Without SITE_CACHE every hit
+// takes the precise walk (sound, slower).
+#if defined(TARGET_UNIX) && (defined(TARGET_AMD64) || defined(TARGET_ARM64))
+#define FEATURE_ARENA_CLOSE_CHECK
+#endif
+#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+#define ARENA_CLOSE_CHECK_SHORTCUT_CALLSITE_SP 1
+#define ARENA_CLOSE_CHECK_SHORTCUT_SITE_CACHE 1
+#else
+// arm64: no proof yet for either shortcut. The frame record saves the frame
+// pointer, the link register and x19-x28, and the JIT forces a frame pointer
+// in a method with an inlined P/Invoke (jit/codegencommon.cpp), but neither
+// argument has been written up for the Apple ABI. Until they are, this target
+// folds every close.
+#define ARENA_CLOSE_CHECK_SHORTCUT_CALLSITE_SP 0
+#define ARENA_CLOSE_CHECK_SHORTCUT_SITE_CACHE 0
 #endif
 
 int ArenaCloseCheck::s_enabled = -1;
@@ -111,7 +142,7 @@ int ArenaCloseCheck::QueryEnabled(gc_alloc_context* acontext)
     LIMITED_METHOD_CONTRACT;
 
     int state = 0;
-#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+#if defined(FEATURE_ARENA_CLOSE_CHECK) && ARENA_CLOSE_CHECK_SHORTCUT_CALLSITE_SP
     if (GCHeapUtilities::GetGCHeap()->GetArenaCounter(acontext, GC_ARENA_SAFE_RESET_ENABLED) != 0)
     {
         state = 1;
@@ -121,7 +152,7 @@ int ArenaCloseCheck::QueryEnabled(gc_alloc_context* acontext)
     return state;
 }
 
-#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+#if defined(FEATURE_ARENA_CLOSE_CHECK)
 
 namespace
 {
@@ -161,6 +192,9 @@ namespace
     bool SiteCacheEnabled()
     {
         LIMITED_METHOD_CONTRACT;
+#if !ARENA_CLOSE_CHECK_SHORTCUT_SITE_CACHE
+        return false;
+#else
         int state = s_siteCache;
         if (state < 0)
         {
@@ -169,6 +203,7 @@ namespace
             s_siteCache = state;
         }
         return (state != 0);
+#endif // ARENA_CLOSE_CHECK_SHORTCUT_SITE_CACHE
     }
 
     ArenaSiteFrame* SiteFrameSlot(TADDR ra)
@@ -177,6 +212,7 @@ namespace
         return &t_arenaFrames[(ra * (TADDR)0x9E3779B97F4A7C15ull) >> (64 - ARENA_FRAME_BITS)];
     }
 
+#if defined(TARGET_AMD64)
     int s_avx2 = -1;
 
     bool UseAvx2()
@@ -190,6 +226,7 @@ namespace
         }
         return (state != 0);
     }
+#endif // TARGET_AMD64
 
     struct ArenaCheck
     {
@@ -328,10 +365,18 @@ namespace
         memset(rec.live, 0, sizeof(rec.live));
         rec.offStack = false;
 
-        // Where this frame saved the caller's callee-saved registers: all six
-        // must be in the frame, and are never dead.
+        // Where this frame saved the caller's callee-saved registers: all of
+        // them must be in the frame, and they are never dead.
         T_KNONVOLATILE_CONTEXT_POINTERS* saved = pCF->GetCallerContextPointers();
-        PDWORD64 slots[] = { saved->Rbx, saved->Rbp, saved->R12, saved->R13, saved->R14, saved->R15 };
+        // Every callee-saved integer register of this target, from the one
+        // list the stack walker itself uses (vm/stackwalk.cpp): Fp, Lr and
+        // X19-X28 on arm64, R12-R15, Rbx and Rbp on SysV x64.
+        PDWORD64 slots[] =
+        {
+#define CALLEE_SAVED_REGISTER(regname) saved->regname,
+            ENUM_CALLEE_SAVED_REGISTERS()
+#undef CALLEE_SAVED_REGISTER
+        };
         for (PDWORD64 slot : slots)
         {
             TADDR a = (TADDR)slot;
@@ -352,7 +397,13 @@ namespace
         size_t words = min((size_t)((callerSp - sp) / sizeof(TADDR)), ARENA_FRAME_WORDS);
         ArenaSiteFrame* e = check->fill;
         e->ra = 0;
+#if ARENA_CLOSE_CHECK_SHORTCUT_SITE_CACHE
         e->hasFP = (pCF->GetCodeInfo()->HasFrameRegister() != FALSE);
+#else
+        // No cache on this target, and EECodeInfo::HasFrameRegister is
+        // x64-only. Nothing reads this entry (SiteCacheEnabled is false).
+        e->hasFP = false;
+#endif // ARENA_CLOSE_CHECK_SHORTCUT_SITE_CACHE
         e->fpDelta = check->fp - sp;
         e->words = (uint32_t)words;
         for (size_t i = 0; i < ARENA_FRAME_WORDS / 64; i++)
@@ -427,9 +478,11 @@ namespace
         if ((check->nextHit == check->hitCount) && pCF->IsFrameless())
         {
             PT_CONTEXT caller = pCF->GetCallerContext();
-            if (!check->InScope((uint8_t*)caller->Rbx) && !check->InScope((uint8_t*)caller->Rbp) &&
-                !check->InScope((uint8_t*)caller->R12) && !check->InScope((uint8_t*)caller->R13) &&
-                !check->InScope((uint8_t*)caller->R14) && !check->InScope((uint8_t*)caller->R15))
+            bool callerHolds = false;
+#define CALLEE_SAVED_REGISTER(regname) callerHolds |= check->InScope((uint8_t*)caller->regname);
+            ENUM_CALLEE_SAVED_REGISTERS()
+#undef CALLEE_SAVED_REGISTER
+            if (!callerHolds)
             {
                 return SWA_ABORT;
             }
@@ -778,6 +831,7 @@ namespace
     // Sixteen words per step: (word - lo) is compared with span as signed
     // after flipping the sign bit of both (AVX2 has no unsigned 64-bit
     // compare), so a lane is all ones when its word is outside the range.
+#if defined(TARGET_AMD64)
     __attribute__((target("avx2")))
     size_t ScanStackAvx2(const ArenaCheck* check, TADDR* p, TADDR* end, TADDR* hits)
     {
@@ -808,6 +862,21 @@ namespace
         }
         return ScanWords(check, p, end, hits, hitCount);
     }
+#endif // TARGET_AMD64
+
+    // The widest scan this target has. NEON is optional and not built yet
+    // (docs/design/arena-arm64-port.md); the four-word loop is portable.
+    size_t ScanStackFast(const ArenaCheck* check, TADDR* p, TADDR* end, TADDR* hits)
+    {
+        LIMITED_METHOD_CONTRACT;
+#if defined(TARGET_AMD64)
+        if (UseAvx2())
+        {
+            return ScanStackAvx2(check, p, end, hits);
+        }
+#endif // TARGET_AMD64
+        return ScanStack(check, p, end, hits);
+    }
 
     // Returns GC_ARENA_CLOSE_* flags.
     uint32_t RunCheck(Thread* pThread, ArenaCheck* check, TADDR scanStart, TADDR stackBase)
@@ -836,9 +905,7 @@ namespace
 
         // 2. Conservative scan of [scanStart, stackBase).
         TADDR hits[ARENA_MAX_HITS];
-        size_t hitCount = UseAvx2()
-            ? ScanStackAvx2(check, (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR)), (TADDR*)stackBase, hits)
-            : ScanStack(check, (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR)), (TADDR*)stackBase, hits);
+        size_t hitCount = ScanStackFast(check, (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR)), (TADDR*)stackBase, hits);
         if (check->prof != NULL)
         {
             check->prof[1] = minipal_hires_ticks();
@@ -1309,7 +1376,7 @@ void ArenaCloseCheck::AutoScopeClose(gc_alloc_context* acontext)
     a->busy = false;
 }
 
-#else // TARGET_AMD64 && TARGET_LINUX
+#else // FEATURE_ARENA_CLOSE_CHECK
 
 bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
 {
@@ -1334,4 +1401,4 @@ void ArenaCloseCheck::AutoScopeClose(gc_alloc_context* acontext)
     LIMITED_METHOD_CONTRACT;
 }
 
-#endif // TARGET_AMD64 && TARGET_LINUX
+#endif // FEATURE_ARENA_CLOSE_CHECK
