@@ -24,6 +24,11 @@ namespace standalone
             ::GCToEEInterface::GcScanRoots(fn, condemned, max_gen, sc);
         }
 
+        void ScanArenaStaticRoots(promote_func* fn, ScanContext* sc)
+        {
+            ::GCToEEInterface::ScanArenaStaticRoots(fn, sc);
+        }
+
         void GcStartWork(int condemned, int max_gen)
         {
             ::GCToEEInterface::GcStartWork(condemned, max_gen);

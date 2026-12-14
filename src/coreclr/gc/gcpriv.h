@@ -1821,7 +1821,8 @@ enum arena_violation_kind
     arena_violation_heap = 1,
     arena_violation_stack = 2,
     arena_violation_handle = 3,
-    arena_violation_syncblock = 4
+    arena_violation_syncblock = 4,
+    arena_violation_static = 5
 };
 #endif //ARENA_SCOPES
 
@@ -2780,6 +2781,7 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_check_strict (arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_violation (int violation_kind, const char* kind, void* where, uint8_t* target);
     static void arena_check_stack_root (Object** ppObject, ScanContext* sc, uint32_t flags);
+    static void arena_check_static_root (Object** ppObject, ScanContext* sc, uint32_t flags);
     static void arena_check_handle (Object** pRef, Object* pSec, uint32_t flags, ScanContext* sc, bool isDependent);
     PER_HEAP_ISOLATED_METHOD void arena_verify_restart ();
     PER_HEAP_ISOLATED_METHOD void arena_pace_gen0 ();

@@ -356,6 +356,23 @@ void GCToEEInterface::GcScanRoots(promote_func* fn, int condemned, int max_gen, 
     }
 }
 
+// Arena oracle (GCArenaVerifyClose, gc/allocation.cpp): every process-wide
+// static GC reference. GcScanRoots reports these only when the GC competes for
+// statics (server GC), so the workstation oracle has to ask for them itself.
+// Called with the EE suspended and every allocation context fixed.
+void GCToEEInterface::ScanArenaStaticRoots(promote_func* fn, ScanContext* sc)
+{
+    CONTRACTL
+    {
+        NOTHROW;
+        GC_NOTRIGGER;
+        MODE_ANY;
+    }
+    CONTRACTL_END;
+
+    SystemDomain::EnumAllStaticGCRefs(fn, sc);
+}
+
 // Arena close check (arenaclosecheck.cpp): the roots GcScanRoots reports for
 // pThread outside its stack frames, on that thread itself in cooperative
 // mode. The ExternalMemoryHandle list is not tied to a thread; it is only

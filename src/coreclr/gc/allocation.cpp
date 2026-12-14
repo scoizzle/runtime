@@ -8290,8 +8290,8 @@ void gc_heap::arena_violation (int violation_kind, const char* kind, void* where
 {
     if (arena_safe_check_p)
     {
-        static const char* const kind_names[] = { "none", "heap", "stack", "handle", "syncblock" };
-        assert ((violation_kind > arena_violation_none) && (violation_kind <= arena_violation_syncblock));
+        static const char* const kind_names[] = { "none", "heap", "stack", "handle", "syncblock", "static" };
+        assert ((violation_kind > arena_violation_none) && (violation_kind <= arena_violation_static));
         fprintf (stderr,
             "ARENA SAFE RESET MISS %s: %s %p refers to %p in an arena scope with no recorded escape that is being reset\n",
             kind_names[violation_kind], kind, where, (void*)target);
@@ -8304,6 +8304,22 @@ void gc_heap::arena_violation (int violation_kind, const char* kind, void* where
     }
     fflush (stderr);
     FATAL_GC_ERROR();
+}
+
+// promote_func for the process-wide static scan of the reuse oracle.
+void gc_heap::arena_check_static_root (Object** ppObject, ScanContext* sc, uint32_t flags)
+{
+    uint8_t* o = (uint8_t*)*ppObject;
+    if (arena_owns_p (arena_verify_target, o))
+    {
+        if (arena_note_violation (arena_violation_static))
+        {
+            arena_record_escape (arena_verify_target, arena_violation_static, o, nullptr,
+                                 (void*)ppObject, sc->pMD, flags);
+            return;
+        }
+        arena_violation (arena_violation_static, "static slot", (void*)ppObject, o);
+    }
 }
 
 // promote_func for the stack scan of the reuse oracle: any root, interior or
@@ -8400,6 +8416,8 @@ void gc_heap::arena_check_strict (arena_state* arena)
     sc.promotion = TRUE;
     sc.concurrent = FALSE;
     GCToEEInterface::GcScanRoots (&gc_heap::arena_check_stack_root, max_generation, max_generation, &sc);
+    // Process-wide statics: GcScanRoots does not report them in workstation GC.
+    GCToEEInterface::ScanArenaStaticRoots (&gc_heap::arena_check_static_root, &sc);
 
     // Sync block indices (see BIT_SBLK_IS_HASH_OR_SYNCBLKINDEX and
     // BIT_SBLK_IS_HASHCODE in vm/syncblk.h): the sync block table refers to

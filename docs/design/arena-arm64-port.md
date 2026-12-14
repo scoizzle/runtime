@@ -536,14 +536,23 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
   So the simple CAS/weak/handle class records. The residual failure is still
   an `AccessViolationException` / `NullReferenceException` in `Program.Digest`
   / `Regex` on R2R with no oracle MISS (observed once in 80 oracle runs).
-  Oracle coverage gap found while chasing this: `arena_check_contract` walks
-  heap objects and `arena_check_strict` scans the closing thread's roots
-  (stack, thread statics, exceptions, GCFrames) and all handles, but **not the
-  process-wide statics** (`SystemDomain::EnumAllStaticGCRefs`); a reference
-  published into a plain static through an unrecorded store is therefore
-  invisible to the oracle as well, which fits "no MISS". The next step is to
-  scan statics in the oracle and to find the precompiled CoreLib store that
-  does not record. Not confirmed.
+  Oracle coverage gap found and **closed**: `arena_check_contract` walks heap
+  objects and `arena_check_strict` scans the closing thread's roots (stack,
+  thread statics, exceptions, GCFrames) and all handles, but process-wide
+  statics were never scanned in workstation GC (`GcScanRoots` enumerates them
+  only when the GC competes for statics, i.e. server GC). Added
+  `GCToEEInterface::ScanArenaStaticRoots` (`SystemDomain::EnumAllStaticGCRefs`)
+  and an `arena_violation_static` kind, called from `arena_check_strict`.
+  With statics covered the oracle still reports **no MISS** on the R2R
+  failures (2 in 100 `--only threads` oracle runs), and IL is 20/20 clean with
+  the extended oracle, so the corruption is not a static publication either.
+  The R2R failures are `NullReferenceException` in
+  `RegexInterpreter..ctor` through `RegexInterpreterFactory.CreateInstance`
+  (`Regex.CreateRunner`, `RunSingleMatch`, `IsMatch`) on **scoped** threads:
+  a shared `Regex`'s `RegexRunnerFactory` reads a null `_code`/`_culture`.
+  Next step: catch it under lldb and inspect the factory and its `_code`
+  object's region/generation and whether either points into a reused arena
+  region. Not confirmed.
 - **`ArenaCloseCheck` `site-tier` OutOfMemoryException** (seen once in 3 runs):
   `MakeChain` fails to allocate inside `TestSiteTier`, which folds ~10k 4 MB
   regions in 1.5 s while folds are charged only for used bytes (the

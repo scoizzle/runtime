@@ -19,6 +19,10 @@ public:
     //
     static void GcScanRoots(promote_func* fn, int condemned, int max_gen, ScanContext* sc);
 
+    // Arena oracle (GCArenaVerifyClose): process-wide static GC refs, which
+    // GcScanRoots reports only when the GC competes for statics (server GC).
+    static void ScanArenaStaticRoots(promote_func* fn, ScanContext* sc);
+
     //
     // Callbacks issues during GC that the execution engine can do its own bookkeeping
     //

@@ -215,6 +215,11 @@ public:
     virtual
     void GcScanRoots(promote_func* fn, int condemned, int max_gen, ScanContext* sc) PURE_VIRTUAL
 
+    // Arena oracle (GCArenaVerifyClose): process-wide static GC refs. Unlike
+    // GcScanRoots this reports them regardless of the GC flavor.
+    virtual
+    void ScanArenaStaticRoots(promote_func* fn, ScanContext* sc) PURE_VIRTUAL
+
     // Callback from the GC informing the EE that it is preparing to start working.
     virtual
     void GcStartWork(int condemned, int max_gen) PURE_VIRTUAL
