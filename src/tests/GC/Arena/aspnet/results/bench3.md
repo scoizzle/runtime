@@ -43,6 +43,22 @@ dump (the scalars, GC configuration, budget samples, arena and site counters the
 the full dump throws an out-of-memory exception. Verified at the affected limits in both GC modes
 and on an unlimited run; the nine rows are re-measured.
 
+## Harness corrections after the first heap-limit rows
+
+- The server allocated its full catalogues (72 MB of per-GC records plus 72 MB of request
+  latencies) even under `GCHeapHardLimit`, so the harness itself consumed most of every limited
+  row's limit. Under a hard limit it now sizes them for the window (`instrCaps` in the dump), and
+  an out-of-memory in the GC sentinel's `GC.GetGCMemoryInfo` (which aborted the process silently)
+  is a missed sample. Every `*-lim` record measured before that change (commit `22abc84`) is kept
+  under `artifacts/arena/bench3/invalid-limit-harness/` and is re-measured.
+- The limits had been derived from the unlimited stock peak committed, which included those
+  catalogues. They are re-derived from `stock-base` rows: stock run with a huge (16 GB),
+  non-binding `GCHeapHardLimit`, which selects the same small catalogues a limited run uses, so
+  their peak committed is stock's own. `limits.json` records each row's stock peak and new limit.
+- The open-loop sender built every request as a GET with a body, so every ingest row at 50 %/75 %
+  before commit `3add0291` was answered 405. Those records are kept under
+  `artifacts/arena/bench3/invalid-ingest-get/` and are re-measured.
+
 ## Still to measure
 
 Every stock, tuned and limited-stock row; the `ref` (`57612b33a23`) scoped rows as the

@@ -8,6 +8,8 @@ Usage (W = the worktree; every machine step takes the lock exclusively, one run 
                                                     a product runtime: asp-stock with DIR's runtime laid over it
   bench3.py run   --loads c64,c256 --configs stock --reps 3
   bench3.py derive                                  rates.json and limits.json from the stock closed-loop rows
+  bench3.py limits                                  re-derive limits.json from the stock-base rows (stock
+                                                    with a huge limit, so the final harness's small catalogues)
   bench3.py probe --product ref --loads c64,c256,l50,l75
                                                     the memory-matched fixed gen0 budget of every row
   bench3.py run   --loads ... --configs stock,tuned,on-ref,stock-lim,on-ref-lim --reps 3 [--match ref]
@@ -401,6 +403,34 @@ def derive():
     return rates, limits
 
 
+def limits_from_base():
+    """Re-derive limits.json from the stock-base closed-loop rows: stock runs with a huge, non-binding
+    GCHeapHardLimit, which selects the small catalogues a limited run uses, so their peak committed is
+    stock's own under the final harness (the old limits were derived from unlimited runs whose 144 MB of
+    catalogues were part of the peak). The new limit is that peak rounded up to 16 MB. Rows with fewer
+    than three ok runs keep the old limit and are reported."""
+    old = jload("limits.json")
+    new = dict(old)
+    for fl in FLAVOURS:
+        for shape in SHAPES:
+            for load in ("c64", "c256"):
+                pat = os.path.join(RUNS, f"{fl}-{shape}-{load}-stock-base-lim*-r[0-9]*.json")
+                rs = [json.load(open(p)) for p in sorted(glob.glob(pat)) if not p.endswith(".client.json")]
+                rs = [r for r in rs if r.get("ok") and r.get("server")]
+                k = f"{fl}:{shape}:{load}"
+                if len(rs) < 3:
+                    print(f"limits {k}: {len(rs)} ok stock-base runs, keeping {old.get(k, {}).get('limit_mb')} MB", flush=True)
+                    continue
+                pc = statistics.median(r["server"]["peakCommittedBytes"] for r in rs)
+                lim = math.ceil(pc / (16 << 20)) * 16
+                new[k] = {"stock_peak_committed_mb": round(pc / 2**20, 1), "limit_mb": lim,
+                          "limit80_mb": math.ceil(lim * 0.8), "n": len(rs), "from": "final harness, old non-binding limit"}
+                print(f"limits {k}: {old.get(k, {}).get('limit_mb')} -> {lim} MB (stock peak committed "
+                      f"{pc / 2**20:.1f} MB, n={len(rs)})", flush=True)
+    jsave("limits.json", new)
+    return new
+
+
 def spec(fl, shape, load, cfg, match_product):
     """The run a configuration means for a row, or None when the row has no such run."""
     plain, scoped = SHAPES[shape]
@@ -421,6 +451,11 @@ def spec(fl, shape, load, cfg, match_product):
         rate = r[load]
     if core == "stock":
         root, path, env, gen0, nm = "asp-stock", plain, "", None, "stock"
+    elif core == "stock-base":
+        # Stock with a huge, non-binding hard limit: the presence of DOTNET_GCHeapHardLimit selects the small
+        # catalogues, so its peak committed is what a limited row of this shape would use (the source of the
+        # limits, replacing the old unlimited peak that included the 144 MB catalogues).
+        root, path, env, gen0, nm, lim = "asp-stock", plain, "", None, "stock-base", 16384
     elif core == "tuned":
         g = jload("match.json").get(match_product, {}).get(base)
         if not g:
@@ -777,6 +812,8 @@ if __name__ == "__main__":
         add_root(arg("--name"), arg("--commit"), arg("--core-root"))
     elif mode == "derive":
         print(json.dumps(derive(), indent=1))
+    elif mode == "limits":
+        print(json.dumps(limits_from_base(), indent=1))
     elif mode == "probe":
         probe(fls, shapes, loads, arg("--product"))
     elif mode == "run":
