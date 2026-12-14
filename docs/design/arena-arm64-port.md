@@ -490,30 +490,37 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
 
 - **Intermittent SIGSEGV in `ArenaRegex` (multi-threaded sub-test), OPEN.**
   Bisect (50 runs each, `DOTNET_gcServer=0 DOTNET_gcConcurrent=0`): stock arm64
-  switches off 50/50 pass; port switches off 50/50 pass; unsafe reuse (no
-  barrier) fails/crashes as that mode's contract allows; safe reset: IL 50 runs
-  had 7 crashes and 3 failures, R2R 8 crashes and 2 failures (before the fixes
-  below). The crash is always in the GC's gen2 card scan
-  (`mark_through_cards_for_segments` -> `mark_object_simple1` ->
-  `MethodTable::GetLoaderAllocatorObjectForGC`), from a GC at
-  `arena_exit` or at an allocation. With `GCArenaVerifyClose=1` the oracle
-  prints one `ARENA SAFE RESET MISS heap` (holder `System.ReadOnlyMemory<char>[]`,
-  size 4120, slot +0x2a0, method table checked against a per-process print of
-  `TypeHandle.Value`s) and aborts: a pooled `ArrayPool`-backed
-  `StructListBuilder` array holding a scope string, with no recorded escape.
-  Minimal probes (pool rent/store/return with a warm gen2 pool, direct
-  `ReadOnlyMemory<char>` element store, `Array.Copy` into a pooled array,
-  one-ref struct element/field stores) all record an escape and fold, so the
-  obvious store paths are covered. With `GCArenaVerifyClose=2` (counting)
-  crashes still occur (11 of 20 threads-only runs) with c52/c53 = 0 in the
-  passing runs, so the crash may be a missing **card** (or a card inside a
-  folded arena region promoted to gen2, whose bricks are -1) rather than a
-  wrong reset. Fixed on the way, and still in the tree: the first-install race
-  (two threads could each create an escape table and swap the barrier; now
-  serialized under `more_space_lock_soh`) and transient install failure (the
-  barrier is not yet a region barrier at the first Open; now retried). After
-  those, ArenaRegex full test is 16/20 pass, 1 test failure, 3 crashes; not
-  fixed yet.
+  switches off 50/50; port switches off 50/50; unsafe reuse is not a control
+  (it fails by that mode's contract); safe reset after the install fixes: IL
+  38 pass / 9 crash / 3 fail, R2R 44 pass / 6 crash per 50. Every crash is the
+  GC's gen2 card scan (`mark_through_cards_for_segments` ->
+  `mark_object_simple1` -> `MethodTable::GetLoaderAllocatorObjectForGC`).
+  At `GCArenaVerifyClose=1` MISS the referenced object's region has
+  `escByte=1` (CLEAN) and `arenaSafe=1`, so the escape byte was never touched:
+  the store did not reach the barrier. The reported holders vary
+  (`size 4120` at slot +0x120/+0x340/+0x2a0 — a 512-element reference array,
+  the thread-statics array per the attribution `System.Object[]@threadstatic-base-of:...`;
+  a 456-byte object at +0x60).
+  Store-path audit on arm64 (all recorded): there is no
+  `JIT_ByRefWriteBarrier`/`CORINFO_HELP_ASSIGN_BYREF` in this tree; byref and
+  struct-with-ref stores lower to `CORINFO_HELP_CHECKED_ASSIGN_REF` or
+  `CORINFO_HELP_ASSIGN_REF` for the ref word plus raw stores for the int words
+  (disasm of `StructListBuilder<ReadOnlyMemory<char>>:GrowAndAdd`,
+  `SharedArrayPool<ReadOnlyMemory<char>>:Return`/`InitializeTlsBucketsAndTrimming`,
+  `RegexReplacement:ReplacementImpl`, all with `DOTNET_TieredCompilation=0`);
+  the checked barrier lives in the copied region and branches into the patched
+  `JIT_WriteBarrier`, so it runs the arena flavour; `Array.Copy` and
+  `CORINFO_HELP_BULK_WRITEBARRIER` -> `Buffer_BulkMoveWithWriteBarrierInternal`
+  -> `InlinedMemmoveGCRefsHelper`/`InlinedSetCardsAfterBulkCopyHelper` (arena
+  hook present); handles (`HndNoteArenaEscape`), sync blocks, `ErectWriteBarrier`
+  and Interlocked (ArenaEscape test) record. Minimal probes (direct ROM element
+  store, byref to array element/static field, `Array.Copy` into a pooled array,
+  pool rent/store/return with a warm gen2 pool, single-threaded Regex
+  operations) all fold with a recorded escape.
+  Fixed on the way: two first-Open races (concurrent installs creating two
+  escape tables and swapping twice; transient install failure latching before
+  the region barrier is selected) — committed, they took the failure rate down
+  but did not remove it.
 
 - **ReadyToRun (E3) works on this port** for a CoreLib crossgen'd with the
   build's crossgen2 (§6). Not covered: R2R framework assemblies other than

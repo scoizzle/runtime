@@ -7925,6 +7925,13 @@ bool gc_heap::arena_check_region_objects (heap_segment* region, int align_const,
                         fprintf (stderr,
                             "ARENA SAFE RESET MISS heap: object %p (method table %p, size %zu, slot +0x%zx) slot %p refers to %p in an arena scope with no recorded escape that is being reset\n",
                             (void*)o, (void*)method_table (o), size (o), (size_t)((uint8_t*)poo - o), (void*)poo, (void*)child);
+                        {
+                            heap_segment* dbgc = region_of ((uint8_t*)child);
+                            fprintf (stderr, "  child region=%p flags=0x%x escByte=%u arenaSafe=%d head=%p tail=%p\n",
+                                (void*)get_region_start (dbgc), (unsigned)dbgc->flags,
+                                (unsigned)arena_escape_byte (dbgc), (int)arena_safe_p,
+                                (void*)arena->head, (void*)arena->tail);
+                        }
                         fflush (stderr);
                         FATAL_GC_ERROR();
                     }
