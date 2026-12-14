@@ -1003,9 +1003,6 @@ namespace
         }
     }
 
-
-
-
     // Preemptive mode: names everything and prints one line per escape.
     void ArenaReportEscapes(gc_arena_escape* escapes, ArenaEscapeExtra* extra, int count, int dropped)
     {
