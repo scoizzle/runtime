@@ -6170,8 +6170,10 @@ void gc_heap::arena_count (arena_counter_id id, int64_t value)
 
 // Safe reset (GCArenaSafeReset, see arena_state in gcpriv.h). Called once at
 // GC initialization, before the write barrier is initialized: the EE installs
-// the escape-recording barrier when the table exists. x64 Unix only; elsewhere
-// the switch does nothing. Returns false only when the table cannot be
+// the escape-recording barrier when the table exists. 64-bit Unix (x64 and
+// arm64); elsewhere the switch does nothing. On a target whose write barrier
+// does not record escapes the table is created and the EE answers "not
+// installed", so no scope opens. Returns false only when the table cannot be
 // allocated.
 bool gc_heap::arena_initialize_escape_table()
 {

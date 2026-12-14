@@ -1,11 +1,13 @@
 # Arena scopes on arm64: the osx-arm64 port
 
-**Status:** in progress. The portable half of the prototype now builds and runs
-on osx-arm64. The JIT write barrier, which is what makes safe reset possible,
-is not ported yet: it is blocked on the desktop's zero-cost gating design (see
-"Blocked"). On osx-arm64 today, with `DOTNET_GCArenaSafeReset=1`, no scope
-opens and the runtime says so once on stderr; with the switches off, nothing
-runs that did not run before.
+**Status:** in progress. The portable half of the prototype now builds on
+osx-arm64. The JIT write barrier, which is what makes safe reset possible, is
+not ported yet: it is blocked on the desktop's zero-cost gating design (see
+"Blocked"). With `DOTNET_GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1
+GCArenaSafeReset=1`, no scope opens and the runtime says so once on stderr;
+with the switches off, nothing runs on a store or allocation path that did not
+run before (the one always-on item is the close check's thread-local state,
+see the zero-cost checklist).
 
 Base: `arena-scopes` @ `04668da72e9` (the head of PR #1). `arena-arm64-base`
 had not been pushed when this work started (`git ls-remote --heads
@@ -55,7 +57,7 @@ workstation, `gc/gcpriv.h`), the handle hook (`gc/handletable.inl`,
 
 ## 2. What this branch does
 
-Four small commits, each buildable on its own:
+Three commits, the first two buildable and the third the record:
 
 1. **`FEATURE_ARENA_ESCAPE_BARRIER` split** (`vm/gchelpers.h`,
    `vm/writebarriermanager.{h,cpp}`). The feature is now built on x64 Unix
@@ -80,18 +82,20 @@ Four small commits, each buildable on its own:
    path is x64-only and the scalar loop is used elsewhere, and each target
    declares its two shortcuts. arm64 declares neither, so `QueryEnabled`
    returns 0 and every close folds through the path that already existed.
-4. **This document.**
+3. **This document.**
 
 What that means on osx-arm64 today:
 
-- switches off: identical code and identical startup to stock (the only added
-  work is `IsArenaEscapeBarrierInstalled`'s answer, asked once when the GC
-  initialises the write barrier, and only when an escape table exists; no
-  per-store hook is compiled);
+- switches off: no store or allocation path changes (`FEATURE_ARENA_ESCAPE_HOOKS`
+  is undefined, so no hook is compiled, and `IsArenaEscapeBarrierInstalled` is
+  not even called because there is no escape table). What is new is the close
+  check's per-thread state, below;
 - `GCArenaReuseAtClose=1 GCArenaUnsafeNoBarrier=1`: the unsafe reuse mode, no
   barrier needed, works end to end on arm64 (regions taken, allocation through
   the JIT fast path, reset at close, zeroed reuse);
-- `GCArenaSafeReset=1`: one line on stderr, no scope opens, nothing resets.
+- `GCArenaSafeReset=1` (with `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1`,
+  which is what `GCArenaSafeReset` needs to mean anything): one line on stderr,
+  no scope opens, nothing resets.
 
 ## 3. Blocked: the write barrier, and why it is not guessed
 
@@ -184,14 +188,24 @@ table (`SetJitHelperFunction`).
   is undefined on arm64, so no flavour is built, selected or installed.
 - No new startup work with the switches off: `arena_initialize_escape_table`
   returns before allocating anything when `GCArenaReuseAtClose` or
-  `GCArenaSafeReset` is unset.
-- The only added runtime test is `IsArenaEscapeBarrierInstalled`'s platform
-  answer, evaluated once per write-barrier initialisation, and only when an
-  escape table exists.
+  `GCArenaSafeReset` is unset, and no escape table means the EE is never asked
+  whether a barrier is installed.
+- **The one cost that is always on:** compiling the close check on arm64
+  allocates its thread-local tables for every thread even with the switches
+  off: the per-site back-off table (32 x 16 bytes) and the site frame cache
+  (16 x ~150 bytes), about 3 KB per thread, and the first slow-path allocation
+  reads `GCArenaAutoScope` once. Nothing is executed on a store or an
+  allocation fast path. If literal zero is required before the barrier lands,
+  make `FEATURE_ARENA_CLOSE_CHECK` x64-only again in
+  `vm/arenaclosecheck.cpp`: the arm64 code is then compiled out with the stubs
+  that were there before, and turns back on with that one line when the
+  barrier arrives.
 - No per-store hook is added on arm64: `FEATURE_ARENA_ESCAPE_HOOKS` is
-  undefined there, so `ArenaNoteStore`, `ArenaNoteSyncBlockEntry` and the sync
-  block call are not compiled at all (they were x64-only before this branch and
-  stay x64-only).
+  undefined there, so `ArenaNoteStore`, its two call sites, the sync block call
+  in `SyncTableEntry::GetSyncTableEntry` and the `ErectWriteBarrier` hook are
+  not compiled (they were x64-only before this branch and stay x64-only;
+  `ArenaNoteSyncBlockEntry`'s definition in `gchelpers.cpp` is still compiled,
+  but nothing calls it).
 - The always-on costs that already exist on arm64 are unchanged, and the
   desktop audit removes them on both targets: `HndNoteArenaEscape` in the GC's
   handle path (one load and branch per handle store, gated on the escape table
@@ -215,9 +229,9 @@ The tree with these changes builds with the same command (exit 0).
 
 | Run | Stock | With this port |
 |---|---|---|
-| All seven test programs, no arena switches | exit 100, 7/7 (scopes inert) | exit 100, 7/7; output **byte-identical** to stock for all seven |
+| The seven test programs above, no arena switches | exit 100, 7/7 (scopes inert) | exit 100, 7/7; output **byte-identical** to stock for all seven |
 | `ArenaRouting` `ArenaReuse` `ArenaRegex` `ArenaMisuse` with `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1 GCArenaSafeReset=0` (unsafe reuse, no barrier needed) | `ArenaReuse`: `PASS active=True reuse=True tests=12`; `ArenaRouting` exit 100 | same: `PASS active=True reuse=True tests=12`, `ArenaRouting` exit 100 |
-| The safe-reset set from the `.csproj` files (`GCArenaSafeReset=1`): `ArenaRouting`, `ArenaReuse`, `ArenaEscape`, `ArenaCloseCheck`, `ArenaRegex` | `ArenaRouting` exit 100 (skips reuse), the other four **fail**: "enter returned False", "the scope did not open", "20 clean scopes reset 0 times" | **same failures**, plus one line on stderr: `ARENA SAFE RESET OFF: JIT_WriteBarrier (this target has no escape-recording write-barrier flavour) does not record arena escapes; no scope opens` |
+| `ArenaReuse`, `ArenaEscape`, `ArenaCloseCheck`, `ArenaRegex`, `ArenaMisuse` with `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1 GCArenaSafeReset=1` (their `.csproj` settings; `ArenaRouting`'s own project sets safe reset to 0 and is in the row above) | four **fail**: "enter returned False", "the scope did not open", "20 clean scopes reset 0 times"; `ArenaMisuse` exits 139 under the unsafe mode it falls back to | **same results**, plus one line on stderr: `ARENA SAFE RESET OFF: JIT_WriteBarrier (this target has no escape-recording write-barrier flavour) does not record arena escapes; no scope opens` |
 
 So the port does not regress anything and does not, on its own, make the
 safe-reset tests pass: they need the barrier in §3. The second row is the
@@ -226,11 +240,13 @@ reset-at-close all work natively on osx-arm64 (`ArenaReuse` 12/12 with
 `active=True reuse=True`), and the third row is the blocked item stated as a
 test result rather than a promise.
 
-`ArenaMisuse` and `ArenaRegex` also fail in the third row, but those two only
-pass under safe reset by construction: with safe reset off they run the unsafe
-reuse mode their `.csproj` does not ask for, and a kept object does not survive
-a reset. That is the documented contract of the unsafe mode, not a port
-defect; it fails the same way on stock.
+`ArenaMisuse` fails in the third row for a different reason and the same way on
+stock: when the barrier is missing the runtime falls back to the unsafe reuse
+mode its contract forbids for a kept object, so a kept object does not survive
+the reset. That is the documented contract of the unsafe mode, not a port
+defect. `ArenaBarrierCopyOff`/`ArenaBarrierCopyOn` are not in the table: they
+test the `DOTNET_UseGCWriteBarrierCopy` fallback, which exists only where a
+copied barrier exists, and were not run.
 
 Test programs are built and run by hand with `corerun`, as in
 `src/tests/GC/Arena/docs/TESTING.md` §10:
@@ -250,12 +266,16 @@ for t in ArenaPlumbing ArenaRouting ArenaReuse ArenaEscape ArenaCloseCheck Arena
     -out:out/$t.dll src/tests/GC/Arena/$t.cs
 done
 
-# scopes off (control), then the mode each test sets for itself
+# scopes off (control)
 $CRR/corerun out/ArenaRouting.dll
+
+# unsafe reuse, no barrier needed: allocation in regions and reset at close
 DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 \
-  $CRR/corerun out/ArenaReuse.dll
+DOTNET_GCArenaSafeReset=0 $CRR/corerun out/ArenaReuse.dll
+
+# what the safe-reset projects ask for (blocked on the barrier on arm64)
 DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 \
-DOTNET_GCArenaSafeReset=1 $CRR/corerun out/ArenaRouting.dll
+DOTNET_GCArenaSafeReset=1 $CRR/corerun out/ArenaCloseCheck.dll
 ```
 
 ## 7. Open items
@@ -265,9 +285,11 @@ DOTNET_GCArenaSafeReset=1 $CRR/corerun out/ArenaRouting.dll
 - The two close-check shortcuts on the Apple ABI (C6, C7): with proofs, arm64
   gets resets; without them it folds.
 - NEON for the stack scan (an accelerator only; the scalar loop is correct).
-- Interpreter and conservative stack scanning: the prototype folds in those
-  modes on x64 (candidate `e4e9cd2a3a8`); the same guards must exist before
-  arm64 resets, because the interpreter is built for arm64.
+- Interpreter and conservative stack scanning: this branch does **not** fold
+  in those modes on x64 either (the design doc records both as unsound here
+  and fixed only on the candidate `e4e9cd2a3a8`, which is not in this repo).
+  The same guards must exist before arm64 resets, because the interpreter is
+  built for arm64; they are not part of this port.
 - Background GC: scopes stand aside today; nothing arm64-specific.
 - Rebase onto `arena-arm64-base` when the desktop pushes it, and adopt that
   branch's gating design in place of the startup gate described here.

@@ -1593,7 +1593,7 @@ float median_of_3 (float a, float b, float c);
 // check (not only up to the first kind found) and records each reference it
 // finds (see gc_arena_escape); the EE prints them after the scope exit.
 //
-// Safe reset (GCArenaSafeReset, with reuse, x64 Unix only) replaces the heap,
+// Safe reset (GCArenaSafeReset, with reuse, 64-bit Unix) replaces the heap,
 // handle and sync block parts of the reuse contract with detection. Every arena
 // region has a byte in the escape table (g_gc_arena_escape_table, indexed like
 // the region table): GC_ARENA_ESC_CLEAN while it belongs to a scope (or is an
@@ -2872,7 +2872,7 @@ private:
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_safe_reset_p;
     // Safe reset, escape tracking: escapes are recorded in the escape table
     // (g_gc_arena_escape_table) and an escaped scope is folded, at close or at
-    // the start of the next GC. Set when the table exists (x64 Unix).
+    // the start of the next GC. Set when the table exists (x64 or arm64 Unix).
     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool arena_safe_p;
     // Safe reset only: every store path records escapes, so a scope with no
     // recorded escape may be reset. False when the EE could not install the
