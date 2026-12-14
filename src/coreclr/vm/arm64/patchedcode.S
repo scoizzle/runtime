@@ -275,8 +275,10 @@ LOCAL_LABEL(WriteWatchForGCHeapEnd\@):
     eor  x16, x14, x15
     lsr  x16, x16, x12
     cbz  x16, LOCAL_LABEL(ArenaNone\@)
+    // An escape is already recorded (the byte is not CLEAN): the card still
+    // has to be set on this destination. Only the byte write is skipped.
     cmp  w17, #1                    // GC_ARENA_ESC_CLEAN
-    bne  LOCAL_LABEL(ArenaNone\@)
+    bne  LOCAL_LABEL(ArenaCard_\start)
     ldr  x16, JIT_WriteBarrier_Offset_ArenaEscapeTable + FIXUP_LABEL(\start)
     lsr  x17, x15, x12
     add  x16, x16, x17
@@ -284,8 +286,9 @@ LOCAL_LABEL(WriteWatchForGCHeapEnd\@):
     // Release: the escape must be visible to the closing thread before the
     // store it covers can be observed (arm64 weak ordering; see the port doc).
     stlrb w17, [x16]
-    // An arena reference reads as gen2 to the region check, so the card that
-    // the fold needs must be set here, whatever the destination's generation.
+    // Every escaping store ends at the card/bundle tail: an arena reference
+    // reads as gen2 to the region check, so the stock early exits would never
+    // set the card that the fold needs, whatever the destination's generation.
     b    LOCAL_LABEL(ArenaCard_\start)
 LOCAL_LABEL(ArenaNone\@):
 .endm

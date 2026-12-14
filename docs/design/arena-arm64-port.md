@@ -488,42 +488,34 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
 
 ## 7. Open items
 
-- **Intermittent SIGSEGV in `ArenaRegex` (multi-threaded sub-test), OPEN.**
-  Evidence so far (50 runs each unless noted; `DOTNET_gcServer=0
-  DOTNET_gcConcurrent=0`):
-  - A (startup install, test-only knob): not clean, worse (28 pass / 2 fail /
-    20 crash); single-threaded 10/10 clean. Swap visibility not supported.
-  - C (Dekker fences, reverted): no change (33 pass / 16 crash).
-  - F (arena path card tail): a test build that makes the escape path write a
-    full card byte 0xFF and the card-bundle byte 0xFF unconditionally (instead
-    of the stock bit-card tail, which returns before the bundle when the
-    destination's bit is already set) gave 40 pass / 5 fail / 5 crash of 50
-    `--only threads` runs. Better than the ~16-20 crashes of the baseline, but
-    not clean; reverted to the stock tail so the audited code stays the
-    baseline.
-  - G (region generation table): arena regions are encoded
-    `heap_segment_gen_num == max_generation` (asserted in
-    `arena_get_new_region`, and the MISS prints `gen=2` for the child region),
-    so the stock generation compare never cards a store from an arena object
-    into an older holder; the escape path is the only card source. F writes it
-    unconditionally and still loses the object, so "no card at store time"
-    alone does not explain it.
-  - H (ring buffer, `GCArenaEscapeRing`): at a MISS the referenced region
-    shows `0->1` (scope entry), then (earlier incarnations) `3->0` folds that
-    cleared a recorded escape, then a later incarnation's `0->1` with no
-    escape write, while a `gen1`/`gen2` holder still points at an address from
-    an earlier incarnation. At the MISS the holder's slot reads
-    `card=0x81 bundle=0xff`. So an escape *was* recorded for the earlier
-    incarnation and the scope folded; the folded object then died while the
-    older holder still referenced it, and the region was reused by a later
-    scope (the oracle MISS is at that later scope). The lost liveness is
-    between a recorded escape/fold and the next collection, not a store missed
-    by the current scope. The one gap in the evidence is the card/bundle state
-    *at store time*: the barrier has no callout, so the ring only sees GC-side
-    byte writes.
-  Default tree, 50 full-test runs: IL 40 pass / 1 fail / 9 crash; R2R (same
-  run set, earlier build) 38-44 pass. Single-threaded (`--only results`) is
-  50/50 clean; stock and switches-off are 50/50 clean.
+- **`ArenaRegex` crash: arm64 arena stub skipped the card on already-escaped
+  regions (FIXED; R2R residual open).** The arm64 arena escape stub had
+  `cmp w17, #1; bne ArenaNone` before the escape-byte write, so only the first
+  escaping store per region (CLEAN -> STORE) reached the card/bundle tail;
+  later escaping stores into other holders fell into the stock early exits
+  (an arena reference reads as gen2, so `2 >= gen(dst)` returns without a
+  card) and those folded objects died at the next GC. Verified against the
+  asm (`vm/arm64/patchedcode.S`, `WRITE_BARRIER_ARENA_ESCAPE_STUB`). An earlier
+  "unconditional card" experiment had placed its card write after the same
+  early-out and so did not test this. Fix: every escaping store ends at
+  `ArenaCard_<start>` (card byte + card bundle); only the `stlrb` byte write is
+  guarded on CLEAN. x64's `JIT_WriteBarrier_Arena_Region64` has no such
+  early-out (`cmp ecx,1; jne Trace; mov byte=3; Trace: ... jmp IsOldToYoung`),
+  so x64 and the desktop zero-cost campaign are not affected; the early-out
+  was introduced by this arm64 port. The GC fold path is shared with x64
+  (`arena_fold` clears the byte to NONE, clears the arena flag, sets region
+  gen 0 and links the region onto gen0), so I's recycled-region hypothesis is
+  not the cause: IL is clean after the card fix.
+  Results after the fix: IL `--only threads` 100/100, IL with
+  `DOTNET_GCWriteBarrier=1` (byte flavour) 100/100, full `ArenaRegex` IL 30/30
+  and 50/50; no-scope 7 programs byte-identical; `ArenaReuse`, `ArenaEscape`,
+  `ArenaMisuse` pass; `ArenaCloseCheck` passed 2 of 3 runs (one
+  `site-tier` OutOfMemoryException, not reproduced; check memory pressure).
+  **R2R residual:** with the ReadyToRun CoreLib, `--only threads` was 97/100
+  and then 148/150 (NullReference/AccessViolation in `Regex.RunSingleMatch` /
+  `MatchCollection.get_Count`, one on an unscoped thread): a small
+  R2R-specific path still loses an escape, not yet diagnosed (candidate: R2R
+  write-barrier helper fixup not reaching the copied arena flavour).
 
 - **ReadyToRun (E3) works on this port** for a CoreLib crossgen'd with the
   build's crossgen2 (§6). Not covered: R2R framework assemblies other than
