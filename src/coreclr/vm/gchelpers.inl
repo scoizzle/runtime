@@ -50,7 +50,10 @@ FORCEINLINE bool ArenaNoteStore(void* dst, Object* ref, uint8_t escapeValue, uin
     }
 
     volatile uint8_t* escapeByte = table + ((size_t)o >> g_region_shr);
-    uint8_t value = *escapeByte;
+    // Acquire: seeing a folded region's cleared byte must order the caller's
+    // later region-generation read after it (same reason as the barrier's
+    // ldarb; see docs/design/arena-arm64-port.md).
+    uint8_t value = VolatileLoad(escapeByte);
     if ((value == GC_ARENA_ESC_NONE) || ((((size_t)dst ^ (size_t)o) >> g_region_shr) == 0))
     {
         return false;
