@@ -225,7 +225,11 @@ installed with Homebrew: `cmake`, `ninja`, `pkgconf` (the build stops with
 "Please install pkg-config"); `xcodebuild` warns that only the Command Line
 Tools are installed, which is not fatal.
 
-The tree with these changes builds with the same command (exit 0).
+The tree with these changes builds with the same command (exit 0), and a
+cross-build for x64 (`./build.sh clr -arch x64 -rc Release`) also succeeds
+(exit 0), which is what proves the changed x64 paths still compile: the
+close-check translation unit, `gchelpers.cpp` and `writebarriermanager.cpp`
+all went through it. Nothing was run on x64.
 
 | Run | Stock | With this port |
 |---|---|---|
