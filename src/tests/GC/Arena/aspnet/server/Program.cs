@@ -881,8 +881,10 @@ sealed class GcSentinel
     ~GcSentinel()
     {
         if (Environment.HasShutdownStarted) return;
-        Instr.OnGc();
-        _ = new GcSentinel();
+        // Under GCHeapHardLimit an allocation (even the next sentinel) can fail; a finalizer that lets an
+        // exception escape aborts the process, which loses the whole row. Sampling stops if it cannot go on.
+        try { Instr.OnGc(); _ = new GcSentinel(); }
+        catch (OutOfMemoryException) { }
     }
 }
 
@@ -901,6 +903,13 @@ static class Instr
 {
     const int ReqCap = 8 * 1024 * 1024;
     const int GcCap = 1024 * 1024;
+    // Under GCHeapHardLimit the default catalogues (a 72 MB GcRec array and a 72 MB request-latency array)
+    // would consume most of the limit themselves, leaving the application a few tens of MB and making the
+    // process die at the limit for the harness's sake. Limited rows keep the same measurement (the campaign
+    // reads GC counts, pauses, memory and arena counters) with catalogues sized for their window.
+    static readonly bool s_limited = Environment.GetEnvironmentVariable("DOTNET_GCHeapHardLimit") is not null;
+    const int ReqCapLimited = 128 * 1024;
+    const int GcCapLimited = 64 * 1024;
     const int M3Cap = 1024 * 1024;
 
     static bool s_enabled;
@@ -950,9 +959,9 @@ static class Instr
     {
         s_enabled = Environment.GetEnvironmentVariable("INSTR") != "0";
         s_m3 = Environment.GetEnvironmentVariable("M3") == "1";
-        s_lat = new long[ReqCap];
-        s_flags = new byte[ReqCap];
-        s_gc = new GcRec[GcCap];
+        s_lat = new long[s_limited ? ReqCapLimited : ReqCap];
+        s_flags = new byte[s_limited ? ReqCapLimited : ReqCap];
+        s_gc = new GcRec[s_limited ? GcCapLimited : GcCap];
         Array.Fill(s_lat, 0); Array.Fill(s_flags, (byte)0);
         if (s_m3)
         {
@@ -1013,7 +1022,7 @@ static class Instr
         if (s_measuring)
         {
             int i = Interlocked.Increment(ref s_n) - 1;
-            if (i < ReqCap)
+            if (i < s_lat.Length)
             {
                 s_lat[i] = t1 - t0;
                 s_flags[i] = (byte)((g1 != g0 ? 1 : 0) | (th1 != th ? 2 : 0));
@@ -1079,6 +1088,18 @@ static class Instr
 
     public static void OnGc()
     {
+        // GC.GetGCMemoryInfo allocates its generation and pause arrays; on a heap held at GCHeapHardLimit it
+        // throws OutOfMemoryException, and from the sentinel's finalizer that aborts the process (observed as
+        // a silent SIGABRT during the warm-up of limited rows). A skipped sample is a missed GC, not a fault.
+        try { OnGcCore(); }
+        catch (OutOfMemoryException)
+        {
+            lock (s_gcLock) s_missed++;
+        }
+    }
+
+    static void OnGcCore()
+    {
         int inFlight = Volatile.Read(ref s_inFlight);
         if (s_measuring) NoteBudget();
         var eph = GC.GetGCMemoryInfo(GCKind.Ephemeral);
@@ -1107,7 +1128,7 @@ static class Instr
                 if (cand[k].idx <= s_lastSeenIndex) continue;
                 newSeen++;
                 var info = cand[k].kind switch { 0 => eph, 1 => full, _ => bg };
-                if (s_measuring && s_gcN < GcCap)
+                if (s_measuring && s_gcN < s_gc.Length)
                 {
                     var g = info.GenerationInfo;
                     double pause = 0;
@@ -1141,7 +1162,8 @@ static class Instr
         lock (s_gcLock) { s_gcN = 0; s_missed = 0; s_budgetN = 0; s_budgetSum = 0; s_budgetMin = s_budgetMax = 0; }
         s_oom0 = Interlocked.Read(ref s_oom);
         NoteBudget();
-        s_peakCommitted = GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes;
+        try { s_peakCommitted = GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes; }
+        catch (OutOfMemoryException) { s_peakCommitted = 0; }
         s_n = 0; s_m3N = 0;
         s_c0 = GC.CollectionCount(0); s_c1 = GC.CollectionCount(1); s_c2 = GC.CollectionCount(2);
         s_pause0Ticks = GC.GetTotalPauseDuration().Ticks;
@@ -1196,7 +1218,10 @@ static class Instr
         };
 
         d["peakRssBytes"] = ProcStatusBytes("VmHWM:");
-        d["peakCommittedBytes"] = Math.Max(Volatile.Read(ref s_peakCommitted), GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes);
+        long peakCommitted = Volatile.Read(ref s_peakCommitted);
+        try { peakCommitted = Math.Max(peakCommitted, GC.GetGCMemoryInfo(GCKind.Any).TotalCommittedBytes); }
+        catch (OutOfMemoryException) { }
+        d["peakCommittedBytes"] = peakCommitted;
         d["rssBytes"] = ProcStatusBytes("VmRSS:");
         lock (s_gcLock)
             d["gen0Budget"] = new Dictionary<string, object?>
@@ -1228,8 +1253,10 @@ static class Instr
         // Collections of the measured window by kind: ephemeral, full blocking, background. And the index
         // of the process's last background GC (0: none since the process started).
         d["recordedByKind"] = new[] { byKind0, byKind1, byKind2 };
-        d["lastBackgroundGcIndex"] = GC.GetGCMemoryInfo(GCKind.Background).Index;
+        try { d["lastBackgroundGcIndex"] = GC.GetGCMemoryInfo(GCKind.Background).Index; }
+        catch (OutOfMemoryException) { d["lastBackgroundGcIndex"] = s_lastBg; }
         d["compact"] = compact;
+        d["instrCaps"] = new[] { s_lat.Length, s_gc.Length };
         if (compact)
             return JsonSerializer.Serialize(d);
         GcRec[] gcs;
@@ -1295,7 +1322,7 @@ static class Instr
         d["promotedAndDeadShareOfAlloc"] = promShare.HasValue && enteredFromGen0 > 0 ? promShare.Value * dead / enteredFromGen0 : null;
 
         // request level
-        int n = Math.Min(s_n, ReqCap);
+        int n = Math.Min(s_n, s_lat.Length);
         d["recordedRequests"] = n;
         if (n > 0)
         {
