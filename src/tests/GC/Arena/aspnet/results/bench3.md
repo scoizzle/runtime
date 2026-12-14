@@ -481,11 +481,11 @@ included in the export `bench3-runs.json`, with their site counters.
 ## Summary
 
 - Stock defaults are the comparison; every statement here is per row. At fixed load the repetition spread is large (p99 at 75 % spans up to 57x between repetitions), so the fixed-load tables show p99 as median (min-max).
-- Closed loop, heavy: scopes +50 % (server) and +154 % (workstation); api +7 % / +27 %; the fixes leave both unchanged (back-off on or off within noise).
+- Closed loop, heavy: scopes +48…+58 % (server) and +154…+168 % (workstation); api +7…+8 % (server) and +27…+29 % (workstation); the fixes leave both unchanged (back-off on or off within noise).
 - Closed loop, ingest/fortunes with the back-off off: ingest +1.0/+3.8 % (server), +7.4/+17.0 % (workstation); fortunes +15.0/+7.8 % (server), +6.2/-4.0 % (workstation). With the back-off (inert) they sit at stock: ingest -3.1/-1.8 % (server), -4.6/-3.8 % (workstation); fortunes -2.0/-0.0 % (server), -4.6/-3.0 % (workstation), with stock's pause share.
 - Fixed load, p99 medians (active scopes vs stock) where scopes win: server heavy 2.3 vs 59.3 (l50) and 3.4 vs 1,347 (l75), api l75 7.9 vs 586, ingest l50 6.2 vs 26.6, fortunes 6.9 vs 40.6 (l50) and 175.8 vs 576 (l75); workstation heavy l75 2.1 vs 3.3, api l50 2.3 vs 3.0 and l75 3.8 vs 174, ingest l50 4.5 vs 4.9 and l75 7.9 vs 926.
 - Fixed load, p99 medians where scopes lose: server api l50 27.4 vs 5.6 ms and ingest l75 325 vs 155 ms; workstation heavy l50 4.9 vs 2.2 ms, fortunes l50 8.0 vs 7.2 ms and l75 1,366 vs 841 ms.
-- Heap limit (16-96 MB, stock's own peak): every configuration starts and runs with no campaign OOMs; heavy +67...+86 % (server) and +154...+177 % (workstation), api +15...+33 %; ingest/fortunes +10...+40 % with the back-off off, and at stock or slightly below (-6.7...+3.2 %) when inert.
+- Heap limit (16-96 MB, stock's own peak): every configuration starts and runs with no campaign OOMs; heavy +67...+86 % (server) and +154...+177 % (workstation), api +15...+33 %; ingest/fortunes -0.5...+39.5 % with the back-off off (server fortunes l75 is 0.5 % below stock), and -6.7...+3.2 % when inert.
 - Side comparison: stock with a hand-set fixed gen0 budget is in its own section above; none of these statements depends on it.
 - Net: the back-off makes the two small shapes inert and stock-like (removing their scope gain) and leaves heavy/api unchanged; with it off the scopes win most rows but not all fixed-load p99 rows (server api l50 and ingest l75; workstation heavy l50 and fortunes l50/l75).
 
