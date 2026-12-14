@@ -1,8 +1,11 @@
 # Zero cost when unused: stock, state A and state B
 
-The arena scope prototype must cost nothing when no scope is opened. States: **stock** (`6d574553e55`, out of the box) and the fixes product `f9417d166aa` with **A** (`DOTNET_GCArenaScopes` unset) and **B** (set, but the application never calls `ArenaScope.Open`). The plain routes only; the server runs with `ARENA_PROBE=0`, so no start-up probe opens a scope. Every A and B record was checked from its dump: `scopesOpened == 0` and `inertEnters == 0` (516 records, 144 configuration-rows; 84 rows have a fourth repetition because the three states were within 2 %). Server on cores 0-7, client on 8-11, 10 s warm-up, 20 s measured, one run per exclusive machine lock, idle guard recorded on every record. Cells are medians with (min-max). Fixed load is the frozen 50 %/75 % of stock's largest closed-loop req/s; heap limits are the campaign's `limits.json` (16-96 MB). Hardware counters are perf user-mode counts of the server over the measured window, per request.
+The arena scope prototype must cost nothing when no scope is opened. **Before** the gating change (product `f9417d166aa`, the tables in the Before section) and **after** it (`62f98e52b2d` on `t3/arena-fixes`, head `4ee97d31e29`, the After section): states are **stock** (`6d574553e55`, out of the box) and the product with **A** (`DOTNET_GCArenaScopes` unset) and **B** (set, but the application never calls `ArenaScope.Open`). The plain routes only; the server runs with `ARENA_PROBE=0`, so no start-up probe opens a scope. Every A and B record was checked from its dump: `scopesOpened == 0` and `inertEnters == 0` (516 records, 144 configuration-rows; 84 rows have a fourth repetition because the three states were within 2 %). Server on cores 0-7, client on 8-11, 10 s warm-up, 20 s measured, one run per exclusive machine lock, idle guard recorded on every record. Cells are medians with (min-max). Fixed load is the frozen 50 %/75 % of stock's largest closed-loop req/s; heap limits are the campaign's `limits.json` (16-96 MB). Hardware counters are perf user-mode counts of the server over the measured window, per request.
 
-## Closed loop
+## Before the gating change
+
+
+### Closed loop
 
 
 ### workstation GC
@@ -127,7 +130,7 @@ The arena scope prototype must cost nothing when no scope is opened. States: **s
 | fortunes, 256 | A | 181 / 174 | 127,692 | 55,369 | 3,307 |
 | fortunes, 256 | B | 181 / 174 | 128,561 | 58,971 | 3,293 |
 
-## Fixed load
+### Fixed load
 
 
 ### workstation GC
@@ -252,7 +255,7 @@ The arena scope prototype must cost nothing when no scope is opened. States: **s
 | fortunes, 52,100 req/s | A | 182 / 175 | 163,988 | 57,241 | 3,939 |
 | fortunes, 52,100 req/s | B | 182 / 176 | 165,001 | 60,454 | 3,902 |
 
-## Heap hard limit
+### Heap hard limit
 
 
 ### workstation GC
@@ -377,7 +380,7 @@ The arena scope prototype must cost nothing when no scope is opened. States: **s
 | fortunes, 256, 48 MB | A | 95 / 18 | 122,145 | 66,598 | 2,733 |
 | fortunes, 256, 48 MB | B | 94 / 20 | 125,259 | 71,375 | 2,704 |
 
-## Acceptance
+### Acceptance (before)
 
 Target: A and B within stock ±1 % req/s and ±0.5 % instr/req. Fixed load is at one offered rate in every state, so only its instructions and tail are compared.
 
@@ -506,7 +509,7 @@ Rows outside the target:
 - Heap hard limit server GC fortunes c256 A: instr/req -2.9 %
 - Heap hard limit server GC fortunes c256 B: instr/req +4.0 %
 
-## Microbenchmarks
+### Microbenchmarks (before)
 
 Five interleaved rounds per arm; medians (min-max). The store and bulk-copy benches are the fixes worker's, run against one build pair. DLL hashes: ZeroCostBench df77708d064477ad, ArenaStoreBench c1a831110dda3da5, ArenaBulkCopyBench 5669505e99f38f52.
 
@@ -534,10 +537,67 @@ Five interleaved rounds per arm; medians (min-max). The store and bulk-copy benc
 | wall | ms | 74.16 (73.12-84.15) | 72.86 (71.78-81.35) | 73.23 (71.84-76.51) |
 | instructions | instructions | 184,243,857.00 (184,227,479.00-184,299,127.00) | 184,267,483.50 (184,252,403.00-184,328,551.00) | 184,292,883.50 (184,276,022.00-184,347,601.00) |
 
-## Verdict
+### Verdict (before)
 
 - Both A and B really open no scope: all 516 records have `scopesOpened = 0` and `inertEnters = 0`.
 - **A** (product root, switch unset) is within noise of stock on the microbenches and within about ±1 % instructions on most rows; its closed-loop instructions vary -0.4...+6.3 % and its req/s -7.9...+5.2 %, but the large rows are the adaptive-gen0 mode changing between repetitions (e.g. server fortunes c64: stock has one 77,526 req/s, 53,988 instr/req repetition among 57-58 k, 66-67 k ones; A has the opposite mix). The bulk copy is the one compiled-in cost: A is +3.7 %.
 - **B** (switch on, no Open) is **not zero-cost**: instructions/request are +3.1...+11.0 % (closed loop), +2.9...+8.2 % (fixed load) and +3.6...+6.5 % (heap limit), outside ±0.5 % on 16 of 16 rows in each run type; closed-loop req/s is -8.1...+4.3 % and limited req/s -5.1...+4.1 %. The acceptance target is therefore not met for B, while A meets the instruction target except where the GC mode moved.
 - Microbenches: the store barrier is flat (3.73 ns/store in all arms); bulk copy A +3.7 %, B +5.5 %; GCHandle, Monitor, GetGeneration, thread create/join, 1/6/12-thread allocation and Task.Delay suspension are within noise; the empty console app starts in 72.9-74.2 ms with 184.24-184.29 M instructions (+0.03 % B); idle RSS after start and a full collection is 25.2-25.4 MB (+0.2 MB B).
 - So with the scopes switch off the product is zero-cost within run noise; with the switch on and no scope ever opened it costs about 3-8 % user instructions per request.
+
+## After the gating change
+
+`t3/arena-fixes` head `4ee97d31e29`; the gating landed in `62f98e52b2d`: `DOTNET_GCArenaScopes` only
+records at start-up that the feature can open, and the escape table, the `JIT_WriteBarrier` copy and
+the armed flags are published on the first successful `ArenaScope.Open` (notes (x) in
+`src/tests/GC/Arena/STRIP-NOTES.md` on that branch). Measured on the `62f98e52b2d` Release root
+(`asp-gate`): states A (`DOTNET_GCArenaScopes` unset) and B (set, no Open) against stock from the
+same session, closed loop, three interleaved repetitions per state; all 96 new records are ok with
+`scopesOpened = 0` and `inertEnters = 0` (records `runs/*-zeroafter-{off,on}-r*`, log
+`artifacts/arena/fixes/logs/bench3-zeroafter.log` on the fixes side). Fixed-load and heap-limit rows
+were not re-measured after gating; the closed loop is the run type that showed B's systematic
++4.65 % instruction cost before.
+
+| row (closed loop) | stock req/s | A req/s, vs stock | B req/s, vs stock | stock instr/request | A instr/request, vs stock | B instr/request, vs stock |
+|---|--:|--:|--:|--:|--:|--:|
+| wks-bgc-heavy-c64 | 13,396 | 13,006 (-2.9 %) | 13,649 (+1.9 %) | 1,157,690 | +1.00 % | -0.86 % |
+| wks-bgc-heavy-c256 | 13,372 | 13,503 (+1.0 %) | 13,407 (+0.3 %) | 1,165,967 | -0.35 % | +0.56 % |
+| wks-bgc-api-c64 | 13,346 | 13,279 (-0.5 %) | 13,389 (+0.3 %) | 1,789,403 | +0.14 % | +1.24 % |
+| wks-bgc-api-c256 | 13,035 | 13,066 (+0.2 %) | 12,899 (-1.0 %) | 1,801,535 | +0.57 % | +0.30 % |
+| wks-bgc-ingest-c64 | 27,806 | 28,291 (+1.7 %) | 28,443 (+2.3 %) | 536,507 | +0.47 % | +0.24 % |
+| wks-bgc-ingest-c256 | 28,865 | 29,005 (+0.5 %) | 28,961 (+0.3 %) | 546,511 | +0.46 % | +0.48 % |
+| wks-bgc-fortunes-c64 | 68,549 | 69,292 (+1.1 %) | 69,636 (+1.6 %) | 58,687 | -0.28 % | -0.00 % |
+| wks-bgc-fortunes-c256 | 73,526 | 78,400 (+6.6 %) | 78,397 (+6.6 %) | 64,209 | +0.33 % | -0.11 % |
+| svr-bgc-heavy-c64 | 22,133 | 23,357 (+5.5 %) | 21,833 (-1.4 %) | 1,023,122 | +0.04 % | -0.60 % |
+| svr-bgc-heavy-c256 | 23,055 | 23,193 (+0.6 %) | 22,835 (-1.0 %) | 1,032,053 | -0.16 % | -0.10 % |
+| svr-bgc-api-c64 | 15,244 | 15,864 (+4.1 %) | 15,876 (+4.1 %) | 1,757,764 | +0.18 % | +0.03 % |
+| svr-bgc-api-c256 | 15,713 | 15,801 (+0.6 %) | 15,634 (-0.5 %) | 1,773,152 | -0.16 % | +0.13 % |
+| svr-bgc-ingest-c64 | 31,098 | 31,406 (+1.0 %) | 31,107 (+0.0 %) | 527,685 | -0.00 % | -0.03 % |
+| svr-bgc-ingest-c256 | 33,616 | 34,611 (+3.0 %) | 35,029 (+4.2 %) | 528,836 | +0.96 % | +0.97 % |
+| svr-bgc-fortunes-c64 | 63,301 | 58,658 (-7.3 %) | 59,008 (-6.8 %) | 62,620 | +6.60 % | +6.05 % |
+| svr-bgc-fortunes-c256 | 82,018 | 83,819 (+2.2 %) | 83,208 (+1.5 %) | 55,321 | -0.10 % | +0.11 % |
+
+- **B is no longer systematically above stock.** B vs stock instructions/request: median **+0.12 %**
+  (range -0.86...+6.05; outside ±0.5 % on 6 of 16 rows; before: 16 of 16, +3.08...+11.00). A vs stock:
+  median +0.16 % (-0.35...+6.60; 4 of 16 outside; before +0.34 %). **B vs A: instructions median
+  -0.01 %** (-1.84...+1.09), **req/s median -0.08 %**.
+- Throughput: B vs stock req/s median +0.32 % (-6.78...+6.62); A vs stock +0.99 % (-7.33...+6.63). The
+  residual rows are row-level run noise and the known adaptive-gen0 mode artefact: server fortunes c64
+  is the one instruction outlier in both A and B (+6.60 / +6.05 %, with -7.3 / -6.8 % req/s) and both
+  states match each other there; the before study had the same row moving with the GC mode (stock one
+  77,526 req/s repetition against 57-58 k). Three repetitions per state against stock's 3-4.
+- Microbenches after (five interleaved rounds, medians; stock / A / B): store 3.714 / 3.711 / 3.732
+  ns/store (flat); bulk copy 165.260 / 169.780 (+2.7 %) / 169.070 (+2.3 %) ns/copy (before 166.770 /
+  172.900 (+3.7 %) / 175.940 (+5.5 %)); the residual bulk-copy 2-3 % is compiled-in codegen in the hot
+  helper, not the scan (skipped when unarmed).
+- Fixed-load and heap-limit rows were **not re-measured after gating**; their before tables above are
+  the only measurement of those run types.
+
+### Verdict (after)
+
+With the gating, A and B are within run noise of stock in closed-loop instructions per request
+(medians +0.16 % / +0.12 %; before +0.34 % / +4.65 %) and match each other (B vs A -0.01 % instructions,
+-0.08 % req/s). The systematic cost of enabling the switch without opening a scope is gone; the rows
+outside ±0.5 % are row noise and the adaptive-gen0 mode artefact (server fortunes c64). Closed loop
+only: fixed load and heap limits were not re-measured after gating.
+
