@@ -6219,17 +6219,87 @@ void gc_heap::arena_note_escape_barrier (bool installed_p, const char* uncovered
     }
 }
 
+#ifdef ARENA_SCOPES
+// Debug knob (GCArenaEscapeRing, off by default; docs/design/arena-arm64-port.md):
+// a ring of every escape-byte write, with the old value, so an oracle miss can
+// show whether a set was later cleared. Diagnostics only.
+struct arena_escape_ring_entry
+{
+    void* region;
+    uint64_t seq;
+    uint32_t tid;
+    uint8_t old_value;
+    uint8_t new_value;
+};
+static const size_t arena_escape_ring_size = 1 << 15;
+static arena_escape_ring_entry g_arena_escape_ring[arena_escape_ring_size];
+static volatile int64_t g_arena_escape_ring_seq = 0;
+static int g_arena_escape_ring_on = -1;
+
+static bool arena_escape_ring_enabled ()
+{
+    int state = g_arena_escape_ring_on;
+    if (state < 0)
+    {
+        state = GCConfig::GetGCArenaEscapeRing() ? 1 : 0;
+        g_arena_escape_ring_on = state;
+    }
+    return state != 0;
+}
+
+static void arena_escape_ring_note (heap_segment* region, uint8_t old_value, uint8_t new_value)
+{
+    if (!arena_escape_ring_enabled ())
+    {
+        return;
+    }
+    int64_t seq = Interlocked::Increment (&g_arena_escape_ring_seq);
+    arena_escape_ring_entry* e = &g_arena_escape_ring[(size_t)seq % arena_escape_ring_size];
+    e->region = get_region_start (region);
+    e->seq = (uint64_t)seq;
+    e->tid = GCToOSInterface::GetCurrentThreadIdForLogging ();
+    e->old_value = old_value;
+    e->new_value = new_value;
+}
+
+static void arena_escape_ring_dump (void* region_start)
+{
+    fprintf (stderr, "  escape-byte ring for region %p (last %zu entries with this region):\n", region_start, arena_escape_ring_size);
+    int64_t seq = VolatileLoad (&g_arena_escape_ring_seq);
+    if (seq > (int64_t)arena_escape_ring_size)
+    {
+        seq = (int64_t)arena_escape_ring_size;
+    }
+    for (int64_t i = seq; i >= 1; i--)
+    {
+        arena_escape_ring_entry* e = &g_arena_escape_ring[(size_t)i % arena_escape_ring_size];
+        if (e->seq != (uint64_t)i)
+        {
+            continue;
+        }
+        if (e->region == region_start)
+        {
+            fprintf (stderr, "    seq=%llu tid=%u %u -> %u\n", (unsigned long long)e->seq, (unsigned)e->tid,
+                (unsigned)e->old_value, (unsigned)e->new_value);
+        }
+    }
+}
+#endif // ARENA_SCOPES
+
 // Arena regions are basic regions, so one table entry covers the region.
 void gc_heap::arena_set_escape_byte (heap_segment* region, uint8_t value)
 {
     assert (arena_safe_p);
-    VolatileStore (&g_gc_arena_escape_table[(size_t)get_region_start (region) >> min_segment_size_shr], value);
+    uint8_t* slot = &g_gc_arena_escape_table[(size_t)get_region_start (region) >> min_segment_size_shr];
+    uint8_t old_value = VolatileLoad ((uint8_t*)slot);
+    VolatileStore (slot, value);
+    arena_escape_ring_note (region, old_value, value);
 }
 
 uint8_t gc_heap::arena_escape_byte (heap_segment* region)
 {
     assert (arena_safe_p);
-    return VolatileLoad (&g_gc_arena_escape_table[(size_t)get_region_start (region) >> min_segment_size_shr]);
+    return VolatileLoad ((uint8_t*)&g_gc_arena_escape_table[(size_t)get_region_start (region) >> min_segment_size_shr]);
 }
 
 // True when a store recorded an escape from one of the scope's regions.
@@ -7928,6 +7998,7 @@ bool gc_heap::arena_check_region_objects (heap_segment* region, int align_const,
                         {
                             heap_segment* dbgc = region_of ((uint8_t*)child);
                             heap_segment* dbgh = region_of ((uint8_t*)o);
+                            arena_escape_ring_dump ((void*)get_region_start (dbgc));
                             fprintf (stderr, "  child region=%p flags=0x%x gen=%d escByte=%u arenaSafe=%d | holder region=%p flags=0x%x gen=%d arenaP=%d inScopeRegions=%d\n",
                                 (void*)get_region_start (dbgc), (unsigned)dbgc->flags, (int)heap_segment_gen_num (dbgc),
                                 (unsigned)arena_escape_byte (dbgc), (int)arena_safe_p,

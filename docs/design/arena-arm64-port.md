@@ -489,33 +489,37 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
 ## 7. Open items
 
 - **Intermittent SIGSEGV in `ArenaRegex` (multi-threaded sub-test), OPEN.**
-  Discriminators run on the lead's instruction (50 runs each, `--only threads`
-  and full test, workstation non-concurrent):
-  - **A, install visibility**: a test-only knob `GCArenaInstallAtStartup`
-    (off by default; GC creates the table and installs the arena barrier at
-    startup the x64 way, via a second `InstallArenaEscapeBarrier` stomp right
-    after `stomp_write_barrier_initialize`). It did **not** go clean and was
-    **worse**: 28/50 pass, 2 fail, 20 crash (vs 35-38 pass with the first-Open
-    install), while single-threaded `--only results` was 10/10 clean with the
-    knob. So "the in-place patch is not seen by some thread/core" is not
-    supported.
-  - **B, holder history**: the MISS print now includes the holder's region,
-    flags, generation and arena bit, and the child's region. At a MISS:
-    `child region flags=0x1000 gen=2 escByte=1 arenaSafe=1` (a clean arena
-    region) and `holder region flags=0x0 gen=1 arenaP=0` — the holder is an
-    ordinary gen1 region, not a folded or promoted arena region, and no stale
-    arena flags are involved. B's suspects are ruled out.
-  Default first-Open install, 50 runs, IL: 35 pass / 1 fail / 14 crash; R2R:
-  38 pass / 3 fail / 9 crash. Earlier 50-run batches in the same state varied
-  between 38 and 44 passes, so the rate is timing-dependent, about 1 in 5.
-  Store-path audit (unchanged): every arm64 store entry point records (no
-  `JIT_ByRefWriteBarrier` in this tree; struct/byref stores use
-  `CHECKED`/`UNCHECKED_ASSIGN_REF` with disasm; `Array.Copy` and
-  `CORINFO_HELP_BULK_WRITEBARRIER` go through the hooked C++ helper; handles,
-  sync blocks, `ErectWriteBarrier`, Interlocked and thread-static stores all
-  route through the patched copy or a hooked path). Minimal probes all fold
-  with a recorded escape. Still unexplained: a heap store of a clean-arena
-  object that never reached the barrier, only under 8-thread Regex work.
+  Discriminators (50 runs each unless noted, `DOTNET_gcServer=0
+  DOTNET_gcConcurrent=0`):
+  - **A, install visibility**: test-only `GCArenaInstallAtStartup` installs at
+    startup the x64 way. Did not go clean, was worse (28 pass / 2 fail / 20
+    crash); single-threaded results 10/10 clean with the knob. Not supported.
+  - **C, Dekker ordering**: full `dmb ish` after the barrier's escape store and
+    a full fence before the closer's escape-byte read: 33 pass / 1 fail / 16
+    crash. Not it. (x64 has the same shape — a plain byte store in the barrier,
+    no EE suspension at close — so there is no arm64-only suspension fence to
+    blame.)
+  - **D/E, lost update / history**: test-only `GCArenaEscapeRing` logs every
+    escape-byte write with old/new value, thread id and sequence, and dumps the
+    entries for the referenced region at an oracle MISS. At a MISS the child
+    region (0x79f3800000) shows, over its incarnations: `0->1` (entry),
+    `3->0` and `5->0` (folds that cleared a recorded escape), then a later
+    incarnation's `0->1` with **no escape write after it** — while a gen1
+    holder still points into the region at an address from an earlier
+    incarnation. The current scope never had that store; the pointer is stale:
+    the folded object died while the gen1 holder still referenced it (the
+    holder's slot was not seen by the GC). So the oracle MISS is a symptom of
+    an earlier fold whose object was collected while referenced, not of a
+    store missed by the current scope. The byte is a dedicated one byte per
+    region (not packed with flags/cards), and clears happen only at fold / on
+    entry for a region the scope already owns.
+  Default install, 50 full-test runs, IL: 42 pass / 1 fail / 7 crash; R2R:
+  38 pass / 2 fail / 10 crash (timing-dependent; batches range 35-44 passes).
+  Store-path audit still says every arm64 entry point records; minimal probes
+  all fold. Open: why the card for the gen1 holder's slot does not keep the
+  folded object alive (card not set on the escape path, or the holder's slot
+  never scanned), and whether the eventual fix is the missing card or the
+  escape path's card for a destination that is itself later promoted.
 
 - **ReadyToRun (E3) works on this port** for a CoreLib crossgen'd with the
   build's crossgen2 (§6). Not covered: R2R framework assemblies other than
