@@ -565,6 +565,13 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
   step: lldb breakpoint at the throw helper with the failing thread, to see the
   exact object dereferenced and whether its fields are zero (ordering) or the
   region is reused. Not confirmed.
+  Poison-on-reset discriminator (GCArenaPoisonReset=2, decommits every reset
+  region and quarantines it; the SIGSEGV hook prints ARENA USE AFTER RESET with
+  the resetting thread): 40 R2R `--only threads` runs, one failure (run 25,
+  unhandled AccessViolationException in `MatchCollection.get_Count` on an
+  unscoped `PlainDigest` thread) with **no ARENA USE AFTER RESET report**, i.e.
+  the faulting address was not a quarantined/decommitted reset region. So a
+  reset region wiped under a live object is not supported as the mechanism.
 - **`ArenaCloseCheck` `site-tier` OutOfMemoryException** (seen once in 3 runs):
   `MakeChain` fails to allocate inside `TestSiteTier`, which folds ~10k 4 MB
   regions in 1.5 s while folds are charged only for used bytes (the
