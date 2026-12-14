@@ -823,6 +823,15 @@ static void sigbus_handler(int code, siginfo_t *siginfo, void *context)
 {
     if (PALIsInitialized())
     {
+        // Arena poison diagnostic (GCArenaPoisonReset): on macOS a protection
+        // fault on a decommitted (PROT_NONE) reset region is delivered as
+        // SIGBUS, not SIGSEGV, so the hook has to be asked here too.
+        bool (*arenaPoisonFault)(void*) = g_arena_poison_fault_hook;
+        if ((arenaPoisonFault != nullptr) && arenaPoisonFault(siginfo->si_addr))
+        {
+            PROCAbort(SIGBUS, siginfo, context);
+        }
+
         // TODO: First variable parameter says whether a read (0) or write (non-0) caused the
         // fault. We must disassemble the instruction at record.ExceptionAddress
         // to correctly fill in this value.

@@ -269,7 +269,13 @@ LOCAL_LABEL(WriteWatchForGCHeapEnd\@):
     bhs  LOCAL_LABEL(ArenaNone\@)
     ldr  w12, JIT_WriteBarrier_Offset_RegionShr + FIXUP_LABEL(\start)
     lsr  x17, x15, x12              // region index of the reference
-    ldrb w17, [x16, x17]            // its escape byte
+    // Acquire: if the byte reads 0 because a fold cleared it, the region-table
+    // load that follows must see the gen0 that the fold published before the
+    // clear (arena_fold stores gen 0, then a barrier, then the cleared byte).
+    // A plain ldrb lets arm64 reorder the two loads: byte 0, stale gen 2, no
+    // card (docs/design/arena-arm64-port.md, finding T1).
+    add  x16, x16, x17              // address of its escape byte
+    ldarb w17, [x16]                // its escape byte
     cbz  w17, LOCAL_LABEL(ArenaNone\@)
     // Only a store outside the reference's own region is an escape.
     eor  x16, x14, x15

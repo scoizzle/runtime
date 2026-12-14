@@ -587,6 +587,30 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
   reproduce it. Next: narrow the builder path under the lldb SIGSEGV stop
   (forcing SIGSEGV stop in lldb did not hit in 250 runs) and log pool
   rent/return identities against scopes.
+- **Consult (Opus 5.5) and T1 fix.** The strongest theory fitting the evidence:
+  after `arena_fold` publishes gen 0 in the region table and then clears the
+  escape byte, the arm64 barrier's plain `ldrb` of the escape byte can be
+  observed as 0 while the later region-table `ldrb` of the reference's
+  generation still observes the old gen 2 (a branch orders nothing on arm64);
+  the region check then exits as gen2 -> gen1 without a card. That is a lost
+  card with no missed escape and no reset, which is why the oracle and poison
+  both stay quiet (and explains x64 being fine: the fold comment itself says
+  "x64 does not reorder loads"). Fix applied in `WRITE_BARRIER_ARENA_ESCAPE_STUB`:
+  the escape-byte load is now `ldarb` (acquire), so seeing the cleared byte
+  orders the following region-table load after it and it sees gen 0. Cost is
+  on the arena path only (zero when no scope is open: stock barrier unchanged).
+  Result: R2R `--only threads` 249/250 (1 crash, in
+  `StructListBuilder<ReadOnlyMemory<char>>.Add` from `Regex.Replace` on a
+  scoped thread) and 99/100 before that, against ~2-3 failures per 100-150
+  before the fix. Not zero yet, so T1 is part of the cause (or one window of
+  it); the residual is under investigation.
+  Also from the consult: on macOS a decommitted `PROT_NONE` reset region
+  faults as SIGBUS, and the poison hook was only wired into `sigsegv_handler`
+  (`pal/src/exception/signal.cpp`), so poison mode 2 was blind (a negative
+  poison result proved nothing). Added the hook to `sigbus_handler` as well;
+  the `--violate stack` positive control still ends in an unhandled
+  AccessViolationException without the `ARENA USE AFTER RESET` line, so the
+  hook's address match for the quarantined region still needs checking.
 - **`ArenaCloseCheck` `site-tier` OutOfMemoryException** (seen once in 3 runs):
   `MakeChain` fails to allocate inside `TestSiteTier`, which folds ~10k 4 MB
   regions in 1.5 s while folds are charged only for used bytes (the
