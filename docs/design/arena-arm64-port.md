@@ -611,6 +611,48 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
   the `--violate stack` positive control still ends in an unhandled
   AccessViolationException without the `ARENA USE AFTER RESET` line, so the
   hook's address match for the quarantined region still needs checking.
+  (Resolved: on macOS CoreCLR takes hardware faults through Mach exceptions,
+  not the BSD signal handlers, so the hook is now also asked in
+  `machexception.cpp` `BuildExceptionRecord`. The `--violate stack` positive
+  control under `U X` + poison 2 now prints `ARENA USE AFTER RESET`, and 60 R2R
+  `--only threads` runs under `S` + poison 2 print none and pass.)
+- **Root cause of the R2R residual: no instruction-cache flush after the
+  arm64 barrier swap (FIXED).** `WriteBarrierManager::SwitchToArenaBarrier`
+  discarded the `SWB_ICACHE_FLUSH` flag returned by `ChangeWriteBarrierTo`,
+  and the `InstallArenaEscapeBarrier` op hands `StompWriteBarrier` no flags,
+  so the rewritten `JIT_WriteBarrier` copy was never invalidated in the
+  instruction cache. arm64 instruction caches are not coherent with data
+  writes: a core that had the stock region barrier hot kept executing stale
+  64-byte lines of it interleaved with the arena body. Evidence, from the
+  raw Mach fault (`DOTNET_ArenaFaultTrace=1`, diagnostic, off by default:
+  prints pc, registers and code words before the runtime translates the
+  fault): one fault at `ldarb w17, [x16]` with x16 = region index + 3 (no
+  instruction of the stub writes that), one at `stlrb w17, [x16]` with
+  x17 = 0x1e900 one instruction after `mov w17, #3` and x15 holding the stock
+  card stub's `card_table + (dst >> 11)` instead of the reference, i.e. one
+  thread ran parts of two bodies. A barrier fault is reported in its caller,
+  which is why the earlier stacks showed AV/NRE/illegal instruction in Regex
+  and `StructListBuilder` frames, and why the oracle and poison saw nothing.
+  "R2R only" is timing: precompiled code makes the stock barrier hot on every
+  core before the first Open; a JIT-heavy start evicts it. x64 is unaffected
+  (coherent instruction cache; its arena barrier is installed at startup).
+  Fix: `SwitchToArenaBarrier` calls `FlushWriteBarrierInstructionCache()`
+  after the in-place swap (EE still suspended; `RestartEE` is the context
+  synchronization for the resumed threads). Runs once, at the first scope
+  Open; nothing for a process that opens no scope. Results after the fix
+  (`U X S`, workstation non-concurrent, `artifacts/arena/runloop.sh`):
+  R2R `ArenaRegex --only threads` **300/300** (was 244/250); full
+  `ArenaRegex` **100/100 R2R** and **100/100 IL**; the 7 no-scope programs
+  (`ArenaRouting ArenaReuse ArenaRegex ArenaMisuse ArenaEscape
+  ArenaCloseCheck ArenaPlumbing`, no arena switches) exit 100 with output
+  byte-identical to the stock root on IL and R2R. Ruled out on the way: the upstream JIT fixes on
+  `origin/main` not in this fork (`genReportSameRegGCStore`, rangecheck
+  `MergeAssertion`): with them and a recompiled CoreLib the barrier fault
+  still reproduced (1 in ~164 runs); activation injection (only managed-code
+  PCs are redirected; the signal return restores x16/x17).
+  The `ldarb` (T1) and the acquire load in `ArenaNoteStore` stay: they are
+  the correct arm64 ordering for the fold's publish-then-clear, but the
+  measured improvement attributed to T1 was within the noise of this bug.
 - **`ArenaCloseCheck` `site-tier` OutOfMemoryException** (seen once in 3 runs):
   `MakeChain` fails to allocate inside `TestSiteTier`, which folds ~10k 4 MB
   regions in 1.5 s while folds are charged only for used bytes (the
