@@ -6175,7 +6175,7 @@ void gc_heap::arena_count (arena_counter_id id, int64_t value)
 // allocated.
 bool gc_heap::arena_initialize_escape_table()
 {
-#if defined(TARGET_AMD64) && defined(TARGET_UNIX)
+#if (defined(TARGET_AMD64) || defined(TARGET_ARM64)) && defined(TARGET_UNIX)
     if (!arena_reuse_p || !GCConfig::GetGCArenaSafeReset())
     {
         return true;
@@ -6195,7 +6195,7 @@ bool gc_heap::arena_initialize_escape_table()
     g_gc_arena_region_shr = (uint8_t)min_segment_size_shr;
     g_gc_arena_escape_table = table - lowest_index;
     arena_safe_p = true;
-#endif //TARGET_AMD64 && TARGET_UNIX
+#endif //(TARGET_AMD64 || TARGET_ARM64) && TARGET_UNIX
     return true;
 }
 

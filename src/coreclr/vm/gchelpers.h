@@ -88,13 +88,31 @@ extern void ThrowOutOfMemoryDimensionsExceeded();
 
 void ErectWriteBarrier(OBJECTREF* dst, OBJECTREF ref);
 
-#if defined(TARGET_AMD64) && defined(TARGET_UNIX) && !defined(DACCESS_COMPILE)
+#if (defined(TARGET_AMD64) || defined(TARGET_ARM64)) && defined(TARGET_UNIX) && !defined(DACCESS_COMPILE)
 // Arena scope prototype (GCArenaSafeReset, see gcpriv.h): every store of a
 // reference to an object in an arena region into a location outside that
 // region is recorded in the GC's escape table. The JIT helpers do it in the
-// JIT_WriteBarrier_Arena_Region64 flavour; the C++ store paths use
-// ArenaNoteStore (gchelpers.inl) and ArenaNoteSyncBlockEntry.
+// escape-recording barrier flavour (x64 today, see
+// FEATURE_ARENA_ESCAPE_BARRIER_JIT); the C++ store paths use ArenaNoteStore
+// (gchelpers.inl) and ArenaNoteSyncBlockEntry.
 #define FEATURE_ARENA_ESCAPE_BARRIER
+#if defined(TARGET_AMD64)
+// An assembly JIT barrier flavour that records escapes exists and can be
+// selected by WriteBarrierManager (vm/amd64/jithelpers_fastwritebarriers.S).
+// Without it, IsArenaEscapeBarrierInstalled answers false and no scope opens,
+// so every store stays on the stock barrier at zero cost. arm64 is in that
+// state until the barrier work in docs/design/arena-arm64-port.md lands.
+#define FEATURE_ARENA_ESCAPE_BARRIER_JIT
+#endif // TARGET_AMD64
+// The per-store C++ hooks (gchelpers.inl, syncblk.cpp) are compiled only
+// where a JIT barrier records escapes too: on a target with no barrier they
+// would pay a load and a branch on every bulk copy, every barriered store and
+// every sync block creation for a feature that never opens a scope. When the
+// arm64 barrier lands (docs/design/arena-arm64-port.md), this becomes
+// FEATURE_ARENA_ESCAPE_BARRIER and nothing else changes.
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
+#define FEATURE_ARENA_ESCAPE_HOOKS
+#endif
 // The escape table (skewed by g_region_shr like g_region_to_generation_table),
 // or null when the GC does not record escapes.
 extern "C" uint8_t* g_arena_escape_table;
@@ -131,7 +149,7 @@ extern "C" void ArenaEscapeTraceRecord(Object** dst, Object* ref, void* ret, uin
 // Takes the current thread's records (cooperative mode); returns how many,
 // and the number dropped since the last take.
 int ArenaEscapeTraceTake(ArenaEscapeTraceEntry* entries, int max, int* dropped);
-#endif // TARGET_AMD64 && TARGET_UNIX && !DACCESS_COMPILE
+#endif // (TARGET_AMD64 || TARGET_ARM64) && TARGET_UNIX && !DACCESS_COMPILE
 
 void PublishFrozenObject(Object*& orObject);
 

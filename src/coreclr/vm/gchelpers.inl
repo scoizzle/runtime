@@ -29,7 +29,7 @@
     #endif
 #endif
 
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_HOOKS
 // Records an escape when ref is in an arena region and dst is not in that
 // region (escapeValue is the GC_ARENA_ESC_* value naming the path). Returns
 // true for such a store, whose slot then needs a card whatever generation the
@@ -66,7 +66,7 @@ FORCEINLINE bool ArenaNoteStore(void* dst, Object* ref, uint8_t escapeValue, uin
     }
     return true;
 }
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_HOOKS
 
 FORCEINLINE void InlinedSetCardsAfterBulkCopyHelper(Object **start, size_t len)
 {
@@ -139,7 +139,7 @@ FORCEINLINE void InlinedSetCardsAfterBulkCopyHelper(Object **start, size_t len)
     while (bundleByteCount != 0);
 #endif
 
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_HOOKS
     // Every slot's card is set above, so only escapes are left to record. The
     // range may hold the non-reference fields of value types; reading one as a
     // reference can only record a spurious escape (a fold instead of a reset).
@@ -150,7 +150,7 @@ FORCEINLINE void InlinedSetCardsAfterBulkCopyHelper(Object **start, size_t len)
             ArenaNoteStore(&start[i], VolatileLoadWithoutBarrier(&start[i]), GC_ARENA_ESC_STORE, ARENA_TRACE_PATH_BULK);
         }
     }
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_HOOKS
 }
 
 #endif // !_GCHELPERS_INL_

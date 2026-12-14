@@ -1469,13 +1469,13 @@ void ErectWriteBarrier(OBJECTREF *dst, OBJECTREF ref)
     }
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_HOOKS
     // Before the ephemeral check, which may cover arena regions and must not
     // skip recording the escape.
     bool arenaEscape = ArenaNoteStore(dst, OBJECTREFToObject(ref), GC_ARENA_ESC_STORE, ARENA_TRACE_PATH_ERECT);
 #else
     const bool arenaEscape = false;
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_HOOKS
     if (arenaEscape ||
         ((BYTE*) OBJECTREFToObject(ref) >= g_ephemeral_low && (BYTE*) OBJECTREFToObject(ref) < g_ephemeral_high))
     {

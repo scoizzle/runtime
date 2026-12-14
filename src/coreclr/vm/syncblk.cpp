@@ -739,10 +739,10 @@ DWORD SyncBlockCache::NewSyncBlockSlot(Object *obj)
     SyncTableEntry::GetSyncTableEntry() [indexNewEntry].m_SyncBlock = NULL;
     SyncTableEntry::GetSyncTableEntry() [indexNewEntry].m_Object = obj;
 
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_HOOKS
     // The sync table refers to obj from now on: an escape if it is in an arena scope.
     ArenaNoteSyncBlockEntry(obj);
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_HOOKS
 
     _ASSERTE(indexNewEntry != 0);
 

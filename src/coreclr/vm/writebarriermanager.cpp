@@ -39,10 +39,10 @@ EXTERN_C void JIT_WriteBarrier_Byte_Region64(Object **dst, Object *ref);
 EXTERN_C void JIT_WriteBarrier_Byte_Region64_End();
 EXTERN_C void JIT_WriteBarrier_Bit_Region64(Object **dst, Object *ref);
 EXTERN_C void JIT_WriteBarrier_Bit_Region64_End();
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
 EXTERN_C void JIT_WriteBarrier_Arena_Region64(Object **dst, Object *ref);
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_End();
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 EXTERN_C void JIT_WriteBarrier_WriteWatch_PreGrow64(Object **dst, Object *ref);
 EXTERN_C void JIT_WriteBarrier_WriteWatch_PreGrow64_End();
@@ -101,7 +101,7 @@ EXTERN_C void JIT_WriteBarrier_Bit_Region64_Patch_Label_CardTable();
 EXTERN_C void JIT_WriteBarrier_Bit_Region64_Patch_Label_CardBundleTable();
 #endif
 
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_HeapLow();
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_HeapHigh();
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionShrSrc();
@@ -116,7 +116,7 @@ EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_CardBundleTable();
 #endif
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_RegionShrSame();
 EXTERN_C void JIT_WriteBarrier_Arena_Region64_Patch_Label_EscapeTrace();
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
 
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 EXTERN_C void JIT_WriteBarrier_WriteWatch_PreGrow64_Patch_Label_WriteWatchTable();
@@ -215,10 +215,10 @@ PCODE WriteBarrierManager::GetCurrentWriteBarrierCode()
             return GetEEFuncEntryPoint(JIT_WriteBarrier_Byte_Region64);
         case WRITE_BARRIER_BIT_REGIONS64:
             return GetEEFuncEntryPoint(JIT_WriteBarrier_Bit_Region64);
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
         case WRITE_BARRIER_ARENA_REGIONS64:
             return GetEEFuncEntryPoint(JIT_WriteBarrier_Arena_Region64);
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
         case WRITE_BARRIER_WRITE_WATCH_PREGROW64:
             return GetEEFuncEntryPoint(JIT_WriteBarrier_WriteWatch_PreGrow64);
@@ -259,10 +259,10 @@ size_t WriteBarrierManager::GetSpecificWriteBarrierSize(WriteBarrierType writeBa
             return MARKED_FUNCTION_SIZE(JIT_WriteBarrier_Byte_Region64);
         case WRITE_BARRIER_BIT_REGIONS64:
             return MARKED_FUNCTION_SIZE(JIT_WriteBarrier_Bit_Region64);
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
         case WRITE_BARRIER_ARENA_REGIONS64:
             return MARKED_FUNCTION_SIZE(JIT_WriteBarrier_Arena_Region64);
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
         case WRITE_BARRIER_WRITE_WATCH_PREGROW64:
             return MARKED_FUNCTION_SIZE(JIT_WriteBarrier_WriteWatch_PreGrow64);
@@ -347,9 +347,9 @@ void WriteBarrierManager::Initialize()
 #endif // FEATURE_SVR_GC
     _ASSERTE_ALL_BUILDS(cbWriteBarrierBuffer >= GetSpecificWriteBarrierSize(WRITE_BARRIER_BYTE_REGIONS64));
     _ASSERTE_ALL_BUILDS(cbWriteBarrierBuffer >= GetSpecificWriteBarrierSize(WRITE_BARRIER_BIT_REGIONS64));
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
     _ASSERTE_ALL_BUILDS(cbWriteBarrierBuffer >= GetSpecificWriteBarrierSize(WRITE_BARRIER_ARENA_REGIONS64));
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
     _ASSERTE_ALL_BUILDS(cbWriteBarrierBuffer >= GetSpecificWriteBarrierSize(WRITE_BARRIER_WRITE_WATCH_PREGROW64));
     _ASSERTE_ALL_BUILDS(cbWriteBarrierBuffer >= GetSpecificWriteBarrierSize(WRITE_BARRIER_WRITE_WATCH_POSTGROW64));
@@ -429,14 +429,14 @@ bool WriteBarrierManager::NeedDifferentWriteBarrier(bool bReqUpperBoundsCheck, b
             if (g_region_shr != 0)
             {
                 writeBarrierType = bUseBitwiseWriteBarrier ? WRITE_BARRIER_BIT_REGIONS64: WRITE_BARRIER_BYTE_REGIONS64;
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
                 // The GC records arena escapes (GCArenaSafeReset): the arena
                 // flavour, a bitwise region barrier that also records them.
                 if (g_arena_escape_table != nullptr)
                 {
                     writeBarrierType = WRITE_BARRIER_ARENA_REGIONS64;
                 }
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
             }
             else
             {
@@ -465,7 +465,7 @@ bool WriteBarrierManager::NeedDifferentWriteBarrier(bool bReqUpperBoundsCheck, b
 
         case WRITE_BARRIER_BYTE_REGIONS64:
         case WRITE_BARRIER_BIT_REGIONS64:
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
             // A region barrier is installed by the first ephemeral stomp,
             // while the GC creates its initial regions and before the
             // Initialize op hands over the escape table; switch then.
@@ -473,13 +473,13 @@ bool WriteBarrierManager::NeedDifferentWriteBarrier(bool bReqUpperBoundsCheck, b
             {
                 writeBarrierType = WRITE_BARRIER_ARENA_REGIONS64;
             }
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
             break;
 
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
         case WRITE_BARRIER_ARENA_REGIONS64:
             break;
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
 
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
         case WRITE_BARRIER_WRITE_WATCH_PREGROW64:
@@ -534,9 +534,9 @@ int WriteBarrierManager::UpdateEphemeralBounds(bool isRuntimeSuspended)
         case WRITE_BARRIER_POSTGROW64:
         case WRITE_BARRIER_BYTE_REGIONS64:
         case WRITE_BARRIER_BIT_REGIONS64:
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
         case WRITE_BARRIER_ARENA_REGIONS64:
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
         case WRITE_BARRIER_WRITE_WATCH_POSTGROW64:
         case WRITE_BARRIER_WRITE_WATCH_BYTE_REGIONS64:
@@ -637,7 +637,7 @@ int WriteBarrierManager::UpdateWriteWatchAndCardTableLocations(bool isRuntimeSus
             stompWBCompleteActions |= updateVariable<UINT8>(m_pRegionShrSrc, (size_t)g_region_shr);
             break;
 
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
         case WRITE_BARRIER_ARENA_REGIONS64:
             stompWBCompleteActions |= updateVariable<UINT64>(m_pRegionToGenTableImmediate, (size_t)g_region_to_generation_table);
             stompWBCompleteActions |= updateVariable<UINT8>(m_pRegionShrDest, (size_t)g_region_shr);
@@ -652,7 +652,7 @@ int WriteBarrierManager::UpdateWriteWatchAndCardTableLocations(bool isRuntimeSus
             stompWBCompleteActions |= updateVariable<UINT64>(m_pArenaHeapLowImmediate, (size_t)g_lowest_address);
             stompWBCompleteActions |= updateVariable<UINT64>(m_pArenaHeapHighImmediate, (size_t)g_highest_address);
             break;
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
 
         default:
             break;
@@ -864,7 +864,7 @@ void WriteBarrierManager::Validate()
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(pCardBundleTableImmediate) & 0x7) == 0);
 #endif
 
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_HeapLow, 2)) & 0x7) == 0);
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_HeapHigh, 2)) & 0x7) == 0);
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_EscapeTable, 2)) & 0x7) == 0);
@@ -876,7 +876,7 @@ void WriteBarrierManager::Validate()
 #ifdef FEATURE_MANUALLY_MANAGED_CARD_BUNDLES
     _ASSERTE_ALL_BUILDS((reinterpret_cast<UINT64>(CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_CardBundleTable, 2)) & 0x7) == 0);
 #endif
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
 
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
     PBYTE pWriteWatchTableImmediate;
@@ -1054,7 +1054,7 @@ void WriteBarrierManager::UpdatePatchLocations(WriteBarrierType newWriteBarrier)
 #endif
             break;
 
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
         case WRITE_BARRIER_ARENA_REGIONS64:
             m_pArenaHeapLowImmediate     = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_HeapLow, 2);
             m_pArenaHeapHighImmediate    = CALC_PATCH_LOCATION(JIT_WriteBarrier_Arena_Region64, Patch_Label_HeapHigh, 2);
@@ -1086,7 +1086,7 @@ void WriteBarrierManager::UpdatePatchLocations(WriteBarrierType newWriteBarrier)
             _ASSERTE_ALL_BUILDS(0xf0f0f0f0f0f0f0f0 == *(UINT64*)m_pCardBundleTableImmediate);
 #endif
             break;
-#endif // FEATURE_ARENA_ESCAPE_BARRIER
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
 
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
         case WRITE_BARRIER_WRITE_WATCH_PREGROW64:
@@ -1237,6 +1237,7 @@ bool IsArenaEscapeBarrierInstalled(const char** uncovered)
 {
     WRAPPER_NO_CONTRACT;
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
     if (!IsWriteBarrierCopyEnabled())
     {
         *uncovered = "RhpAssignRef/RhpCheckedAssignRef (DOTNET_UseGCWriteBarrierCopy=0)";
@@ -1254,6 +1255,13 @@ bool IsArenaEscapeBarrierInstalled(const char** uncovered)
     }
     *uncovered = nullptr;
     return true;
+#else // FEATURE_ARENA_ESCAPE_BARRIER_JIT
+    // This target has no escape-recording barrier flavour, so no JIT store
+    // records an escape: safe reset folds and no scope opens. See
+    // docs/design/arena-arm64-port.md.
+    *uncovered = "JIT_WriteBarrier (this target has no escape-recording write-barrier flavour)";
+    return false;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER_JIT
 }
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
 
