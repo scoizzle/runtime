@@ -3686,10 +3686,16 @@ gc_heap::init_gc_heap (int h_number)
     if (heap_number == 0)
     {
 #ifdef ARENA_SCOPES
-        // Before the write barrier is initialized: the EE picks the barrier
-        // flavour from whether there is an escape table.
+#if defined(TARGET_AMD64) && defined(TARGET_UNIX)
+        // x64 installs the escape table and the escape-recording barrier here,
+        // at startup, before the write barrier is initialized: the EE picks the
+        // barrier flavour from whether there is an escape table. That install is
+        // not zero-cost when the feature is unused, which is why arm64 does not
+        // copy it: the table and the barrier are swapped in at the first scope
+        // Open instead (docs/design/arena-arm64-port.md).
         if (!arena_initialize_escape_table())
             return 0;
+#endif // TARGET_AMD64 && TARGET_UNIX
 #endif //ARENA_SCOPES
         stomp_write_barrier_initialize(
 #if defined(USE_REGIONS)

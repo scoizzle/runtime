@@ -6168,13 +6168,16 @@ void gc_heap::arena_count (arena_counter_id id, int64_t value)
     Interlocked::ExchangeAdd64 (&arena_counters[id], value);
 }
 
-// Safe reset (GCArenaSafeReset, see arena_state in gcpriv.h). Called once at
-// GC initialization, before the write barrier is initialized: the EE installs
-// the escape-recording barrier when the table exists. 64-bit Unix (x64 and
-// arm64); elsewhere the switch does nothing. On a target whose write barrier
-// does not record escapes the table is created and the EE answers "not
-// installed", so no scope opens. Returns false only when the table cannot be
-// allocated.
+// Safe reset (GCArenaSafeReset, see arena_state in gcpriv.h). On x64 it is
+// called once at GC initialization, before the write barrier is initialized:
+// the EE installs the escape-recording barrier when the table exists. arm64
+// must not install the barrier at startup (docs/design/arena-arm64-port.md);
+// there this function is the table half of the swap that the first scope Open
+// performs with the runtime paused, after which the EE installs the barrier and
+// only then gets a region. 64-bit Unix (x64 and arm64); elsewhere the switch
+// does nothing. On a target whose write barrier does not record escapes the
+// table is created and the EE answers "not installed", so no scope opens.
+// Returns false only when the table cannot be allocated.
 bool gc_heap::arena_initialize_escape_table()
 {
 #if (defined(TARGET_AMD64) || defined(TARGET_ARM64)) && defined(TARGET_UNIX)
@@ -6333,6 +6336,23 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
     return Interlocked::ExchangeAdd64 (&arena_counters[id], (int64_t)0);
 }
 
+// One line, once, on a target where the escape-recording barrier is not
+// installed: the first attempted Open says why no scope opens, and a process
+// that never opens one stays silent. On x64 the startup path prints its own
+// (arena_note_escape_barrier), and only when there is a table, so this is
+// silent there. arm64 creates nothing until the on-demand install lands
+// (docs/design/arena-arm64-port.md).
+static void arena_report_no_barrier (const char* why)
+{
+    static bool reported = false;
+    if (!reported)
+    {
+        reported = true;
+        fprintf (stderr, "ARENA SAFE RESET OFF: %s; no scope opens\n", why);
+        fflush (stderr);
+    }
+}
+
 // Called on the owning thread in cooperative mode. size_hint is the number of
 // bytes the caller expects the scope to allocate (0 = no hint).
 bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
@@ -6341,16 +6361,29 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
     // (arena_note_escape_barrier), no scope opens: its fold could publish an
     // arena object stored into an older holder without a card (for example
     // with DOTNET_UseGCWriteBarrierCopy=0, before the first GC).
-    if ((acontext == nullptr) || !arena_enabled_p ||
-        (arena_safe_reset_p && !arena_safe_reset_covered_p)
+    bool uncovered = arena_safe_reset_p && !arena_safe_reset_covered_p;
+    if ((acontext == nullptr) || !arena_enabled_p || uncovered
 #ifdef BACKGROUND_GC
         || gc_can_use_concurrent
 #endif //BACKGROUND_GC
         )
     {
+        if (uncovered && (g_gc_arena_escape_table == nullptr))
+        {
+            arena_report_no_barrier ("no escape-recording write barrier is installed on this target");
+        }
         arena_count (arena_cnt_inert_enters, 1);
         return false;
     }
+
+    // Order requirement of the on-demand install (docs/design/arena-arm64-port.md):
+    // the escape table exists and the escape-recording barrier is installed and
+    // has finished before a scope gets any memory. A target that swaps the
+    // barrier in at the first Open must have completed the swap by this line;
+    // a target that cannot record escapes never gets here, because the test
+    // above declined. Trivial while no target swaps, the check that stays
+    // honest when arm64 does.
+    _ASSERTE(!arena_safe_reset_p || (arena_safe_p && arena_safe_reset_covered_p));
 
     arena_state* arena = (arena_state*)acontext->gc_reserved_1;
     if (arena == nullptr)
