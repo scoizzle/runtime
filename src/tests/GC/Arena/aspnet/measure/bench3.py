@@ -649,6 +649,9 @@ class Row:
         self.rss = med([r["server"]["peakRssBytes"] / 2**20 for r in g])
         self.com = med([r["server"]["peakCommittedBytes"] / 2**20 for r in g])
         self.p50, self.p99, self.p999, self.pmax = (med([r["client"][k] / 1000 for r in g]) for k in ("latP50Us", "latP99Us", "latP999Us", "latMaxUs"))
+        p99s = [r["client"]["latP99Us"] / 1000 for r in g]
+        self.p99_lo = min(p99s) if p99s else None
+        self.p99_hi = max(p99s) if p99s else None
         self.lag99 = med([r["client"].get("sendLagP99Us", float("nan")) / 1000 for r in g])
         self.sched99 = med([r["client"].get("schedLagP99Us", float("nan")) / 1000 for r in g])
         self.gcs = med([r["server"]["gen0Count"] + r["server"]["gen1Count"] + r["server"]["gen2Count"] for r in g])
@@ -736,15 +739,15 @@ def table(products):
 
     def latency(fl, lines_of, title):
         P(f"\n### {title}\n")
-        P("| shape, request rate | configuration | latency p50 / p99 / p99.9 / max | pause share; peak RSS / peak committed |")
+        P("| shape, request rate | configuration | latency p50 / p99 median (min-max) / p99.9 / max | pause share; peak RSS / peak committed |")
         P("|---|---|--:|--:|")
         for shape in SHAPES:
             for load in ("l50", "l75"):
                 rate = (rates.get(f"{fl}:{shape}") or {}).get(load)
                 for label, r, prod, mb in lines_of(fl, shape, load):
                     if r and r.n:
-                        P(f"| {shape}, {fnum(rate)} req/s | {label} | {fnum(r.p50)} / {fnum(r.p99)} / {fnum(r.p999)} / {fnum(r.pmax)} ms | "
-                          f"{fnum(r.pause)} %; {fnum(r.rss)} MB / {fnum(r.com)} MB |")
+                        P(f"| {shape}, {fnum(rate)} req/s | {label} | {fnum(r.p50)} / {fnum(r.p99)} ({fnum(r.p99_lo)}-{fnum(r.p99_hi)}) / "
+                          f"{fnum(r.p999)} / {fnum(r.pmax)} ms | {fnum(r.pause)} %; {fnum(r.rss)} MB / {fnum(r.com)} MB |")
 
     def limited(fl, gc, suffix, what, lines_of):
         if not any(k[0] == fl and k[3].endswith(suffix) for k in rows):

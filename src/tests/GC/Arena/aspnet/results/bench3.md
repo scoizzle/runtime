@@ -91,40 +91,40 @@ stock's largest closed-loop req/s, open loop with latency measured from the due 
 
 ### Fixed load at 50 % and 75 % of out-of-the-box stock's largest req/s, workstation GC: latency from the scheduled send time
 
-| shape, request rate | configuration | latency p50 / p99 / p99.9 / max | pause share; peak RSS / peak committed |
+| shape, request rate | configuration | latency p50 / p99 median (min-max) / p99.9 / max | pause share; peak RSS / peak committed |
 |---|---|--:|--:|
-| heavy, 6,990 req/s | out of the box | 0.63 / 2.24 / 4.33 / 9.82 ms | 16.8 %; 180 MB / 168 MB |
-| heavy, 6,990 req/s | scopes, `57612b33a23` (before the fixes) | 0.55 / 1.57 / 2.83 / 6.19 ms | 0.25 %; 183 MB / 166 MB |
-| heavy, 6,990 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.55 / 1.56 / 2.80 / 7.19 ms | 0.29 %; 172 MB / 161 MB |
-| heavy, 6,990 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.55 / 4.93 / 47.8 / 69.0 ms | 0.29 %; 178 MB / 161 MB |
-| heavy, 10,485 req/s | out of the box | 0.96 / 3.33 / 6.99 / 21.8 ms | 28.1 %; 185 MB / 167 MB |
-| heavy, 10,485 req/s | scopes, `57612b33a23` (before the fixes) | 0.54 / 2.13 / 4.07 / 8.76 ms | 0.49 %; 177 MB / 163 MB |
-| heavy, 10,485 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.55 / 2.19 / 3.82 / 7.45 ms | 0.45 %; 181 MB / 161 MB |
-| heavy, 10,485 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.55 / 2.14 / 4.53 / 9.98 ms | 0.48 %; 175 MB / 161 MB |
-| api, 6,863 req/s | out of the box | 0.81 / 3.02 / 4.99 / 10.6 ms | 9.26 %; 194 MB / 200 MB |
-| api, 6,863 req/s | scopes, `57612b33a23` (before the fixes) | 0.76 / 2.14 / 3.58 / 7.89 ms | 0.52 %; 195 MB / 201 MB |
-| api, 6,863 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.78 / 5.53 / 23.7 / 37.2 ms | 0.54 %; 201 MB / 200 MB |
-| api, 6,863 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.77 / 2.33 / 4.41 / 7.35 ms | 0.54 %; 196 MB / 204 MB |
-| api, 10,294 req/s | out of the box | 1.29 / 174 / 217 / 238 ms | 15.9 %; 195 MB / 202 MB |
-| api, 10,294 req/s | scopes, `57612b33a23` (before the fixes) | 0.90 / 3.55 / 6.01 / 12.0 ms | 0.92 %; 196 MB / 201 MB |
-| api, 10,294 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.93 / 3.97 / 7.29 / 13.5 ms | 0.89 %; 198 MB / 201 MB |
-| api, 10,294 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.92 / 3.79 / 7.50 / 16.9 ms | 0.89 %; 197 MB / 203 MB |
-| ingest, 15,001 req/s | out of the box | 0.72 / 4.86 / 8.07 / 13.4 ms | 10.4 %; 174 MB / 165 MB |
-| ingest, 15,001 req/s | scopes, `57612b33a23` (before the fixes) | 0.61 / 4.46 / 7.33 / 12.3 ms | 0.91 %; 194 MB / 168 MB |
-| ingest, 15,001 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.72 / 4.43 / 6.97 / 13.3 ms | 9.51 %; 179 MB / 169 MB |
-| ingest, 15,001 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.62 / 4.54 / 7.94 / 11.9 ms | 0.85 %; 195 MB / 167 MB |
-| ingest, 22,502 req/s | out of the box | 2.38 / 926 / 964 / 980 ms | 20.5 %; 175 MB / 165 MB |
-| ingest, 22,502 req/s | scopes, `57612b33a23` (before the fixes) | 0.96 / 7.72 / 12.7 / 21.0 ms | 1.58 %; 191 MB / 167 MB |
-| ingest, 22,502 req/s | scopes, `c2a2b8e3693` (with the fixes) | 2.25 / 1,023 / 1,065 / 1,082 ms | 20.4 %; 182 MB / 171 MB |
-| ingest, 22,502 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.98 / 7.92 / 13.5 / 21.8 ms | 1.61 %; 193 MB / 167 MB |
-| fortunes, 38,740 req/s | out of the box | 1.12 / 7.20 / 9.93 / 19.4 ms | 13.6 %; 164 MB / 157 MB |
-| fortunes, 38,740 req/s | scopes, `57612b33a23` (before the fixes) | 0.73 / 7.89 / 11.8 / 24.4 ms | 1.87 %; 196 MB / 175 MB |
-| fortunes, 38,740 req/s | scopes, `c2a2b8e3693` (with the fixes) | 1.08 / 6.93 / 10.6 / 23.3 ms | 13.4 %; 167 MB / 162 MB |
-| fortunes, 38,740 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.77 / 8.00 / 13.0 / 42.0 ms | 1.93 %; 201 MB / 179 MB |
-| fortunes, 58,110 req/s | out of the box | 6.60 / 841 / 874 / 879 ms | 26.6 %; 164 MB / 159 MB |
-| fortunes, 58,110 req/s | scopes, `57612b33a23` (before the fixes) | 320 / 1,051 / 1,054 / 1,060 ms | 3.53 %; 204 MB / 179 MB |
-| fortunes, 58,110 req/s | scopes, `c2a2b8e3693` (with the fixes) | 4.75 / 578 / 604 / 614 ms | 25.8 %; 171 MB / 165 MB |
-| fortunes, 58,110 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 946 / 1,366 / 1,376 / 1,388 ms | 3.28 %; 200 MB / 172 MB |
+| heavy, 6,990 req/s | out of the box | 0.63 / 2.24 (2.07-2.59) / 4.33 / 9.82 ms | 16.8 %; 180 MB / 168 MB |
+| heavy, 6,990 req/s | scopes, `57612b33a23` (before the fixes) | 0.55 / 1.57 (1.56-1.58) / 2.83 / 6.19 ms | 0.25 %; 183 MB / 166 MB |
+| heavy, 6,990 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.55 / 1.56 (1.53-51.0) / 2.80 / 7.19 ms | 0.29 %; 172 MB / 161 MB |
+| heavy, 6,990 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.55 / 4.93 (1.54-11.4) / 47.8 / 69.0 ms | 0.29 %; 178 MB / 161 MB |
+| heavy, 10,485 req/s | out of the box | 0.96 / 3.33 (3.29-207) / 6.99 / 21.8 ms | 28.1 %; 185 MB / 167 MB |
+| heavy, 10,485 req/s | scopes, `57612b33a23` (before the fixes) | 0.54 / 2.13 (1.99-2.14) / 4.07 / 8.76 ms | 0.49 %; 177 MB / 163 MB |
+| heavy, 10,485 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.55 / 2.19 (2.00-8.34) / 3.82 / 7.45 ms | 0.45 %; 181 MB / 161 MB |
+| heavy, 10,485 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.55 / 2.14 (2.14-9.31) / 4.53 / 9.98 ms | 0.48 %; 175 MB / 161 MB |
+| api, 6,863 req/s | out of the box | 0.81 / 3.02 (2.77-4.45) / 4.99 / 10.6 ms | 9.26 %; 194 MB / 200 MB |
+| api, 6,863 req/s | scopes, `57612b33a23` (before the fixes) | 0.76 / 2.14 (2.05-2.25) / 3.58 / 7.89 ms | 0.52 %; 195 MB / 201 MB |
+| api, 6,863 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.78 / 5.53 (2.14-11.9) / 23.7 / 37.2 ms | 0.54 %; 201 MB / 200 MB |
+| api, 6,863 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.77 / 2.33 (2.05-102) / 4.41 / 7.35 ms | 0.54 %; 196 MB / 204 MB |
+| api, 10,294 req/s | out of the box | 1.29 / 174 (157-683) / 217 / 238 ms | 15.9 %; 195 MB / 202 MB |
+| api, 10,294 req/s | scopes, `57612b33a23` (before the fixes) | 0.90 / 3.55 (3.52-3.55) / 6.01 / 12.0 ms | 0.92 %; 196 MB / 201 MB |
+| api, 10,294 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.93 / 3.97 (3.59-23.4) / 7.29 / 13.5 ms | 0.89 %; 198 MB / 201 MB |
+| api, 10,294 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.92 / 3.79 (3.49-3.93) / 7.50 / 16.9 ms | 0.89 %; 197 MB / 203 MB |
+| ingest, 15,001 req/s | out of the box | 0.72 / 4.86 (4.07-4.88) / 8.07 / 13.4 ms | 10.4 %; 174 MB / 165 MB |
+| ingest, 15,001 req/s | scopes, `57612b33a23` (before the fixes) | 0.61 / 4.46 (4.29-4.49) / 7.33 / 12.3 ms | 0.91 %; 194 MB / 168 MB |
+| ingest, 15,001 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.72 / 4.43 (4.38-6.61) / 6.97 / 13.3 ms | 9.51 %; 179 MB / 169 MB |
+| ingest, 15,001 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.62 / 4.54 (4.50-4.59) / 7.94 / 11.9 ms | 0.85 %; 195 MB / 167 MB |
+| ingest, 22,502 req/s | out of the box | 2.38 / 926 (362-1,402) / 964 / 980 ms | 20.5 %; 175 MB / 165 MB |
+| ingest, 22,502 req/s | scopes, `57612b33a23` (before the fixes) | 0.96 / 7.72 (6.85-9.53) / 12.7 / 21.0 ms | 1.58 %; 191 MB / 167 MB |
+| ingest, 22,502 req/s | scopes, `c2a2b8e3693` (with the fixes) | 2.25 / 1,023 (619-1,297) / 1,065 / 1,082 ms | 20.4 %; 182 MB / 171 MB |
+| ingest, 22,502 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.98 / 7.92 (7.86-24.2) / 13.5 / 21.8 ms | 1.61 %; 193 MB / 167 MB |
+| fortunes, 38,740 req/s | out of the box | 1.12 / 7.20 (6.73-43.6) / 9.93 / 19.4 ms | 13.6 %; 164 MB / 157 MB |
+| fortunes, 38,740 req/s | scopes, `57612b33a23` (before the fixes) | 0.73 / 7.89 (7.13-8.06) / 11.8 / 24.4 ms | 1.87 %; 196 MB / 175 MB |
+| fortunes, 38,740 req/s | scopes, `c2a2b8e3693` (with the fixes) | 1.08 / 6.93 (6.90-7.85) / 10.6 / 23.3 ms | 13.4 %; 167 MB / 162 MB |
+| fortunes, 38,740 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.77 / 8.00 (7.46-10.7) / 13.0 / 42.0 ms | 1.93 %; 201 MB / 179 MB |
+| fortunes, 58,110 req/s | out of the box | 6.60 / 841 (686-1,011) / 874 / 879 ms | 26.6 %; 164 MB / 159 MB |
+| fortunes, 58,110 req/s | scopes, `57612b33a23` (before the fixes) | 320 / 1,051 (814-1,228) / 1,054 / 1,060 ms | 3.53 %; 204 MB / 179 MB |
+| fortunes, 58,110 req/s | scopes, `c2a2b8e3693` (with the fixes) | 4.75 / 578 (557-840) / 604 / 614 ms | 25.8 %; 171 MB / 165 MB |
+| fortunes, 58,110 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 946 / 1,366 (1,351-1,576) / 1,376 / 1,388 ms | 3.28 %; 200 MB / 172 MB |
 
 ### Heap hard limit = out-of-the-box stock's peak committed under the final harness, rounded up to 16 MB, workstation GC: closed loop
 
@@ -241,40 +241,40 @@ stock's largest closed-loop req/s, open loop with latency measured from the due 
 
 ### Fixed load at 50 % and 75 % of out-of-the-box stock's largest req/s, server GC: latency from the scheduled send time
 
-| shape, request rate | configuration | latency p50 / p99 / p99.9 / max | pause share; peak RSS / peak committed |
+| shape, request rate | configuration | latency p50 / p99 median (min-max) / p99.9 / max | pause share; peak RSS / peak committed |
 |---|---|--:|--:|
-| heavy, 11,997 req/s | out of the box | 0.67 / 59.3 / 118 / 140 ms | 14.0 %; 230 MB / 215 MB |
-| heavy, 11,997 req/s | scopes, `57612b33a23` (before the fixes) | 0.56 / 2.25 / 6.20 / 14.4 ms | 0.27 %; 212 MB / 183 MB |
-| heavy, 11,997 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.57 / 2.40 / 6.94 / 11.1 ms | 0.27 %; 211 MB / 182 MB |
-| heavy, 11,997 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.56 / 2.34 / 4.54 / 13.0 ms | 0.20 %; 212 MB / 184 MB |
-| heavy, 17,996 req/s | out of the box | 43.0 / 1,347 / 1,382 / 1,396 ms | 23.5 %; 240 MB / 224 MB |
-| heavy, 17,996 req/s | scopes, `57612b33a23` (before the fixes) | 0.68 / 3.46 / 7.21 / 21.2 ms | 0.29 %; 212 MB / 186 MB |
-| heavy, 17,996 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.70 / 3.49 / 7.67 / 16.0 ms | 0.36 %; 226 MB / 183 MB |
-| heavy, 17,996 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.70 / 3.43 / 6.98 / 14.4 ms | 0.33 %; 219 MB / 184 MB |
-| api, 8,246 req/s | out of the box | 0.83 / 5.60 / 17.6 / 31.8 ms | 5.27 %; 214 MB / 218 MB |
-| api, 8,246 req/s | scopes, `57612b33a23` (before the fixes) | 0.80 / 3.08 / 8.44 / 14.4 ms | 0.55 %; 231 MB / 207 MB |
-| api, 8,246 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.81 / 3.01 / 8.80 / 14.4 ms | 0.55 %; 227 MB / 209 MB |
-| api, 8,246 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.82 / 27.4 / 61.1 / 87.3 ms | 0.51 %; 236 MB / 209 MB |
-| api, 12,370 req/s | out of the box | 1.88 / 586 / 633 / 651 ms | 10.4 %; 215 MB / 217 MB |
-| api, 12,370 req/s | scopes, `57612b33a23` (before the fixes) | 1.17 / 6.87 / 13.3 / 27.5 ms | 0.82 %; 249 MB / 225 MB |
-| api, 12,370 req/s | scopes, `c2a2b8e3693` (with the fixes) | 1.21 / 7.53 / 24.4 / 47.2 ms | 0.80 %; 246 MB / 242 MB |
-| api, 12,370 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 1.22 / 7.89 / 15.8 / 26.9 ms | 0.83 %; 239 MB / 223 MB |
-| ingest, 16,927 req/s | out of the box | 0.70 / 26.6 / 78.8 / 94.7 ms | 5.00 %; 191 MB / 180 MB |
-| ingest, 16,927 req/s | scopes, `57612b33a23` (before the fixes) | 0.66 / 5.59 / 9.68 / 16.6 ms | 0.81 %; 213 MB / 183 MB |
-| ingest, 16,927 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.70 / 8.94 / 30.3 / 46.3 ms | 3.82 %; 195 MB / 184 MB |
-| ingest, 16,927 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.68 / 6.18 / 11.1 / 20.9 ms | 0.82 %; 211 MB / 179 MB |
-| ingest, 25,391 req/s | out of the box | 1.96 / 155 / 214 / 225 ms | 8.98 %; 194 MB / 184 MB |
-| ingest, 25,391 req/s | scopes, `57612b33a23` (before the fixes) | 1.37 / 45.3 / 106 / 122 ms | 1.30 %; 212 MB / 187 MB |
-| ingest, 25,391 req/s | scopes, `c2a2b8e3693` (with the fixes) | 2.13 / 460 / 511 / 528 ms | 8.88 %; 196 MB / 186 MB |
-| ingest, 25,391 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 1.61 / 325 / 365 / 377 ms | 1.41 %; 214 MB / 187 MB |
-| fortunes, 34,733 req/s | out of the box | 0.71 / 40.6 / 75.4 / 90.2 ms | 5.64 %; 182 MB / 174 MB |
-| fortunes, 34,733 req/s | scopes, `57612b33a23` (before the fixes) | 0.62 / 6.57 / 10.4 / 22.0 ms | 2.71 %; 183 MB / 163 MB |
-| fortunes, 34,733 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.68 / 26.5 / 41.0 / 53.7 ms | 5.41 %; 183 MB / 176 MB |
-| fortunes, 34,733 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.62 / 6.90 / 10.7 / 19.1 ms | 1.09 %; 192 MB / 172 MB |
-| fortunes, 52,100 req/s | out of the box | 5.40 / 576 / 601 / 611 ms | 3.97 %; 220 MB / 213 MB |
-| fortunes, 52,100 req/s | scopes, `57612b33a23` (before the fixes) | 3.00 / 272 / 301 / 309 ms | 4.83 %; 184 MB / 168 MB |
-| fortunes, 52,100 req/s | scopes, `c2a2b8e3693` (with the fixes) | 7.05 / 663 / 676 / 682 ms | 8.36 %; 188 MB / 181 MB |
-| fortunes, 52,100 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 3.01 / 176 / 211 / 221 ms | 1.79 %; 202 MB / 181 MB |
+| heavy, 11,997 req/s | out of the box | 0.67 / 59.3 (8.01-93.6) / 118 / 140 ms | 14.0 %; 230 MB / 215 MB |
+| heavy, 11,997 req/s | scopes, `57612b33a23` (before the fixes) | 0.56 / 2.25 (2.22-2.89) / 6.20 / 14.4 ms | 0.27 %; 212 MB / 183 MB |
+| heavy, 11,997 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.57 / 2.40 (2.24-2.46) / 6.94 / 11.1 ms | 0.27 %; 211 MB / 182 MB |
+| heavy, 11,997 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.56 / 2.34 (2.11-2.42) / 4.54 / 13.0 ms | 0.20 %; 212 MB / 184 MB |
+| heavy, 17,996 req/s | out of the box | 43.0 / 1,347 (83.1-4,773) / 1,382 / 1,396 ms | 23.5 %; 240 MB / 224 MB |
+| heavy, 17,996 req/s | scopes, `57612b33a23` (before the fixes) | 0.68 / 3.46 (3.19-4.10) / 7.21 / 21.2 ms | 0.29 %; 212 MB / 186 MB |
+| heavy, 17,996 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.70 / 3.49 (3.41-7.21) / 7.67 / 16.0 ms | 0.36 %; 226 MB / 183 MB |
+| heavy, 17,996 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.70 / 3.43 (3.38-3.87) / 6.98 / 14.4 ms | 0.33 %; 219 MB / 184 MB |
+| api, 8,246 req/s | out of the box | 0.83 / 5.60 (4.46-23.4) / 17.6 / 31.8 ms | 5.27 %; 214 MB / 218 MB |
+| api, 8,246 req/s | scopes, `57612b33a23` (before the fixes) | 0.80 / 3.08 (2.48-3.27) / 8.44 / 14.4 ms | 0.55 %; 231 MB / 207 MB |
+| api, 8,246 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.81 / 3.01 (2.95-3.32) / 8.80 / 14.4 ms | 0.55 %; 227 MB / 209 MB |
+| api, 8,246 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.82 / 27.4 (4.77-38.8) / 61.1 / 87.3 ms | 0.51 %; 236 MB / 209 MB |
+| api, 12,370 req/s | out of the box | 1.88 / 586 (103-1,717) / 633 / 651 ms | 10.4 %; 215 MB / 217 MB |
+| api, 12,370 req/s | scopes, `57612b33a23` (before the fixes) | 1.17 / 6.87 (6.68-7.11) / 13.3 / 27.5 ms | 0.82 %; 249 MB / 225 MB |
+| api, 12,370 req/s | scopes, `c2a2b8e3693` (with the fixes) | 1.21 / 7.53 (5.69-58.7) / 24.4 / 47.2 ms | 0.80 %; 246 MB / 242 MB |
+| api, 12,370 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 1.22 / 7.89 (7.80-9.80) / 15.8 / 26.9 ms | 0.83 %; 239 MB / 223 MB |
+| ingest, 16,927 req/s | out of the box | 0.70 / 26.6 (22.9-32.4) / 78.8 / 94.7 ms | 5.00 %; 191 MB / 180 MB |
+| ingest, 16,927 req/s | scopes, `57612b33a23` (before the fixes) | 0.66 / 5.59 (5.40-5.80) / 9.68 / 16.6 ms | 0.81 %; 213 MB / 183 MB |
+| ingest, 16,927 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.70 / 8.94 (8.05-13.9) / 30.3 / 46.3 ms | 3.82 %; 195 MB / 184 MB |
+| ingest, 16,927 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.68 / 6.18 (5.83-44.7) / 11.1 / 20.9 ms | 0.82 %; 211 MB / 179 MB |
+| ingest, 25,391 req/s | out of the box | 1.96 / 155 (105-472) / 214 / 225 ms | 8.98 %; 194 MB / 184 MB |
+| ingest, 25,391 req/s | scopes, `57612b33a23` (before the fixes) | 1.37 / 45.3 (30.1-109) / 106 / 122 ms | 1.30 %; 212 MB / 187 MB |
+| ingest, 25,391 req/s | scopes, `c2a2b8e3693` (with the fixes) | 2.13 / 460 (180-1,135) / 511 / 528 ms | 8.88 %; 196 MB / 186 MB |
+| ingest, 25,391 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 1.61 / 325 (287-555) / 365 / 377 ms | 1.41 %; 214 MB / 187 MB |
+| fortunes, 34,733 req/s | out of the box | 0.71 / 40.6 (8.28-58.6) / 75.4 / 90.2 ms | 5.64 %; 182 MB / 174 MB |
+| fortunes, 34,733 req/s | scopes, `57612b33a23` (before the fixes) | 0.62 / 6.57 (6.47-6.86) / 10.4 / 22.0 ms | 2.71 %; 183 MB / 163 MB |
+| fortunes, 34,733 req/s | scopes, `c2a2b8e3693` (with the fixes) | 0.68 / 26.5 (12.1-283) / 41.0 / 53.7 ms | 5.41 %; 183 MB / 176 MB |
+| fortunes, 34,733 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 0.62 / 6.90 (6.08-7.33) / 10.7 / 19.1 ms | 1.09 %; 192 MB / 172 MB |
+| fortunes, 52,100 req/s | out of the box | 5.40 / 576 (62.8-726) / 601 / 611 ms | 3.97 %; 220 MB / 213 MB |
+| fortunes, 52,100 req/s | scopes, `57612b33a23` (before the fixes) | 3.00 / 272 (10.0-458) / 301 / 309 ms | 4.83 %; 184 MB / 168 MB |
+| fortunes, 52,100 req/s | scopes, `c2a2b8e3693` (with the fixes) | 7.05 / 663 (280-952) / 676 / 682 ms | 8.36 %; 188 MB / 181 MB |
+| fortunes, 52,100 req/s | scopes, `c2a2b8e3693` (with the fixes), back-off off | 3.01 / 176 (13.5-256) / 211 / 221 ms | 1.79 %; 202 MB / 181 MB |
 
 ### Heap hard limit = out-of-the-box stock's peak committed under the final harness, rounded up to 16 MB, server GC: closed loop
 
@@ -363,24 +363,24 @@ Stock with a fixed gen0 budget (the smallest and largest budget set to the same 
 
 ### Fixed load at 50 % and 75 %, workstation GC: latency from the scheduled send time
 
-| shape, request rate | configuration | latency p50 / p99 / p99.9 / max | pause share; peak RSS / peak committed |
+| shape, request rate | configuration | latency p50 / p99 median (min-max) / p99.9 / max | pause share; peak RSS / peak committed |
 |---|---|--:|--:|
-| heavy, 6,990 req/s | out of the box | 0.63 / 2.24 / 4.33 / 9.82 ms | 16.8 %; 180 MB / 168 MB |
-| heavy, 6,990 req/s | tuned, gen0 fixed at 8 MB | 0.58 / 1.99 / 3.01 / 5.71 ms | 9.85 %; 180 MB / 168 MB |
-| heavy, 10,485 req/s | out of the box | 0.96 / 3.33 / 6.99 / 21.8 ms | 28.1 %; 185 MB / 167 MB |
-| heavy, 10,485 req/s | tuned, gen0 fixed at 8 MB | 0.71 / 3.11 / 23.7 / 45.4 ms | 17.4 %; 183 MB / 171 MB |
-| api, 6,863 req/s | out of the box | 0.81 / 3.02 / 4.99 / 10.6 ms | 9.26 %; 194 MB / 200 MB |
-| api, 6,863 req/s | tuned, gen0 fixed at 32 MB | 0.76 / 2.32 / 4.14 / 9.47 ms | 1.33 %; 220 MB / 228 MB |
-| api, 10,294 req/s | out of the box | 1.29 / 174 / 217 / 238 ms | 15.9 %; 195 MB / 202 MB |
-| api, 10,294 req/s | tuned, gen0 fixed at 8 MB | 1.00 / 4.10 / 6.25 / 11.4 ms | 8.63 %; 198 MB / 205 MB |
-| ingest, 15,001 req/s | out of the box | 0.72 / 4.86 / 8.07 / 13.4 ms | 10.4 %; 174 MB / 165 MB |
-| ingest, 15,001 req/s | tuned, gen0 fixed at 16 MB | 0.70 / 26.9 / 48.5 / 70.7 ms | 2.85 %; 187 MB / 178 MB |
-| ingest, 22,502 req/s | out of the box | 2.38 / 926 / 964 / 980 ms | 20.5 %; 175 MB / 165 MB |
-| ingest, 22,502 req/s | tuned, gen0 fixed at 24 MB | 1.07 / 7.60 / 13.5 / 23.2 ms | 2.80 %; 195 MB / 186 MB |
-| fortunes, 38,740 req/s | out of the box | 1.12 / 7.20 / 9.93 / 19.4 ms | 13.6 %; 164 MB / 157 MB |
-| fortunes, 38,740 req/s | tuned, gen0 fixed at 32 MB | 0.73 / 7.29 / 10.1 / 24.8 ms | 1.83 %; 194 MB / 189 MB |
-| fortunes, 58,110 req/s | out of the box | 6.60 / 841 / 874 / 879 ms | 26.6 %; 164 MB / 159 MB |
-| fortunes, 58,110 req/s | tuned, gen0 fixed at 32 MB | 30.8 / 916 / 926 / 937 ms | 3.32 %; 194 MB / 185 MB |
+| heavy, 6,990 req/s | out of the box | 0.63 / 2.24 (2.07-2.59) / 4.33 / 9.82 ms | 16.8 %; 180 MB / 168 MB |
+| heavy, 6,990 req/s | tuned, gen0 fixed at 8 MB | 0.58 / 1.99 (1.94-2.08) / 3.01 / 5.71 ms | 9.85 %; 180 MB / 168 MB |
+| heavy, 10,485 req/s | out of the box | 0.96 / 3.33 (3.29-207) / 6.99 / 21.8 ms | 28.1 %; 185 MB / 167 MB |
+| heavy, 10,485 req/s | tuned, gen0 fixed at 8 MB | 0.71 / 3.11 (2.96-209) / 23.7 / 45.4 ms | 17.4 %; 183 MB / 171 MB |
+| api, 6,863 req/s | out of the box | 0.81 / 3.02 (2.77-4.45) / 4.99 / 10.6 ms | 9.26 %; 194 MB / 200 MB |
+| api, 6,863 req/s | tuned, gen0 fixed at 32 MB | 0.76 / 2.32 (2.09-16.2) / 4.14 / 9.47 ms | 1.33 %; 220 MB / 228 MB |
+| api, 10,294 req/s | out of the box | 1.29 / 174 (157-683) / 217 / 238 ms | 15.9 %; 195 MB / 202 MB |
+| api, 10,294 req/s | tuned, gen0 fixed at 8 MB | 1.00 / 4.10 (4.01-20.7) / 6.25 / 11.4 ms | 8.63 %; 198 MB / 205 MB |
+| ingest, 15,001 req/s | out of the box | 0.72 / 4.86 (4.07-4.88) / 8.07 / 13.4 ms | 10.4 %; 174 MB / 165 MB |
+| ingest, 15,001 req/s | tuned, gen0 fixed at 16 MB | 0.70 / 26.9 (4.45-31.9) / 48.5 / 70.7 ms | 2.85 %; 187 MB / 178 MB |
+| ingest, 22,502 req/s | out of the box | 2.38 / 926 (362-1,402) / 964 / 980 ms | 20.5 %; 175 MB / 165 MB |
+| ingest, 22,502 req/s | tuned, gen0 fixed at 24 MB | 1.07 / 7.60 (7.13-77.1) / 13.5 / 23.2 ms | 2.80 %; 195 MB / 186 MB |
+| fortunes, 38,740 req/s | out of the box | 1.12 / 7.20 (6.73-43.6) / 9.93 / 19.4 ms | 13.6 %; 164 MB / 157 MB |
+| fortunes, 38,740 req/s | tuned, gen0 fixed at 32 MB | 0.73 / 7.29 (7.07-7.59) / 10.1 / 24.8 ms | 1.83 %; 194 MB / 189 MB |
+| fortunes, 58,110 req/s | out of the box | 6.60 / 841 (686-1,011) / 874 / 879 ms | 26.6 %; 164 MB / 159 MB |
+| fortunes, 58,110 req/s | tuned, gen0 fixed at 32 MB | 30.8 / 916 (808-916) / 926 / 937 ms | 3.32 %; 194 MB / 185 MB |
 
 ### server GC
 
@@ -428,24 +428,24 @@ Stock with a fixed gen0 budget (the smallest and largest budget set to the same 
 
 ### Fixed load at 50 % and 75 %, server GC: latency from the scheduled send time
 
-| shape, request rate | configuration | latency p50 / p99 / p99.9 / max | pause share; peak RSS / peak committed |
+| shape, request rate | configuration | latency p50 / p99 median (min-max) / p99.9 / max | pause share; peak RSS / peak committed |
 |---|---|--:|--:|
-| heavy, 11,997 req/s | out of the box | 0.67 / 59.3 / 118 / 140 ms | 14.0 %; 230 MB / 215 MB |
-| heavy, 11,997 req/s | tuned, gen0 fixed at 48 MB | 0.68 / 27.3 / 54.9 / 81.4 ms | 8.17 %; 215 MB / 207 MB |
-| heavy, 17,996 req/s | out of the box | 43.0 / 1,347 / 1,382 / 1,396 ms | 23.5 %; 240 MB / 224 MB |
-| heavy, 17,996 req/s | tuned, gen0 fixed at 32 MB | 1.73 / 238 / 274 / 305 ms | 19.8 %; 194 MB / 187 MB |
-| api, 8,246 req/s | out of the box | 0.83 / 5.60 / 17.6 / 31.8 ms | 5.27 %; 214 MB / 218 MB |
-| api, 8,246 req/s | tuned, gen0 fixed at 32 MB | 0.80 / 3.63 / 6.66 / 14.9 ms | 2.40 %; 223 MB / 228 MB |
-| api, 12,370 req/s | out of the box | 1.88 / 586 / 633 / 651 ms | 10.4 %; 215 MB / 217 MB |
-| api, 12,370 req/s | tuned, gen0 fixed at 48 MB | 1.20 / 6.47 / 21.5 / 42.3 ms | 2.89 %; 241 MB / 250 MB |
-| ingest, 16,927 req/s | out of the box | 0.70 / 26.6 / 78.8 / 94.7 ms | 5.00 %; 191 MB / 180 MB |
-| ingest, 16,927 req/s | tuned, gen0 fixed at 32 MB | 0.69 / 5.85 / 11.4 / 22.2 ms | 1.53 %; 202 MB / 192 MB |
-| ingest, 25,391 req/s | out of the box | 1.96 / 155 / 214 / 225 ms | 8.98 %; 194 MB / 184 MB |
-| ingest, 25,391 req/s | tuned, gen0 fixed at 32 MB | 1.40 / 23.3 / 60.3 / 74.5 ms | 2.54 %; 202 MB / 192 MB |
-| fortunes, 34,733 req/s | out of the box | 0.71 / 40.6 / 75.4 / 90.2 ms | 5.64 %; 182 MB / 174 MB |
-| fortunes, 34,733 req/s | tuned, gen0 fixed at 24 MB | 0.63 / 6.69 / 11.0 / 21.8 ms | 2.31 %; 185 MB / 176 MB |
-| fortunes, 52,100 req/s | out of the box | 5.40 / 576 / 601 / 611 ms | 3.97 %; 220 MB / 213 MB |
-| fortunes, 52,100 req/s | tuned, gen0 fixed at 32 MB | 2.78 / 277 / 340 / 348 ms | 3.03 %; 195 MB / 188 MB |
+| heavy, 11,997 req/s | out of the box | 0.67 / 59.3 (8.01-93.6) / 118 / 140 ms | 14.0 %; 230 MB / 215 MB |
+| heavy, 11,997 req/s | tuned, gen0 fixed at 48 MB | 0.68 / 27.3 (4.42-2,280) / 54.9 / 81.4 ms | 8.17 %; 215 MB / 207 MB |
+| heavy, 17,996 req/s | out of the box | 43.0 / 1,347 (83.1-4,773) / 1,382 / 1,396 ms | 23.5 %; 240 MB / 224 MB |
+| heavy, 17,996 req/s | tuned, gen0 fixed at 32 MB | 1.73 / 238 (195-2,908) / 274 / 305 ms | 19.8 %; 194 MB / 187 MB |
+| api, 8,246 req/s | out of the box | 0.83 / 5.60 (4.46-23.4) / 17.6 / 31.8 ms | 5.27 %; 214 MB / 218 MB |
+| api, 8,246 req/s | tuned, gen0 fixed at 32 MB | 0.80 / 3.63 (3.03-9.32) / 6.66 / 14.9 ms | 2.40 %; 223 MB / 228 MB |
+| api, 12,370 req/s | out of the box | 1.88 / 586 (103-1,717) / 633 / 651 ms | 10.4 %; 215 MB / 217 MB |
+| api, 12,370 req/s | tuned, gen0 fixed at 48 MB | 1.20 / 6.47 (5.13-12.7) / 21.5 / 42.3 ms | 2.89 %; 241 MB / 250 MB |
+| ingest, 16,927 req/s | out of the box | 0.70 / 26.6 (22.9-32.4) / 78.8 / 94.7 ms | 5.00 %; 191 MB / 180 MB |
+| ingest, 16,927 req/s | tuned, gen0 fixed at 32 MB | 0.69 / 5.85 (5.17-6.54) / 11.4 / 22.2 ms | 1.53 %; 202 MB / 192 MB |
+| ingest, 25,391 req/s | out of the box | 1.96 / 155 (105-472) / 214 / 225 ms | 8.98 %; 194 MB / 184 MB |
+| ingest, 25,391 req/s | tuned, gen0 fixed at 32 MB | 1.40 / 23.3 (10.9-36.2) / 60.3 / 74.5 ms | 2.54 %; 202 MB / 192 MB |
+| fortunes, 34,733 req/s | out of the box | 0.71 / 40.6 (8.28-58.6) / 75.4 / 90.2 ms | 5.64 %; 182 MB / 174 MB |
+| fortunes, 34,733 req/s | tuned, gen0 fixed at 24 MB | 0.63 / 6.69 (6.13-14.8) / 11.0 / 21.8 ms | 2.31 %; 185 MB / 176 MB |
+| fortunes, 52,100 req/s | out of the box | 5.40 / 576 (62.8-726) / 601 / 611 ms | 3.97 %; 220 MB / 213 MB |
+| fortunes, 52,100 req/s | tuned, gen0 fixed at 32 MB | 2.78 / 277 (124-348) / 340 / 348 ms | 3.03 %; 195 MB / 188 MB |
 
 The client kept the schedule on the fixed-load rows: its scheduler's wake-up lateness p99 has median 1.25 ms over 80 rows, largest 12.35 ms. The time from the due time to the send (p99) has median 1.49 ms and largest 1361.15 ms (wks-bgc fortunes l75): beyond the scheduler that is requests whose connection was still busy, i.e. queueing the latency must include.
 
@@ -480,14 +480,14 @@ included in the export `bench3-runs.json`, with their site counters.
 
 ## Summary
 
-- Out of the box stock is the comparison; scopes change throughput and tail latency by shape.
-- heavy: scopes +50 % (server GC) and +154 % (workstation) at 64/256 in flight; pause share 20-47 % -> 0.5-2.4 %; the fixes do not change it.
-- api: scopes +7 % (server) and +27 % (workstation), also unchanged by the fixes.
-- ingest/fortunes, closed loop before the fixes: scopes +2...+16 % (server) and +9...+19 % (workstation); with the fixes the call site is inert, so `on-fix` returns to stock throughput (-2...-5 %) and stock pause share, while `on-fix-nobackoff` keeps the scoped numbers.
-- Fixed load at 75 %: the stock default queues (p99 0.15-1.35 s) where the active scopes stay at 2-8 ms p99; the inert path reproduces stock's tail.
-- Heap limit (16-96 MB, stock's own peak): every configuration starts and runs with no campaign OOMs; scopes stay +9...+86 % (server) and +17...+180 % (workstation) on the larger shapes, and at stock (-3...+3 %) on the inert shapes.
-- Side comparison: stock with a hand-set fixed gen0 budget is in the separate section above; none of these statements depends on it.
-- Net: the back-off removes scopes at the two small shapes (inert path, stock behaviour) and leaves heavy/api unchanged; with the back-off off the scopes keep the throughput and pause advantage on all four shapes.
+- Stock defaults are the comparison; every statement here is per row. At fixed load the repetition spread is large (p99 at 75 % spans up to 57x between repetitions), so the fixed-load tables show p99 as median (min-max).
+- Closed loop, heavy: scopes +50 % (server) and +154 % (workstation); api +7 % / +27 %; the fixes leave both unchanged (back-off on or off within noise).
+- Closed loop, ingest/fortunes with the back-off off: ingest +1.0/+3.8 % (server), +7.4/+17.0 % (workstation); fortunes +15.0/+7.8 % (server), +6.2/-4.0 % (workstation). With the back-off (inert) they sit at stock: ingest -3.1/-1.8 % (server), -4.6/-3.8 % (workstation); fortunes -2.0/-0.0 % (server), -4.6/-3.0 % (workstation), with stock's pause share.
+- Fixed load, p99 medians (active scopes vs stock) where scopes win: server heavy 2.3 vs 59.3 (l50) and 3.4 vs 1,347 (l75), api l75 7.9 vs 586, ingest l50 6.2 vs 26.6, fortunes 6.9 vs 40.6 (l50) and 175.8 vs 576 (l75); workstation heavy l75 2.1 vs 3.3, api l50 2.3 vs 3.0 and l75 3.8 vs 174, ingest l50 4.5 vs 4.9 and l75 7.9 vs 926.
+- Fixed load, p99 medians where scopes lose: server api l50 27.4 vs 5.6 ms and ingest l75 325 vs 155 ms; workstation heavy l50 4.9 vs 2.2 ms, fortunes l50 8.0 vs 7.2 ms and l75 1,366 vs 841 ms.
+- Heap limit (16-96 MB, stock's own peak): every configuration starts and runs with no campaign OOMs; heavy +67...+86 % (server) and +154...+177 % (workstation), api +15...+33 %; ingest/fortunes +10...+40 % with the back-off off, and at stock or slightly below (-6.7...+3.2 %) when inert.
+- Side comparison: stock with a hand-set fixed gen0 budget is in its own section above; none of these statements depends on it.
+- Net: the back-off makes the two small shapes inert and stock-like (removing their scope gain) and leaves heavy/api unchanged; with it off the scopes win most rows but not all fixed-load p99 rows (server api l50 and ingest l75; workstation heavy l50 and fortunes l50/l75).
 
 ## Method notes and excluded records
 
