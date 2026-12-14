@@ -40,6 +40,12 @@ SET_DEFAULT_DEBUG_CHANNEL(EXCEPT); // some headers have code with asserts, so do
 #include <dlfcn.h>
 #include <mach-o/loader.h>
 #include <sys/mman.h>
+#include <stdlib.h>
+
+// Arena poison diagnostic (GCArenaPoisonReset), defined in signal.cpp. On
+// macOS CoreCLR takes hardware faults through Mach exceptions by default, so
+// the BSD signal handlers do not see them; ask the hook here as well.
+extern "C" bool (*g_arena_poison_fault_hook)(void* address);
 
 using namespace CorUnix;
 
@@ -501,6 +507,15 @@ BuildExceptionRecord(
             pExceptionRecord->ExceptionInformation[0] = 0;
             pExceptionRecord->ExceptionInformation[1] = exceptionInfo.Subcodes[1];
             NONPAL_TRACE("subcodes[1] = %llx\n", (uint64_t) exceptionInfo.Subcodes[1]);
+            {
+                // Diagnostic only: report the poisoned address but let the
+                // normal managed AV path run so the faulting stack is shown.
+                bool (*arenaPoisonFault)(void*) = g_arena_poison_fault_hook;
+                if (arenaPoisonFault != nullptr)
+                {
+                    (void)arenaPoisonFault((void*)exceptionInfo.Subcodes[1]);
+                }
+            }
         }
         break;
 
@@ -693,6 +708,70 @@ HijackFaultingThread(
     CONTEXT_GetThreadContextFromThreadState(ARM_THREAD_STATE64, (thread_state_t)&exceptionInfo.ThreadState, &threadContext);
 
     void **targetSP = (void **)threadContext.Sp;
+
+    {
+        // Arena prototype diagnostic (DOTNET_ArenaFaultTrace=1, off by default):
+        // print the raw hardware fault before the runtime translates it.
+        static int s_arenaFaultTrace = -1;
+        if (s_arenaFaultTrace < 0)
+        {
+            const char* v = getenv("DOTNET_ArenaFaultTrace");
+            s_arenaFaultTrace = (v != nullptr && v[0] == '1') ? 1 : 0;
+        }
+        if (s_arenaFaultTrace == 1)
+        {
+            uint64_t pc = threadContext.Pc;
+            Dl_info info = {};
+            int haveSym = dladdr((void*)pc, &info);
+            fprintf(stderr, "ARENA FAULT: code=0x%x addr=%p pc=0x%llx lr=0x%llx sp=0x%llx sym=%s+0x%llx\n",
+                (unsigned)exceptionRecord.ExceptionCode,
+                (void*)exceptionRecord.ExceptionInformation[1],
+                (unsigned long long)pc, (unsigned long long)threadContext.Lr, (unsigned long long)threadContext.Sp,
+                (haveSym && info.dli_sname) ? info.dli_sname : "?",
+                (haveSym && info.dli_saddr) ? (unsigned long long)(pc - (uint64_t)info.dli_saddr) : 0ULL);
+            for (int r = 0; r < 29; r++)
+            {
+                fprintf(stderr, " x%d=0x%llx%s", r, (unsigned long long)threadContext.X[r], (r % 4 == 3) ? "\n" : "");
+            }
+            fprintf(stderr, " fp=0x%llx\n", (unsigned long long)threadContext.Fp);
+            vm_size_t got = 0;
+            uint32_t words[16] = {};
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)(pc - 32), sizeof(words), (vm_address_t)words, &got) == KERN_SUCCESS)
+            {
+                fprintf(stderr, " code @pc-32:");
+                for (int w = 0; w < 16; w++)
+                {
+                    fprintf(stderr, " %08x", words[w]);
+                }
+                fprintf(stderr, "\n");
+            }
+            // Find the barrier body start (stlr x15, [x14]) and dump its
+            // literal table (JIT_WriteBarrier_Size 0x3a0 + 0x38 .. +0x50).
+            uint32_t back[64] = {};
+            if (vm_read_overwrite(mach_task_self(), (vm_address_t)(pc - sizeof(back)), sizeof(back), (vm_address_t)back, &got) == KERN_SUCCESS)
+            {
+                for (int w = 63; w >= 0; w--)
+                {
+                    if (back[w] == 0xc89ffdcf)
+                    {
+                        uint64_t body = pc - sizeof(back) + (uint64_t)w * 4;
+                        uint64_t quads[11] = {};
+                        if (vm_read_overwrite(mach_task_self(), (vm_address_t)(body + 0x3a0 + 0x38), sizeof(quads), (vm_address_t)quads, &got) == KERN_SUCCESS)
+                        {
+                            fprintf(stderr, " body=0x%llx (pc-0x%llx) table:", (unsigned long long)body, (unsigned long long)(pc - body));
+                            for (int q = 0; q < 11; q++)
+                            {
+                                fprintf(stderr, " %llx", (unsigned long long)quads[q]);
+                            }
+                            fprintf(stderr, "\n");
+                        }
+                        break;
+                    }
+                }
+            }
+            fflush(stderr);
+        }
+    }
 #else
 #error Unexpected architecture
 #endif

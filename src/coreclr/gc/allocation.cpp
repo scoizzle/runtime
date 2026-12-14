@@ -6105,6 +6105,8 @@ void gc_heap::arena_cache_fresh_region (arena_state* arena, size_t committed_siz
     arena->cached = region;
 }
 
+static void arena_escape_ring_dump(void* region_start);
+
 // Runs in the SIGSEGV handler of any thread; reads the ring without a lock.
 bool gc_heap::arena_poison_fault (void* address)
 {
@@ -6151,6 +6153,7 @@ bool gc_heap::arena_poison_fault (void* address)
         ((hit->region == nullptr) ? " (since released)" : ""),
         (unsigned long long)hit->os_thread, (unsigned long long)hit->close_seq, (unsigned long long)hit->thread_close,
         (unsigned long long)GCToOSInterface::GetCurrentThreadIdForLogging(), arena_poison_mode);
+    arena_escape_ring_dump (hit->start);
     fflush (stderr);
     return true;
 }
