@@ -104,15 +104,16 @@ void ErectWriteBarrier(OBJECTREF* dst, OBJECTREF ref);
 // state until the barrier work in docs/design/arena-arm64-port.md lands.
 #define FEATURE_ARENA_ESCAPE_BARRIER_JIT
 #endif // TARGET_AMD64
-// The per-store C++ hooks (gchelpers.inl, syncblk.cpp) are compiled only
-// where a JIT barrier records escapes too: on a target with no barrier they
-// would pay a load and a branch on every bulk copy, every barriered store and
-// every sync block creation for a feature that never opens a scope. When the
-// arm64 barrier lands (docs/design/arena-arm64-port.md), this becomes
-// FEATURE_ARENA_ESCAPE_BARRIER and nothing else changes.
-#ifdef FEATURE_ARENA_ESCAPE_BARRIER_JIT
+// The per-store C++ hooks (gchelpers.inl, syncblk.cpp, ErectWriteBarrier).
+// They cover the paths a JIT write barrier does not: bulk reference copies,
+// the handle table (gc/handletable.inl, not gated by this), the sync block
+// table and ErectWriteBarrier. On x64 they are compiled alongside the barrier.
+// On arm64 they are compiled too, and they are what makes safe reset sound
+// there; each hook tests g_arena_escape_table (null until the first scope
+// Open) with one predictable load and branch, so with the feature off or never
+// opened they cost that branch and nothing else. That is not zero
+// (docs/design/arena-arm64-port.md, zero-cost checklist).
 #define FEATURE_ARENA_ESCAPE_HOOKS
-#endif
 // The escape table (skewed by g_region_shr like g_region_to_generation_table),
 // or null when the GC does not record escapes.
 extern "C" uint8_t* g_arena_escape_table;
@@ -120,6 +121,12 @@ extern "C" uint8_t* g_arena_escape_table;
 void ArenaNoteSyncBlockEntry(Object* obj);
 // Whether the installed JIT helpers record arena escapes (writebarriermanager.cpp).
 bool IsArenaEscapeBarrierInstalled(const char** uncovered);
+#if defined(TARGET_ARM64)
+// Swaps the escape-recording barrier in at the first scope Open, with the
+// runtime suspended (writebarriermanager.cpp). Never called at startup; see
+// docs/design/arena-arm64-port.md.
+bool ArenaInstallEscapeBarrier(bool isRuntimeSuspended, const char** uncovered);
+#endif // TARGET_ARM64
 
 // Diagnostics (GCArenaEscapeTrace, off by default): escaping stores are
 // recorded per thread and printed by the arena exit QCall (comutilnative.cpp).

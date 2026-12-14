@@ -58,7 +58,8 @@ FORCEINLINE bool ArenaNoteStore(void* dst, Object* ref, uint8_t escapeValue, uin
 
     if (value == GC_ARENA_ESC_CLEAN)
     {
-        *escapeByte = escapeValue;
+        // Release store: see the port doc (weak ordering of the escape byte).
+        VolatileStore(const_cast<uint8_t*>(escapeByte), escapeValue);
     }
     if (g_arena_escape_trace != 0)
     {

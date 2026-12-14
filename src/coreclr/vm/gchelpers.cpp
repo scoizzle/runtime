@@ -1361,7 +1361,7 @@ void ArenaNoteSyncBlockEntry(Object* obj)
     uint8_t value = *escapeByte;
     if (value == GC_ARENA_ESC_CLEAN)
     {
-        *escapeByte = GC_ARENA_ESC_SYNCBLOCK;
+        VolatileStore(const_cast<uint8_t*>(escapeByte), (uint8_t)GC_ARENA_ESC_SYNCBLOCK);
     }
     if ((g_arena_escape_trace != 0) && (value != GC_ARENA_ESC_NONE))
     {
@@ -1410,6 +1410,9 @@ extern "C" void ArenaEscapeTraceRecord(Object** dst, Object* ref, void* ret, uin
     }
 
     ArenaEscapeTraceEntry* e = &t_arenaTrace[t_arenaTraceCount++];
+    {
+        gc_alloc_context* ac = GetThread()->GetAllocContext();
+    }
     e->dst = dst;
     e->refMT = (void*)ref->GetGCSafeMethodTable();
     e->ret = ret;

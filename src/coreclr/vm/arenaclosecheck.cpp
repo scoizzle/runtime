@@ -124,12 +124,18 @@
 #if defined(TARGET_AMD64) && defined(TARGET_LINUX)
 #define ARENA_CLOSE_CHECK_SHORTCUT_CALLSITE_SP 1
 #define ARENA_CLOSE_CHECK_SHORTCUT_SITE_CACHE 1
+#elif defined(TARGET_ARM64) && defined(TARGET_UNIX)
+// arm64, shortcut 1: the JIT marks every callee-saved integer register
+// modified in a method with an inlined P/Invoke (jit/codegencommon.cpp, the
+// same code on every target), so the prolog saves x19-x28, fp and lr in the
+// frame, and LSRA kills GC references in them across the unmanaged call
+// (jit/lsrabuild.cpp). The frame's call-site SP is the InlinedCallFrame's
+// m_pCallSiteSP, the SP at the call. See docs/design/arena-arm64-port.md.
+// The per-site frame cache (shortcut 2) has no arm64 proof yet, so every hit
+// takes the precise walk.
+#define ARENA_CLOSE_CHECK_SHORTCUT_CALLSITE_SP 1
+#define ARENA_CLOSE_CHECK_SHORTCUT_SITE_CACHE 0
 #else
-// arm64: no proof yet for either shortcut. The frame record saves the frame
-// pointer, the link register and x19-x28, and the JIT forces a frame pointer
-// in a method with an inlined P/Invoke (jit/codegencommon.cpp), but neither
-// argument has been written up for the Apple ABI. Until they are, this target
-// folds every close.
 #define ARENA_CLOSE_CHECK_SHORTCUT_CALLSITE_SP 0
 #define ARENA_CLOSE_CHECK_SHORTCUT_SITE_CACHE 0
 #endif
