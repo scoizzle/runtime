@@ -59,6 +59,19 @@ and on an unlimited run; the nine rows are re-measured.
   before commit `3add0291` was answered 405. Those records are kept under
   `artifacts/arena/bench3/invalid-ingest-get/` and are re-measured.
 
+## Inert path after the fix
+
+The fixes worker added root `asp-fixsite-33e5d3b7fb4` (`@Commit 33e5d3b7fb4`) and measured the two
+shapes whose `ArenaScope.Open` call site allocates below the 32 KB back-off threshold, fortunes
+(11 KB per request) and ingest (21 KB), in both GC modes at 64 and 256 in flight, three repetitions,
+out of the box and under the re-derived heap limits (24 `on-fixsite` and 24 `on-fixsite-lim` records).
+The runtime reports `siteBackoff=present`; the dump's counters 100-104 show the site inert
+(`sitesInert_102 = 1`, about 1.4-1.5 M inert enters, one probe enter per 1,024, and the number of
+scopes actually opened equal to the probes). Eighteen `recheck-*` records (six rows, three
+repetitions) re-measure earlier low-limit/stock rows. These are not campaign configurations, so they
+are excluded from the tables (their row keys would otherwise merge with a campaign row) and are
+included in the export `bench3-runs.json`, with their site counters.
+
 ## Still to measure
 
 Every stock, tuned and limited-stock row; the `ref` (`57612b33a23`) scoped rows as the

@@ -605,12 +605,21 @@ def rerun(name):
 
 # ---------------------------------------------------------------- tables
 
-def records():
+def records(export=False):
+    """Run records. The campaign's tables use only its own configurations: the fixes worker's inert-path
+    rows (`on-fixsite`, `recheck-*`) and the `stock-base` limit baseline are kept out (a recheck-* record
+    has the same row key as a campaign stock-lim row and would otherwise merge into it). The export takes
+    every record, those included."""
     out = []
     for p in sorted(glob.glob(os.path.join(RUNS, "*-r[0-9]*.json"))):
-        if p.endswith(".client.json") or os.path.basename(p).startswith(("probe-", "check-")):
+        name = os.path.basename(p)
+        if p.endswith(".client.json") or name.startswith(("probe-", "check-")):
             continue
-        out.append(json.load(open(p)))
+        r = json.load(open(p))
+        cfg = r.get("cfg") or ""
+        if not export and (name.startswith("recheck-") or "fixsite" in cfg or cfg == "stock-base"):
+            continue
+        out.append(r)
     return out
 
 
@@ -804,7 +813,7 @@ def table(products):
 
 def export(path):
     out = []
-    for r in records():
+    for r in records(export=True):
         c, s, a = r.get("client") or {}, r.get("server") or {}, r.get("arena") or {}
         out.append({"name": r["name"], "start": r["start"], "ok": r["ok"], "why": r.get("why"), "stamp": r["stamp"], "rate": r.get("rate"),
                     "gen0_mb": r.get("gen0_mb"), "limit_mb": r.get("limit_mb"), "alive": r.get("alive"),
