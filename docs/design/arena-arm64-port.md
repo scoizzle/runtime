@@ -550,9 +550,21 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
   `RegexInterpreter..ctor` through `RegexInterpreterFactory.CreateInstance`
   (`Regex.CreateRunner`, `RunSingleMatch`, `IsMatch`) on **scoped** threads:
   a shared `Regex`'s `RegexRunnerFactory` reads a null `_code`/`_culture`.
-  Next step: catch it under lldb and inspect the factory and its `_code`
-  object's region/generation and whether either points into a reused arena
-  region. Not confirmed.
+  Checked on the lead's publication-ordering hypothesis: both arena flavours
+  start with `WRITE_BARRIER_ENTRY_STUB` = `stlr x15, [x14]`, so the reference
+  store keeps release semantics on the arena path (the escape check runs after
+  it); no plain `str` was introduced there. A dump probe (copy of the test that
+  reflects on the shared `Regex` state when the NRE is caught) shows after the
+  fact: every shared `Regex` is gen2, its `factory` is gen2, the factory's
+  `_code` is a gen2 `RegexInterpreterCode`, and `_culture` is **null in every
+  factory** (by design for the interpreter factory), so the null culture is
+  not the fault and the object that was null at the failing instruction is not
+  identifiable from the post-mortem dump. The NRE is at
+  `RegexInterpreter..ctor` reached from `RegexInterpreterFactory.CreateInstance`
+  (`new RegexInterpreter(_code, _culture)`); the IL root never shows it. Next
+  step: lldb breakpoint at the throw helper with the failing thread, to see the
+  exact object dereferenced and whether its fields are zero (ordering) or the
+  region is reused. Not confirmed.
 - **`ArenaCloseCheck` `site-tier` OutOfMemoryException** (seen once in 3 runs):
   `MakeChain` fails to allocate inside `TestSiteTier`, which folds ~10k 4 MB
   regions in 1.5 s while folds are charged only for used bytes (the
