@@ -2789,6 +2789,7 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_accumulate_committed_bytes (size_t& committed_bytes, size_t& mark_array_committed_bytes);
     // Safe reset (GCArenaSafeReset, see arena_state).
     PER_HEAP_ISOLATED_METHOD bool arena_initialize_escape_table ();
+    PER_HEAP_ISOLATED_METHOD void arena_install_escape_barrier ();
     PER_HEAP_ISOLATED_METHOD void arena_note_escape_barrier (bool installed_p, const char* uncovered);
     PER_HEAP_ISOLATED_METHOD void arena_set_escape_byte (heap_segment* region, uint8_t value);
     PER_HEAP_ISOLATED_METHOD uint8_t arena_escape_byte (heap_segment* region);

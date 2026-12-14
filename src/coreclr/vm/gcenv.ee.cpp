@@ -1265,6 +1265,25 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
         break;
 
+    case WriteBarrierOp::InstallArenaEscapeBarrier:
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+        assert(args->is_runtime_suspended && "the runtime must be suspended here!");
+#ifdef TARGET_ARM64
+        // The escape table is created by the GC right before this call, at the
+        // first scope Open: nothing was installed at startup.
+        assert(args->arena_escape_table != nullptr);
+        g_arena_escape_table = args->arena_escape_table;
+        args->arena_escape_barrier_installed = ::ArenaInstallEscapeBarrier(true, &args->arena_escape_uncovered);
+#else
+        args->arena_escape_barrier_installed = false;
+        args->arena_escape_uncovered = "JIT_WriteBarrier (the arena barrier is installed at startup on this target)";
+#endif // TARGET_ARM64
+#else
+        args->arena_escape_barrier_installed = false;
+        args->arena_escape_uncovered = "JIT_WriteBarrier (no escape-recording write barrier on this platform)";
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+        break;
+
     default:
         assert(!"unknown WriteBarrierOp enum");
     }

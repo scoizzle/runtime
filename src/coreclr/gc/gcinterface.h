@@ -53,7 +53,11 @@ enum class WriteBarrierOp
     StompEphemeral,
     Initialize,
     SwitchToWriteWatch,
-    SwitchToNonWriteWatch
+    SwitchToNonWriteWatch,
+    // Arena scope prototype (GCArenaSafeReset): swap in the escape-recording
+    // barrier now (arm64, at the first scope Open with the runtime suspended).
+    // arena_escape_table carries the table created for it.
+    InstallArenaEscapeBarrier
 };
 
 // Arguments to GCToEEInterface::StompWriteBarrier
@@ -115,7 +119,9 @@ struct WriteBarrierParameters
     // whether to use the more precise but slower write barrier
     bool region_use_bitwise_write_barrier;
 
-    // Arena scope prototype (GCArenaSafeReset). Used for WriteBarrierOp::Initialize only.
+    // Arena scope prototype (GCArenaSafeReset). Used for WriteBarrierOp::Initialize
+    // (x64, at startup) and WriteBarrierOp::InstallArenaEscapeBarrier (arm64,
+    // at the first scope Open).
     // The escape table: one byte per basic region, indexed by (address >> region_shr)
     // (already skewed, like region_to_generation_table), holding a GC_ARENA_ESC_* value.
     // Null unless the GC wants arena escapes recorded; the EE then installs a write

@@ -6340,8 +6340,7 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
 // installed: the first attempted Open says why no scope opens, and a process
 // that never opens one stays silent. On x64 the startup path prints its own
 // (arena_note_escape_barrier), and only when there is a table, so this is
-// silent there. arm64 creates nothing until the on-demand install lands
-// (docs/design/arena-arm64-port.md).
+// silent there.
 static void arena_report_no_barrier (const char* why)
 {
     static bool reported = false;
@@ -6353,10 +6352,65 @@ static void arena_report_no_barrier (const char* why)
     }
 }
 
+#if defined(TARGET_ARM64) && defined(TARGET_UNIX)
+// Set once the first Open has tried the on-demand install, so a target whose
+// barrier cannot be swapped does not suspend the runtime on every Open.
+static bool g_arena_install_attempted = false;
+
+// First Open with safe reset: create the escape table and swap the
+// escape-recording barrier in, both before the scope gets any memory. Called
+// on the owning thread in cooperative mode. Uses the oracle's suspension (gc
+// lock held, gc_started set, EE paused without a GC), so the EE swaps the
+// barrier the way it does for any write-barrier stomp.
+void gc_heap::arena_install_escape_barrier ()
+{
+    g_arena_install_attempted = true;
+    if (!arena_initialize_escape_table ())
+    {
+        // Out of memory: no table, no barrier. A later Open tries again.
+        g_arena_install_attempted = false;
+        arena_report_no_barrier ("the arena escape table could not be allocated");
+        return;
+    }
+
+    arena_verify_suspend ();
+
+    WriteBarrierParameters args = {};
+    args.operation = WriteBarrierOp::InstallArenaEscapeBarrier;
+    args.is_runtime_suspended = true;
+    args.arena_escape_table = g_gc_arena_escape_table;
+    args.lowest_address = g_gc_lowest_address;
+    args.highest_address = g_gc_highest_address;
+    GCToEEInterface::StompWriteBarrier (&args);
+
+    arena_verify_restart ();
+
+    // arena_initialize_escape_table set arena_safe_p (the table exists); the
+    // EE's answer says whether every store path records escapes with it.
+    arena_safe_reset_covered_p = args.arena_escape_barrier_installed;
+    if (!arena_safe_reset_covered_p)
+    {
+        arena_report_no_barrier ((args.arena_escape_uncovered != nullptr)
+            ? args.arena_escape_uncovered
+            : "the escape-recording write barrier could not be installed");
+    }
+}
+#endif // TARGET_ARM64 && TARGET_UNIX
+
 // Called on the owning thread in cooperative mode. size_hint is the number of
 // bytes the caller expects the scope to allocate (0 = no hint).
 bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
 {
+#if defined(TARGET_ARM64) && defined(TARGET_UNIX)
+    // The barrier is not installed at startup on arm64
+    // (docs/design/arena-arm64-port.md §3.1). The first Open performs the swap;
+    // the assertion below checks it finished before a scope gets memory.
+    if ((acontext != nullptr) && arena_enabled_p && arena_safe_reset_p &&
+        !arena_safe_p && !g_arena_install_attempted)
+    {
+        arena_install_escape_barrier ();
+    }
+#endif // TARGET_ARM64 && TARGET_UNIX
     // Safe reset needs every store path to record escapes. When one does not
     // (arena_note_escape_barrier), no scope opens: its fold could publish an
     // arena object stored into an older holder without a card (for example

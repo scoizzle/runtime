@@ -146,6 +146,11 @@ PATCH_LABEL JIT_WriteBarrier_Patch_Label_GCShadow
 PATCH_LABEL JIT_WriteBarrier_Patch_Label_GCShadowEnd
     .quad 0
 #endif
+// Arena scope prototype (GCArenaSafeReset): the arena escape table, patched in
+// by the write barrier manager when the arena flavour is swapped in at the
+// first scope Open. 0 on the stock barrier, which no arena body reads.
+PATCH_LABEL JIT_WriteBarrier_Patch_Label_ArenaEscapeTable
+    .quad 0
 WRITE_BARRIER_END JIT_WriteBarrier_Table
 
 // ------------------------------------------------------------------
@@ -243,6 +248,46 @@ LOCAL_LABEL(WriteWatchForGCHeapEnd\@):
     cmp  x15, x12
     ccmp x15, x17, #0x2, hs
     bhs  LOCAL_LABEL(\exit)
+.endm
+
+
+.macro WRITE_BARRIER_ARENA_ESCAPE_STUB start
+    // Arena scope prototype (GCArenaSafeReset): x15 is the stored reference,
+    // x14 the destination (already stored by WRITE_BARRIER_ENTRY_STUB). When
+    // the reference is in an arena region (its escape byte is not 0) and the
+    // destination is in another region, the escape byte is set to
+    // GC_ARENA_ESC_STORE (3) if it was GC_ARENA_ESC_CLEAN (1). Runs before the
+    // ephemeral and region-generation early exits, as on x64. Scratch: x12,
+    // x16, x17, the barrier's kill set.
+    ldr  x16, JIT_WriteBarrier_Offset_ArenaEscapeTable + FIXUP_LABEL(\start)
+    cbz  x16, LOCAL_LABEL(ArenaNone\@)
+    ldr  x12, JIT_WriteBarrier_Offset_LowestAddress + FIXUP_LABEL(\start)
+    cmp  x15, x12
+    blo  LOCAL_LABEL(ArenaNone\@)
+    ldr  x12, JIT_WriteBarrier_Offset_HighestAddress + FIXUP_LABEL(\start)
+    cmp  x15, x12
+    bhs  LOCAL_LABEL(ArenaNone\@)
+    ldr  w12, JIT_WriteBarrier_Offset_RegionShr + FIXUP_LABEL(\start)
+    lsr  x17, x15, x12              // region index of the reference
+    ldrb w17, [x16, x17]            // its escape byte
+    cbz  w17, LOCAL_LABEL(ArenaNone\@)
+    // Only a store outside the reference's own region is an escape.
+    eor  x16, x14, x15
+    lsr  x16, x16, x12
+    cbz  x16, LOCAL_LABEL(ArenaNone\@)
+    cmp  w17, #1                    // GC_ARENA_ESC_CLEAN
+    bne  LOCAL_LABEL(ArenaNone\@)
+    ldr  x16, JIT_WriteBarrier_Offset_ArenaEscapeTable + FIXUP_LABEL(\start)
+    lsr  x17, x15, x12
+    add  x16, x16, x17
+    mov  w17, #3                    // GC_ARENA_ESC_STORE
+    // Release: the escape must be visible to the closing thread before the
+    // store it covers can be observed (arm64 weak ordering; see the port doc).
+    stlrb w17, [x16]
+    // An arena reference reads as gen2 to the region check, so the card that
+    // the fold needs must be set here, whatever the destination's generation.
+    b    LOCAL_LABEL(ArenaCard_\start)
+LOCAL_LABEL(ArenaNone\@):
 .endm
 
 
@@ -408,6 +453,47 @@ LEAF_ENTRY JIT_WriteBarrier_Bit_Region64, _TEXT
     WRITE_BARRIER_CHECK_CARD_BUNDLE_TABLE_STUB Start_Bit_Region64, Exit_Bit_Region64
     WRITE_BARRIER_RETURN_STUB Exit_Bit_Region64
 LEAF_END_MARKED JIT_WriteBarrier_Bit_Region64, _TEXT
+
+
+//-----------------------------------------------------------------------------
+// void JIT_WriteBarrier_Arena_Byte_Region64(Object** dst, Object* src)
+//
+// Arena scope prototype (GCArenaSafeReset): Byte_Region64 plus escape
+// recording. Never selected at startup: swapped in at the first scope Open
+// (WriteBarrierManager::SwitchToArenaBarrier). Both are the same interface as
+// the stock region barriers, so patching the copy in place affects code that
+// already calls it.
+//
+LEAF_ENTRY JIT_WriteBarrier_Arena_Byte_Region64, _TEXT
+    WRITE_BARRIER_ENTRY_STUB Start_Arena_Byte_Region64
+    WRITE_BARRIER_SHADOW_UPDATE_STUB Start_Arena_Byte_Region64
+    WRITE_BARRIER_ARENA_ESCAPE_STUB Start_Arena_Byte_Region64
+    WRITE_BARRIER_CHECK_EPHEMERAL_LOW_AND_HIGH_STUB Start_Arena_Byte_Region64, Exit_Arena_Byte_Region64
+    WRITE_BARRIER_REGION_CHECK_STUB Start_Arena_Byte_Region64, Exit_Arena_Byte_Region64
+LOCAL_LABEL(ArenaCard_Start_Arena_Byte_Region64):
+    WRITE_BARRIER_CHECK_CARD_TABLE_STUB Start_Arena_Byte_Region64, Exit_Arena_Byte_Region64
+    WRITE_BARRIER_CHECK_CARD_BUNDLE_TABLE_STUB Start_Arena_Byte_Region64, Exit_Arena_Byte_Region64
+    WRITE_BARRIER_RETURN_STUB Exit_Arena_Byte_Region64
+LEAF_END_MARKED JIT_WriteBarrier_Arena_Byte_Region64, _TEXT
+
+
+//-----------------------------------------------------------------------------
+// void JIT_WriteBarrier_Arena_Bit_Region64(Object** dst, Object* src)
+//
+// Arena scope prototype (GCArenaSafeReset): Bit_Region64 plus escape
+// recording (the default on Apple silicon, which has LSE atomics).
+//
+LEAF_ENTRY JIT_WriteBarrier_Arena_Bit_Region64, _TEXT
+    WRITE_BARRIER_ENTRY_STUB Start_Arena_Bit_Region64
+    WRITE_BARRIER_SHADOW_UPDATE_STUB Start_Arena_Bit_Region64
+    WRITE_BARRIER_ARENA_ESCAPE_STUB Start_Arena_Bit_Region64
+    WRITE_BARRIER_CHECK_EPHEMERAL_LOW_AND_HIGH_STUB Start_Arena_Bit_Region64, Exit_Arena_Bit_Region64
+    WRITE_BARRIER_REGION_CHECK_STUB Start_Arena_Bit_Region64, Exit_Arena_Bit_Region64
+LOCAL_LABEL(ArenaCard_Start_Arena_Bit_Region64):
+    WRITE_BARRIER_CHECK_BIT_REGIONS_CARD_TABLE_STUB Start_Arena_Bit_Region64, Exit_Arena_Bit_Region64
+    WRITE_BARRIER_CHECK_CARD_BUNDLE_TABLE_STUB Start_Arena_Bit_Region64, Exit_Arena_Bit_Region64
+    WRITE_BARRIER_RETURN_STUB Exit_Arena_Bit_Region64
+LEAF_END_MARKED JIT_WriteBarrier_Arena_Bit_Region64, _TEXT
 
 
 //-----------------------------------------------------------------------------
