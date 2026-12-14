@@ -74,6 +74,9 @@ CLIENT_ENV = "DOTNET_gcServer=0"
 POW2 = (4, 8, 16, 32, 64, 128, 256, 512)
 WARM, DUR, PROBE_WARM, PROBE_DUR = 10, 20, 5, 10
 PORT = 5077
+# The zero-cost campaign's per-request hardware counters, measured on the server for the window (user
+# mode: perf_event_paranoid is 2 here, so the kernel's share is not attributable to the rows).
+EVENTS = "cycles,instructions,l2_cache_req_stat.ic_dc_miss_in_l2"
 # The machine lock's files (with-build-lock.sh): the main lock and the "a shared/timed run is waiting or
 # active" markers. Before a timed run the driver refuses to start while another process holds any of them
 # (only one worker uses the machine at a time), and records the load average it saw.
@@ -255,8 +258,8 @@ def asp_run(name, root, fl, env_extra, path, load, rate=None, gen0=None, limit_m
     if not force and (r := done(name)):
         return r
     guard = {} if DRY else guard_idle()
-    cj, sl, cl = (os.path.join(RUNS, name + e) for e in (".client.json", ".server.log", ".client.log"))
-    for f in (cj, sl, cl):
+    cj, sl, cl, pf = (os.path.join(RUNS, name + e) for e in (".client.json", ".server.log", ".client.log", ".perf"))
+    for f in (cj, sl, cl, pf):
         if os.path.exists(f):
             os.remove(f)
     R = roots()
@@ -287,7 +290,12 @@ for i in $(seq 150); do
   sleep 0.2
 done
 echo started=$up
-if [ $up = 1 ]; then timeout {warm + dur + 90} {client} > {cl} 2>&1; echo client=$?; fi
+if [ $up = 1 ]; then
+  timeout {warm + dur + 90} {client} > {cl} 2>&1 & C=$!
+  sleep {warm + 0.5}
+  perf stat -x, -o {pf} -e {EVENTS} -p $S -- sleep {dur - 1} 2>>{cl}
+  wait $C; echo client=$?
+fi
 if kill -0 $S 2>/dev/null; then echo alive=1; else echo alive=0; fi
 kill -TERM $S 2>/dev/null; wait $S 2>/dev/null; echo server=$?
 """
@@ -300,6 +308,7 @@ kill -TERM $S 2>/dev/null; wait $S 2>/dev/null; echo server=$?
            "server_rc": num("server"), "ok": False, "complete": False, "why": [],
            "loadavg": guard.get("loadavg"), "other_lock_holders": guard.get("other_lock_holders"),
            "cpu_idle_pct": guard.get("cpu_idle_pct")}
+    rec["perf"] = None if DRY else {k.removesuffix(":u"): v for k, v in (FN.parse_perf(pf) or {}).items()}
     log = open(sl, errors="replace").read() if os.path.exists(sl) else ""
     for key, rx in (("probe_enter", r"probe enter=(True|False)"), ("probe_open", r"probe open=(True|False)")):
         m = re.search(rx, log)
@@ -341,10 +350,18 @@ kill -TERM $S 2>/dev/null; wait $S 2>/dev/null; echo server=$?
                 if abs((cc.get("due") or 0) - want_due) > max(10, 0.01 * want_due):
                     why.append(f"open loop issued {cc.get('due')} requests due in the window, not {want_due}")
             scoped_run = SCOPES_ENV in env_extra
-            if root not in ("asp-stock",) and rec["probe_enter"] is not scoped_run:
-                why.append(f"probe enter={rec['probe_enter']} with scopes {'on' if scoped_run else 'off'}")
-            if scoped_run and rec["probe_open"] is not True:
-                why.append("ArenaScope.Open() opened nothing")
+            if "ARENA_PROBE=0" in env_extra:
+                # The zero-cost states: no probe, and the measured window must show no scope and no inert enter.
+                a = rec.get("arena") or {}
+                if (a.get("scopesOpened") or 0) != 0:
+                    why.append(f"{a.get('scopesOpened')} scopes opened with the probe off")
+                if (a.get("inertEnters") or 0) != 0:
+                    why.append(f"{a.get('inertEnters')} inert enters with the probe off")
+            else:
+                if root not in ("asp-stock",) and rec["probe_enter"] is not scoped_run:
+                    why.append(f"probe enter={rec['probe_enter']} with scopes {'on' if scoped_run else 'off'}")
+                if scoped_run and rec["probe_open"] is not True:
+                    why.append("ArenaScope.Open() opened nothing")
             if gen0:
                 rec["gen0_check"] = FN.gen0_check(gen0, s)
                 if not rec["gen0_check"]["max_ok"]:
@@ -355,6 +372,13 @@ kill -TERM $S 2>/dev/null; wait $S 2>/dev/null; echo server=$?
             rec["ok"] = not why
     else:
         why.append("no client result" + ("" if rec["started"] == 1 else ": the server did not start"))
+    # Per-request hardware counters over the perf window (dur - 1 s of the measured window).
+    per = {}
+    srv = rec.get("server") or {}
+    if rec.get("perf") and (srv.get("rps") or 0) > 0:
+        n = srv["rps"] * (dur - 1)
+        per = {k: (v / n if n else None) for k, v in rec["perf"].items()}
+    rec["perfPerRequest"] = per
     # A limited run that failed (no start, died, requests refused) is a result, not a run to repeat blindly.
     rec["complete"] = rec["ok"] or bool(limit_mb and rec["rc"] != 3)
     if not DRY:
@@ -451,6 +475,14 @@ def spec(fl, shape, load, cfg, match_product):
         rate = r[load]
     if core == "stock":
         root, path, env, gen0, nm = "asp-stock", plain, "", None, "stock"
+    elif core == "stockz":
+        # The same out-of-the-box stock as `stock`, under its own name: the zero-cost campaign measures every
+        # state with the hardware counters in this harness build, without touching the campaign's stock rows.
+        root, path, env, gen0, nm = "asp-stock", plain, "", None, "stockz"
+    elif core == "off-noprobe":
+        root, path, env, gen0, nm = "asp-fixcost", plain, "ARENA_PROBE=0", None, "off-noprobe"
+    elif core == "on-unscoped-noprobe":
+        root, path, env, gen0, nm = "asp-fixcost", plain, SCOPES_ENV + " ARENA_PROBE=0", None, "on-unscoped-noprobe"
     elif core == "stock-base":
         # Stock with a huge, non-binding hard limit: the presence of DOTNET_GCHeapHardLimit selects the small
         # catalogues, so its peak committed is what a limited row of this shape would use (the source of the

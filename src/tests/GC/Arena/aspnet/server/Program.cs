@@ -33,11 +33,15 @@ builder.Services.AddScoped<OrderService>();
 var app = builder.Build();
 
 ArenaApi.Bind();
+// ARENA_PROBE=0: no start-up probe at all. The zero-cost states must open no scope (state B has the
+// switches on and the application never calls Open); the probes would open one real scope each, so
+// their counters would no longer be zero.
+bool probe = Environment.GetEnvironmentVariable("ARENA_PROBE") != "0";
 Console.WriteLine($"ARENA API: _EnterArenaScope {(ArenaApi.Present ? "found" : "NOT found")}; " +
     $"site back-off {(ArenaApi.SiteBackoff ? "present" : "absent")}; " +
-    $"probe enter={ArenaApi.Probe()} switches=[{ArenaApi.Switches()}] runtime={System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory()}");
+    $"probe enter={(probe && ArenaApi.Probe())} switches=[{ArenaApi.Switches()}] runtime={System.Runtime.InteropServices.RuntimeEnvironment.GetRuntimeDirectory()}");
 ArenaScopeApi.Bind();
-Console.WriteLine($"ARENA SCOPE: ArenaScope.Open {(ArenaScopeApi.Present ? "found" : "NOT found")}; probe open={ArenaScopeApi.Probe()}");
+Console.WriteLine($"ARENA SCOPE: ArenaScope.Open {(ArenaScopeApi.Present ? "found" : "NOT found")}; probe open={(probe && ArenaScopeApi.Probe())}");
 
 // The same serializer options and type metadata the minimal-API result writer uses, resolved
 // at startup as RequestDelegateFactory does when it builds the endpoint.
