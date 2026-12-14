@@ -511,11 +511,34 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
   and 50/50; no-scope 7 programs byte-identical; `ArenaReuse`, `ArenaEscape`,
   `ArenaMisuse` pass; `ArenaCloseCheck` passed 2 of 3 runs (one
   `site-tier` OutOfMemoryException, not reproduced; check memory pressure).
-  **R2R residual:** with the ReadyToRun CoreLib, `--only threads` was 97/100
-  and then 148/150 (NullReference/AccessViolation in `Regex.RunSingleMatch` /
-  `MatchCollection.get_Count`, one on an unscoped thread): a small
-  R2R-specific path still loses an escape, not yet diagnosed (candidate: R2R
-  write-barrier helper fixup not reaching the copied arena flavour).
+  **R2R residual:** with the ReadyToRun CoreLib, `--only threads` was 97/100,
+  148/150, then 80 runs with the oracle and ring gave a failure on run 3: an
+  `AccessViolationException` on an **unscoped** thread inside `Program.Digest`
+  (a `PlainDigest` thread), with no oracle MISS on any scoped close. Checked
+  and ruled out: `libcoreclr.dylib` and `libclrjit.dylib` in the two roots are
+  byte-identical (same md5), the R2R CoreLib is the crossgen2'd one from this
+  branch, `GC._InArenaScope()` returns true and `Regex`'s `_runner` is not
+  cached inside a scope on R2R, single-threaded Regex operations on R2R fold
+  with recorded escapes, and there is no arm64 `JIT_ByRefWriteBarrier`; R2R
+  `WriteBarrier`/`CheckedWriteBarrier`/`BulkWriteBarrier` map to
+  `CORINFO_HELP_ASSIGN_REF`/`CHECKED_ASSIGN_REF`/`BULK_WRITEBARRIER` in
+  `readytorunhelpers.h`. The corruption is read by an unscoped thread from
+  shared `Regex` state, so the leading suspect is a shared `Regex` cache object
+  created inside a scope and freed after a reset: `Regex.RegexReplacementWeakReference`
+  stores a new `WeakReference` into the gen2 `Regex` field with
+  `Interlocked.CompareExchange` and then sets its target through a weak handle;
+  when the weak reference already has a matching target no handle write happens
+  on later in-scope calls. Not confirmed.
+- **`ArenaCloseCheck` `site-tier` OutOfMemoryException** (seen once in 3 runs):
+  `MakeChain` fails to allocate inside `TestSiteTier`, which folds ~10k 4 MB
+  regions in 1.5 s while folds are charged only for used bytes (the
+  prototype's known fold-pacing gap, design doc "Folds are not charged to the
+  GC's budget"); on this 16 GB machine the reserved region range is 2 GB / 512
+  regions. The site-frame tracking is a fixed-size cache (`s_siteCache` off on
+  arm64; per-site 32-entry table in `arenaclosecheck.cpp`) and does not grow
+  with threads; the per-thread table is 32 x 16 bytes and the (unused on arm64)
+  frame cache 16 x ~150 bytes, so it is not unbounded. Tracked separately from
+  the R2R issue; not fixed here.
 
 - **ReadyToRun (E3) works on this port** for a CoreLib crossgen'd with the
   build's crossgen2 (§6). Not covered: R2R framework assemblies other than
