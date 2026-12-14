@@ -261,12 +261,13 @@ P1 to P4. Where a measurement falls short of one, it is listed under the princip
   - *Open, accepted by the owner:* a scope that always outlives a collection is not counted as a
     wrong hint and pays a fold each time ("The wrong-hint rule" below). That fold is a shortfall of
     P2; it was measured on the phase-1 design and is not re-quoted here.
-- **P3. Unused means free.** With the switch off, a stock path pays at most one predictable branch
-  on a value that no other thread writes.
-  - *Open:* with the switch on and no scope opened, the escape-recording barrier flavour is installed
-    at startup. bench3 did not measure that configuration; it is an open item.
-  - *Open:* one reference-copy microbenchmark on the earlier builds moved with code layout and was
-    not investigated. It is not re-quoted here and is an open item.
+- **P3. Unused means free.** With the switch off or on and no scope opened, a stock path pays at
+  most one predictable branch on a value that no other thread writes, and requests per second and
+  instructions per request match stock within the run-to-run range. The arena barrier, the escape
+  table and the armed state are installed at the first `Open` ("Unused means free: armed at the
+  first Open" below).
+  - *Open:* a 1,000-element reference-array copy measured 165 ns on stock and 169–170 ns on builds of
+    the branch (2–3 %), on a helper that moves with code layout; not investigated further.
 - **P4. It works or does nothing under workstation and server GC, background GC, and heap-count
   changes.** Under workstation and server GC the same rules apply. During a background GC scopes do
   nothing: none opens, and those open at its start fold. A heap-count change re-homes each thread's
@@ -274,6 +275,45 @@ P1 to P4. Where a measurement falls short of one, it is listed under the princip
   Outside those configurations a scope also does nothing rather than run unchecked: it does not open
   on other platforms, under conservative stack scanning or with the barrier copy off, and a close
   with an interpreter frame on the thread folds.
+
+### Unused means free: armed at the first Open
+
+With the switch on and no `Open`, the runtime is stock: the write barrier is the ordinary region
+barrier (no arena flavour is installed), no escape table is allocated, and the GC's arena checks
+and the VM's C++ store hooks test one armed flag that is false. The VM hook costs one load and a
+branch (`g_arenaArmed`); the bulk-copy helper calls its escape scan out of line only when armed.
+
+The first successful enter arms the arena, once for the process:
+1. The GC allocates the escape table (`IGCHeap::ArenaPrepareArm`; a failure turns the feature off
+   for the process, as before, and prints the one `ARENA SCOPES OFF` line).
+2. The EE publishes the table, suspends the runtime (`SUSPEND_FOR_GC_PREP`), and patches the write
+   barrier **copy** at `JIT_WriteBarrier` in place (`WriteBarrierManager::ArmArenaBarrier`: the
+   arena assembly, its patched constants, the card table and the escape table). Already-jitted code
+   calls that copy, so retargeting the JIT helpers would miss it; this is the mechanism the arm64
+   port uses. The flavour is reported to the GC (`ArenaNoteBarrierFlavour`).
+3. The GC marks the arena armed (`IGCHeap::ArenaNoteArmed`, release store of `arena_safe_p`) and the
+   EE sets `g_arenaArmed`; only then may the enter hand out a region. A Checked assert in
+   `arena_get_new_region` and `arena_hand_first_quantum` proves the arena is armed before any
+   region exists.
+
+Memory ordering (the contract both ports share; x64 is TSO and needs no barrier instructions, but
+the order is kept in the code):
+1. **An escape-byte store is release.** An escape is recorded by storing the reference into the
+   destination and then storing the escape byte (in the arena barrier, or `VolatileStore` in the
+   C++ hooks `ArenaNoteStore`, `ArenaNoteSyncBlockEntry`, `ArenaNoteBulkCopyEscapes` and the GC's
+   `HndNoteArenaEscape`). On weakly ordered CPUs the escape-byte store must be a release store
+   (arm64: `stlrb` in the barrier; `VolatileStore` is release on arm64). A plain store let GC card
+   scans see the reference before the escape byte and faulted intermittently in the arm64 port.
+2. **The barrier's escape-byte read is acquire on weak-memory targets** (`ldarb` on arm64), on the
+   arena path only, so an unarmed runtime is unaffected (the arena barrier is not installed until
+   the first Open).
+3. **`arena_fold` publishes the region table before clearing the escape byte.** It sets the
+   region's generation to 0 (heap segment and region table) and clears the arena flag, then clears
+   the escape byte with `arena_set_escape_byte` (a release `VolatileStore`). A barrier on another
+   thread that loads the cleared byte (acquire) then reads the region table and must see gen0, or
+   a store into an older object loses its card. On arm64 the barrier's escape-byte load and its
+   region-table load can reorder without (2), which lost cards; (1)-(3) close it. x64 keeps the
+   order (checked in `arena_fold`).
 
 ### How P1 is enforced
 
@@ -831,12 +871,32 @@ for that shape on 12 December.
 
 ### Unused means free
 
-P3 has two parts: with the switch off, a stock path pays one predictable branch on a value no other
-thread writes; with the switch on and no scope opened, the escape-recording barrier flavour is
-installed at startup. bench3 measured neither configuration: every scoped row opens scopes, and
-there is no switch-off row in the campaign. Both are open items under P3, and the second is why the
-barrier flavour's installation is a question for the runtime team ("Questions for the runtime
-team", item 3). The code path carries no measurement claim here.
+Measured on 14 December 2026 (`src/tests/GC/Arena/aspnet/results/zero-cost.md`, notes (x)): stock
+`6d574553e55`, the prototype with the switch off (A) and with the switch on and no scope opened (B)
+(`ARENA_PROBE=0`, plain routes; every A/B record confirms `scopesOpened = 0`). Closed loop, 3
+interleaved repetitions per row, instructions per request from hardware counters.
+
+**Before the arming change** (`f9417d166aa`): with the switch on and no scope opened (B), the arena
+write barrier was installed at startup. Instructions per request were **+4.65 %** above stock
+(median; range +3.08 to +11.00), outside ±0.5 % on **16 of 16** rows; requests per second were down
+to −8 % on some rows. With the switch off (A): +0.34 % median. The 1,000-element bulk copy cost
++3.7 % in A and +5.5 % in B.
+
+**After** (`62f98e52b2d`; armed on the first `Open`, section above):
+
+| vs stock, closed loop | A: switch off | B: switch on, no scope |
+|---|--:|--:|
+| Instructions per request, median (range) | +0.16 % (−0.35 … +6.60) | +0.12 % (−0.86 … +6.05) |
+| Rows outside ±0.5 % instructions | 4 of 16 | 6 of 16 |
+| Requests per second, median (range) | within noise | −0.1 % (−6.5 … +5.0) |
+
+B against A: instructions per request −0.01 % median (−1.84 … +1.09); requests per second −0.08 %
+median (−6.52 … +4.95). The remaining instruction outliers are row-level run noise and the known
+server-GC fortunes row at 64 in flight where DATAS's adaptive gen0 budget differs between
+repetitions in stock too; A and B match there (+6.6 % and +6.1 % instructions). Microbenchmarks
+(5 interleaved rounds): reference store 3.714 / 3.711 / 3.732 ns (stock / A / B); bulk copy
+165.3 / 169.8 (+2.7 %) / 169.1 (+2.3 %) ns, a residual of the hot helper's compiled-in form, not the
+escape scan.
 
 ## Verification
 
@@ -1032,8 +1092,10 @@ all fixed.
 1. Would the GC take a reset-or-fold hint of this kind in principle?
 2. Is folding every open scope at every collection acceptable as the permanent rule? It keeps the
    collector stock and gives up resets for scopes that span a collection.
-3. With the switch on, code that opens no scope still pays the escape test in the write barrier.
-   Is a flavour installed by a switch acceptable, or must it be armed on demand?
+3. The prototype installs the arena barrier, the escape table and the armed state on the first
+   `Open` (patching the barrier copy in place), so code that opens no scope runs the stock barrier;
+   with the switch on but unused, instructions per request are +0.1 %. Is on-demand arming the
+   right shape for the runtime?
 4. The close check walks the closing thread's stack with the GC's callback outside a collection. Can
    the VM keep that contract?
 5. Across `await` the prototype folds. Is carrying a scope across a suspension wanted?

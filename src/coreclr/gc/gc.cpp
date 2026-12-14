@@ -639,7 +639,12 @@ void stomp_write_barrier_initialize(uint8_t* ephemeral_low, uint8_t* ephemeral_h
 #endif //USE_REGIONS
 
 #ifdef ARENA_SCOPES
-    args.arena_escape_table = g_gc_arena_escape_table;
+    // Zero-cost gating: no escape table exists yet and no arena barrier is
+    // selected at startup. The EE checks that the arena barrier is available
+    // and reports it in arena_escape_barrier_installed; the table and the
+    // barrier are installed at the first successful enter.
+    args.arena_escape_table = nullptr;
+    args.arena_scopes_enabled = g_gc_arena_scopes_requested;
 #ifdef ARENA_CHECKER
     args.arena_poison_fault = gc_heap::arena_poison_enabled_p() ? &gc_heap::arena_poison_fault : nullptr;
 #else
@@ -1402,6 +1407,7 @@ bool         gc_heap::arena_enabled_p = false;
 size_t       gc_heap::arena_reset_gc_budget = (size_t)0x40000000;
 int64_t      gc_heap::arena_reset_bytes_since_gc = 0;
 bool         gc_heap::arena_safe_p = false;
+bool         gc_heap::arena_can_arm_p = false;
 VOLATILE(bool) gc_heap::arena_bgc_p = false;
 VOLATILE(bool) gc_heap::arena_barrier_installed_p = false;
 size_t       gc_heap::arena_scopes_folded_at_gc_start = 0;
@@ -3706,11 +3712,6 @@ gc_heap::init_gc_heap (int h_number)
 
     if (heap_number == 0)
     {
-#ifdef ARENA_SCOPES
-        // Before the write barrier is initialized: the EE picks the barrier
-        // flavour from whether there is an escape table.
-        arena_initialize_escape_table();
-#endif //ARENA_SCOPES
         stomp_write_barrier_initialize(
 #if defined(USE_REGIONS)
             ephemeral_low, ephemeral_high,
@@ -3722,10 +3723,10 @@ gc_heap::init_gc_heap (int h_number)
 #endif //MULTIPLE_HEAPS || USE_REGIONS
         );
 #ifdef ARENA_SCOPES
-        if (g_gc_arena_escape_table != nullptr)
-        {
-            arena_note_escape_barrier (g_arena_escape_barrier_installed, g_arena_escape_uncovered);
-        }
+        // Whether the EE can arm the arena barrier at the first Open (every
+        // store path records escapes, the platform has the barrier, the
+        // switch is on). The arena is not armed here; the first enter arms it.
+        arena_note_escape_barrier (g_arena_escape_barrier_installed, g_arena_escape_uncovered);
 #endif //ARENA_SCOPES
     }
 

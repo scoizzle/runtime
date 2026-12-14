@@ -44,10 +44,13 @@ FORCEINLINE void HndNoteArenaEscape(_UNCHECKED_OBJECTREF value)
         uint8_t* o = (uint8_t*)value;
         if ((o >= g_gc_lowest_address) && (o < g_gc_highest_address))
         {
-            volatile uint8_t* escapeByte = escapeTable + ((size_t)o >> g_gc_arena_region_shr);
+            uint8_t* escapeByte = escapeTable + ((size_t)o >> g_gc_arena_region_shr);
             if (*escapeByte == GC_ARENA_ESC_CLEAN)
             {
-                *escapeByte = GC_ARENA_ESC_HANDLE;
+                // Release: on weakly ordered CPUs the store that handed the
+                // reference out must be visible before the escape byte
+                // (STRIP-NOTES (x); the arm64 barrier uses stlrb).
+                VolatileStore(escapeByte, (uint8_t)GC_ARENA_ESC_HANDLE);
             }
         }
     }

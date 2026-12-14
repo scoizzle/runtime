@@ -292,6 +292,18 @@ size_t WriteBarrierManager::GetCurrentWriteBarrierSize()
 }
 
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+int WriteBarrierManager::ArmArenaBarrier(bool isRuntimeSuspended)
+{
+    LIMITED_METHOD_CONTRACT;
+    if (m_currentWriteBarrier == WRITE_BARRIER_ARENA_REGIONS64)
+    {
+        return SWB_PASS;
+    }
+    return ChangeWriteBarrierTo(WRITE_BARRIER_ARENA_REGIONS64, isRuntimeSuspended);
+}
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
 int WriteBarrierManager::ChangeWriteBarrierTo(WriteBarrierType newWriteBarrier, bool isRuntimeSuspended)
 {
     GCX_MAYBE_COOP_NO_THREAD_BROKEN((!isRuntimeSuspended && GetThreadNULLOk() != NULL));
@@ -1274,9 +1286,12 @@ int StompWriteBarrierResize(bool isRuntimeSuspended, bool bReqUpperBoundsCheck)
 }
 
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
-// Whether every JIT helper store records arena escapes; if not, names the
-// first path that does not (for the GC's one-line report).
-bool IsArenaEscapeBarrierInstalled(const char** uncovered)
+// Zero-cost gating: whether the arena barrier can be armed at the first Open:
+// every JIT helper store can record arena escapes (the write barrier copy is
+// on, a region barrier is selected, and it is not the debug-only barrier). If
+// not, names the first path that does not (for the GC's one-line report). The
+// arena barrier is not installed at startup; the first Open installs it.
+bool IsArenaEscapeBarrierAvailable(const char** uncovered)
 {
     WRAPPER_NO_CONTRACT;
 
@@ -1290,7 +1305,7 @@ bool IsArenaEscapeBarrierInstalled(const char** uncovered)
         *uncovered = "JIT_WriteBarrier (a non-region write barrier is selected, DOTNET_GCWriteBarrier)";
         return false;
     }
-    if (!g_WriteBarrierManager.IsArenaEscapeBarrierInstalled())
+    if (!g_WriteBarrierManager.IsArenaEscapeBarrierAvailable())
     {
         *uncovered = "JIT_WriteBarrier_Debug (the debug-only write barrier is selected, DOTNET_HeapVerify)";
         return false;

@@ -3980,7 +3980,7 @@ allocation_state gc_heap::try_allocate_more_space (alloc_context* acontext, size
     // With the feature off this is one predictable branch on a value written
     // once at GC initialization (arena_enabled_p), before the per-context tag
     // test, so a stock gen0 slow path pays no arena work (STRIP-NOTES (b) 1).
-    if ((gen_number == 0) && arena_enabled_p && (arena_of (acontext) != nullptr))
+    if ((gen_number == 0) && arena_safe_p && (arena_of (acontext) != nullptr))
     {
         arena_state* arena = arena_of (acontext);
         // What this thread's scopes allocated in first quanta handed out at
@@ -4541,7 +4541,7 @@ BOOL gc_heap::allocate_more_space(alloc_context* acontext, size_t size,
             // The init-only flag is the first test, so with the feature off a
             // stock allocation pays one predictable branch and no context
             // load (STRIP-NOTES (b) 2).
-            if (arena_enabled_p)
+            if (arena_safe_p)
             {
                 arena_state* arena = arena_of (acontext);
                 if ((arena != nullptr) && (arena->state == arena_active) && !arena->diverting)
@@ -5929,8 +5929,11 @@ void gc_heap::arena_initialize()
     arena_region_gc_index = SIZE_MAX;
     arena_busy_count = 0;
     arena_reset_bytes_since_gc = 0;
-    // Set by arena_note_escape_barrier.
+    // Set by arena_note_escape_barrier (can arm at the first Open) and
+    // arena_note_armed (armed); false until the first successful enter.
     arena_safe_p = false;
+    arena_can_arm_p = false;
+    g_gc_arena_scopes_requested = arena_enabled_p;
     arena_unlocked_alloc_bytes = 0;
     arena_open_list = nullptr;
     memset (arena_counters, 0, sizeof (arena_counters));
@@ -6459,18 +6462,22 @@ void gc_heap::arena_rehome (int new_n_heaps)
 
 #endif //MULTIPLE_HEAPS
 
-// Escape tracking (see arena_state in gcpriv.h). Called once at GC
-// initialization, before the write barrier is initialized: the EE installs
-// the escape-recording barrier when the table exists. x64 Unix only;
-// elsewhere there is no table and no scope ever opens. When the table cannot
-// be allocated the feature is switched off for the process, and the GC starts
-// as it does with GCArenaScopes=0.
-void gc_heap::arena_initialize_escape_table()
+// Escape tracking (see arena_state in gcpriv.h). Zero-cost gating: the table
+// is allocated at the first Open (arena_prepare_arm), not at GC startup, and
+// null means no arena region exists. x64 Unix only; elsewhere there is no
+// table and no scope ever opens. When the table cannot be allocated the
+// feature is switched off for the process, and the GC runs as it does with
+// GCArenaScopes=0.
+bool gc_heap::arena_allocate_escape_table()
 {
 #if defined(TARGET_AMD64) && defined(TARGET_UNIX)
     if (!arena_enabled_p)
     {
-        return;
+        return false;
+    }
+    if (g_gc_arena_escape_table != nullptr)
+    {
+        return true;
     }
 
     // One byte per basic region of the reserved range (fixed with regions).
@@ -6490,10 +6497,9 @@ void gc_heap::arena_initialize_escape_table()
     if (table == nullptr)
     {
         // No table, no scopes: the feature is off from here on (every enter is
-        // inert, arena_safe_p stays false) and the process starts normally.
-        // Nothing has acted on the switch yet except arena_initialize: the
-        // write barrier is not initialized and no thread has allocated.
+        // inert, arena_safe_p stays false) and the process runs normally.
         arena_enabled_p = false;
+        arena_can_arm_p = false;
 #ifdef ARENA_CHECKER
         arena_verify_close_p = false;
         arena_verify_count_p = false;
@@ -6502,24 +6508,59 @@ void gc_heap::arena_initialize_escape_table()
 #endif //ARENA_CHECKER
         fprintf (stderr, "ARENA SCOPES OFF: the escape table (%zu bytes) could not be allocated; no scope opens\n", count);
         fflush (stderr);
-        return;
+        return false;
     }
     memset (table, GC_ARENA_ESC_NONE, count);
 
     g_gc_arena_region_shr = (uint8_t)min_segment_size_shr;
     g_gc_arena_escape_table = table - lowest_index;
+    return true;
+#else
+    return false;
 #endif //TARGET_AMD64 && TARGET_UNIX
 }
 
-// The EE's answer when the write barrier was initialized with an escape table:
-// whether every store path records escapes. Scopes open only if it does
-// (arena_safe_p, tested by arena_enter); if one does not, every enter is
-// inert, and the path is named once on stderr.
-void gc_heap::arena_note_escape_barrier (bool installed_p, const char* uncovered)
+// First Open (preemptive mode, called by the EE through ArenaPrepareArm):
+// allocate the escape table if it does not exist yet and hand its biased
+// pointer to the EE. The EE then patches the arena write barrier in (while
+// the runtime is suspended), calls ArenaNoteArmed, and the first enter can
+// hand out a region.
+bool gc_heap::arena_prepare_arm (uint8_t** table)
+{
+    *table = nullptr;
+    if (!arena_enabled_p || !arena_can_arm_p)
+    {
+        return false;
+    }
+    if (!arena_allocate_escape_table())
+    {
+        arena_can_arm_p = false;
+        return false;
+    }
+    *table = g_gc_arena_escape_table;
+    return true;
+}
+
+// Called by the EE after the arena barrier is installed and the table is
+// published, before the first region is handed out (VolatileStore: release
+// on weak CPUs; the VM uses an interlocked state store after this).
+void gc_heap::arena_note_armed ()
 {
     assert (g_gc_arena_escape_table != nullptr);
-    arena_safe_p = installed_p;
-    if (!installed_p)
+    assert (arena_can_arm_p);
+    VolatileStore (&arena_safe_p, true);
+}
+
+// The EE's answer at startup: whether it can arm the arena barrier at the
+// first Open (every store path can record escapes there). Scopes can open only
+// if it can (arena_can_arm_p); the arena is not armed here (arena_safe_p stays
+// false until arena_note_armed). If one path cannot record escapes, every
+// enter is inert, and the path is named once on stderr.
+void gc_heap::arena_note_escape_barrier (bool available_p, const char* uncovered)
+{
+    arena_can_arm_p = arena_enabled_p && available_p;
+    arena_safe_p = false;
+    if (arena_enabled_p && !available_p)
     {
         fprintf (stderr, "ARENA SCOPES OFF: %s does not record arena escapes; no scope opens\n",
             ((uncovered != nullptr) ? uncovered : "a store path"));
@@ -6597,6 +6638,11 @@ int64_t gc_heap::arena_get_counter (gc_alloc_context* acontext, int id)
 
     if (id == GC_ARENA_SCOPES_ENABLED)
     {
+        return (arena_enabled_p && arena_can_arm_p) ? 1 : 0;
+    }
+
+    if (id == GC_ARENA_ARMED)
+    {
         return arena_safe_p ? 1 : 0;
     }
 
@@ -6665,7 +6711,7 @@ bool gc_heap::arena_enter (alloc_context* acontext)
     // Scopes open only with complete escape tracking (see
     // arena_note_escape_barrier). Background GC is allowed: the gate below
     // keeps every scope out while one runs (stage 2a).
-    if ((acontext == nullptr) || !arena_enabled_p || !arena_safe_p)
+    if ((acontext == nullptr) || !arena_safe_p)
     {
         arena_count (arena_cnt_inert_enters, 1);
         return false;
@@ -7854,6 +7900,10 @@ bool gc_heap::arena_fix_thread_context (alloc_context* acontext, BOOL for_gc_p)
 // test of an ephemeral GC skips it, but it is not threaded onto gen2.
 heap_segment* gc_heap::arena_get_new_region (arena_state* arena)
 {
+    // Zero-cost gating: no region may exist (or be handed out) before the
+    // first Open has armed the arena barrier and published the escape table
+    // (checked in every build that has asserts: Checked and Debug).
+    assert (arena_safe_p);
 #ifdef MULTIPLE_HEAPS
     assert (arena->heap == this);
 #endif //MULTIPLE_HEAPS
@@ -8173,8 +8223,14 @@ size_t gc_heap::arena_fold (arena_state* arena, bool during_gc_p, arena_decommit
         {
             // After the region table says gen0: a write barrier on another
             // thread that reads the cleared byte then reads gen0 for the
-            // region (x64 does not reorder loads), so a reference stored into
-            // an older object still gets its card.
+            // region, so a reference stored into an older object still gets
+            // its card. The order is part of the shared memory contract
+            // (STRIP-NOTES (x), arena-scopes.md): the region table is
+            // published before the escape byte is cleared, and
+            // arena_set_escape_byte stores the byte with release ordering
+            // (VolatileStore); the barrier's escape-byte read is acquire on
+            // weak-memory targets (ldarb on arm64). x64 is TSO and needs no
+            // barrier instructions, but the order is kept and checked here.
             arena_count_escape (region);
             arena_set_escape_byte (region, GC_ARENA_ESC_NONE);
         }
@@ -8397,6 +8453,8 @@ void gc_heap::arena_end_divert (alloc_context* acontext, arena_state* arena)
 // commits.
 void gc_heap::arena_hand_first_quantum (arena_state* arena, alloc_context* acontext)
 {
+    // Armed before the first region exists (see arena_get_new_region).
+    assert (arena_safe_p);
 #ifdef MULTIPLE_HEAPS
     assert (arena->heap == this);
 #endif //MULTIPLE_HEAPS

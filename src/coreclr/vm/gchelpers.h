@@ -97,12 +97,22 @@ void ErectWriteBarrier(OBJECTREF* dst, OBJECTREF ref);
 // (gchelpers.inl), sync table entries ArenaNoteSyncBlockEntry.
 #define FEATURE_ARENA_ESCAPE_BARRIER
 // The escape table (skewed by g_region_shr like g_region_to_generation_table),
-// or null when the GC does not record escapes.
+// or null until the first Open arms the arena (zero-cost gating).
 extern "C" uint8_t* g_arena_escape_table;
+// Zero-cost gating: 1 once the first successful enter armed the arena (the
+// table is published and the arena write barrier is patched in), 0 before.
+// The C++ store hooks test it with one load and a branch; nothing else in the
+// stores runs while it is 0.
+extern "C" uint8_t g_arenaArmed;
 // The sync table now refers to obj.
 void ArenaNoteSyncBlockEntry(Object* obj);
-// Whether the installed JIT helpers record arena escapes (writebarriermanager.cpp).
-bool IsArenaEscapeBarrierInstalled(const char** uncovered);
+// The escape scan of a bulk copy (out of line behind the armed branch).
+void ArenaNoteBulkCopyEscapes(Object** start, const void* source, size_t len);
+// Whether the EE can arm the arena barrier at the first Open, and the arming
+// itself (called from the arena enter QCalls in preemptive mode)
+// (writebarriermanager.cpp, gcenv.ee.cpp).
+bool IsArenaEscapeBarrierAvailable(const char** uncovered);
+bool ArenaArmOnFirstEnter();
 #endif // TARGET_AMD64 && TARGET_UNIX && !DACCESS_COMPILE
 
 void PublishFrozenObject(Object*& orObject);

@@ -1043,6 +1043,12 @@ extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcal
 
     BEGIN_QCALL;
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    // Zero-cost gating: the first enter arms the arena (escape table, arena
+    // write barrier patched in place) before any region is handed out. One
+    // load and branch once armed.
+    ArenaArmOnFirstEnter();
+#endif
     GCX_COOP();
 
     ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
@@ -1075,6 +1081,9 @@ extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeFromOpen(QCallExceptionStat
 
     BEGIN_QCALL;
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    ArenaArmOnFirstEnter();
+#endif
     GCX_COOP();
 
     ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;

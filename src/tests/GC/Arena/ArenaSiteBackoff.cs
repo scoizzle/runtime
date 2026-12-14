@@ -51,6 +51,11 @@ internal static class Program
     private const int SiteBackoffs = 102;
     private const int SiteReadmits = 103;
     private const int SiteUnknown = 104;
+    // GetArenaCounter ids (not counters): the arena is armed (escape table and
+    // arena write barrier installed at the first Open) and the barrier's
+    // flavour is the arena one.
+    private const int Armed = -14;
+    private const int BarrierInstalled = -7;
 
     private const int Window = 64;
     private const int ProbeEvery = 1024;
@@ -215,6 +220,8 @@ internal static class Program
             Console.WriteLine("PASS (scopes inert: nothing to check)");
             return 100;
         }
+        // Zero-cost gating: nothing is armed until the first Open.
+        Check(C(Armed) == 0 && C(BarrierInstalled) == 0, $"armed ({C(Armed)}) or the arena barrier installed ({C(BarrierInstalled)}) before the first Open");
         string only = (args.Length == 2 && args[0] == "--only") ? args[1] : null;
         (string Name, Action Body)[] tests = { ("small", TestSmall), ("large", TestLarge), ("growing", TestGrowing) };
         string current = "";
@@ -235,6 +242,7 @@ internal static class Program
             Console.WriteLine("FAIL: " + current + ": " + failure.Message);
             return 1;
         }
+        Check(C(Armed) == 1 && C(BarrierInstalled) == 1, $"the first Open did not arm the arena (armed {C(Armed)}, barrier {C(BarrierInstalled)})");
         Console.WriteLine("PASS");
         return 100;
     }

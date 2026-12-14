@@ -59,6 +59,9 @@ Part of the small-shape gain is memory: 22–41 MB more peak RSS on workstation 
   under 32 KB goes inert. It is off because the inert path broke the no-worse-than-none rule; the
   fix makes it flat at 12 threads (355 to 88 ns), and the opt-in small shapes are within 1.8 % of
   a same-session stock.
+- Zero cost when unused: the arena barrier, escape table and checks are armed on the first `Open`.
+  With the switch on but no scope opened, instructions per request are +0.1 % against stock (before
+  arming: +4.6 %); with the switch off, +0.2 %, within noise.
 
 ## How it was tested
 
@@ -76,4 +79,5 @@ notification with background GC on). Numbers and back-off measurements are in no
 - Scopes stand aside during a background GC; keeping them working is future work.
 
 Design: [arena-scopes.md](arena-scopes.md); results:
-[bench3.md](../../../src/tests/GC/Arena/aspnet/results/bench3.md).
+[bench3.md](../../../src/tests/GC/Arena/aspnet/results/bench3.md), notes (x) of
+`STRIP-NOTES.md` and [zero-cost.md](../../../src/tests/GC/Arena/aspnet/results/zero-cost.md).
