@@ -47,7 +47,7 @@ FORCEINLINE void HndNoteArenaEscape(_UNCHECKED_OBJECTREF value)
             volatile uint8_t* escapeByte = escapeTable + ((size_t)o >> g_gc_arena_region_shr);
             if (*escapeByte == GC_ARENA_ESC_CLEAN)
             {
-                *escapeByte = GC_ARENA_ESC_HANDLE;
+                VolatileStore(const_cast<uint8_t*>(escapeByte), (uint8_t)GC_ARENA_ESC_HANDLE);
             }
         }
     }
