@@ -489,37 +489,41 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
 ## 7. Open items
 
 - **Intermittent SIGSEGV in `ArenaRegex` (multi-threaded sub-test), OPEN.**
-  Discriminators (50 runs each unless noted, `DOTNET_gcServer=0
+  Evidence so far (50 runs each unless noted; `DOTNET_gcServer=0
   DOTNET_gcConcurrent=0`):
-  - **A, install visibility**: test-only `GCArenaInstallAtStartup` installs at
-    startup the x64 way. Did not go clean, was worse (28 pass / 2 fail / 20
-    crash); single-threaded results 10/10 clean with the knob. Not supported.
-  - **C, Dekker ordering**: full `dmb ish` after the barrier's escape store and
-    a full fence before the closer's escape-byte read: 33 pass / 1 fail / 16
-    crash. Not it. (x64 has the same shape — a plain byte store in the barrier,
-    no EE suspension at close — so there is no arm64-only suspension fence to
-    blame.)
-  - **D/E, lost update / history**: test-only `GCArenaEscapeRing` logs every
-    escape-byte write with old/new value, thread id and sequence, and dumps the
-    entries for the referenced region at an oracle MISS. At a MISS the child
-    region (0x79f3800000) shows, over its incarnations: `0->1` (entry),
-    `3->0` and `5->0` (folds that cleared a recorded escape), then a later
-    incarnation's `0->1` with **no escape write after it** — while a gen1
-    holder still points into the region at an address from an earlier
-    incarnation. The current scope never had that store; the pointer is stale:
-    the folded object died while the gen1 holder still referenced it (the
-    holder's slot was not seen by the GC). So the oracle MISS is a symptom of
-    an earlier fold whose object was collected while referenced, not of a
-    store missed by the current scope. The byte is a dedicated one byte per
-    region (not packed with flags/cards), and clears happen only at fold / on
-    entry for a region the scope already owns.
-  Default install, 50 full-test runs, IL: 42 pass / 1 fail / 7 crash; R2R:
-  38 pass / 2 fail / 10 crash (timing-dependent; batches range 35-44 passes).
-  Store-path audit still says every arm64 entry point records; minimal probes
-  all fold. Open: why the card for the gen1 holder's slot does not keep the
-  folded object alive (card not set on the escape path, or the holder's slot
-  never scanned), and whether the eventual fix is the missing card or the
-  escape path's card for a destination that is itself later promoted.
+  - A (startup install, test-only knob): not clean, worse (28 pass / 2 fail /
+    20 crash); single-threaded 10/10 clean. Swap visibility not supported.
+  - C (Dekker fences, reverted): no change (33 pass / 16 crash).
+  - F (arena path card tail): a test build that makes the escape path write a
+    full card byte 0xFF and the card-bundle byte 0xFF unconditionally (instead
+    of the stock bit-card tail, which returns before the bundle when the
+    destination's bit is already set) gave 40 pass / 5 fail / 5 crash of 50
+    `--only threads` runs. Better than the ~16-20 crashes of the baseline, but
+    not clean; reverted to the stock tail so the audited code stays the
+    baseline.
+  - G (region generation table): arena regions are encoded
+    `heap_segment_gen_num == max_generation` (asserted in
+    `arena_get_new_region`, and the MISS prints `gen=2` for the child region),
+    so the stock generation compare never cards a store from an arena object
+    into an older holder; the escape path is the only card source. F writes it
+    unconditionally and still loses the object, so "no card at store time"
+    alone does not explain it.
+  - H (ring buffer, `GCArenaEscapeRing`): at a MISS the referenced region
+    shows `0->1` (scope entry), then (earlier incarnations) `3->0` folds that
+    cleared a recorded escape, then a later incarnation's `0->1` with no
+    escape write, while a `gen1`/`gen2` holder still points at an address from
+    an earlier incarnation. At the MISS the holder's slot reads
+    `card=0x81 bundle=0xff`. So an escape *was* recorded for the earlier
+    incarnation and the scope folded; the folded object then died while the
+    older holder still referenced it, and the region was reused by a later
+    scope (the oracle MISS is at that later scope). The lost liveness is
+    between a recorded escape/fold and the next collection, not a store missed
+    by the current scope. The one gap in the evidence is the card/bundle state
+    *at store time*: the barrier has no callout, so the ring only sees GC-side
+    byte writes.
+  Default tree, 50 full-test runs: IL 40 pass / 1 fail / 9 crash; R2R (same
+  run set, earlier build) 38-44 pass. Single-threaded (`--only results`) is
+  50/50 clean; stock and switches-off are 50/50 clean.
 
 - **ReadyToRun (E3) works on this port** for a CoreLib crossgen'd with the
   build's crossgen2 (§6). Not covered: R2R framework assemblies other than

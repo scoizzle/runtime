@@ -7999,6 +7999,21 @@ bool gc_heap::arena_check_region_objects (heap_segment* region, int align_const,
                             heap_segment* dbgc = region_of ((uint8_t*)child);
                             heap_segment* dbgh = region_of ((uint8_t*)o);
                             arena_escape_ring_dump ((void*)get_region_start (dbgc));
+                            {
+                                // H: the card and bundle covering the holder slot right now,
+                                // and the region-generation entries the barrier compares.
+                                size_t slot_addr = (size_t)poo;
+                                uint32_t* card_table = (uint32_t*)g_gc_card_table;
+                                // Same shifts the barrier uses (vm/common.h card_byte_shift
+                                // and card_bundle_byte_shift).
+                                uint8_t card_byte = ((uint8_t*)card_table)[slot_addr >> 11];
+                                uint8_t bundle_byte = 0;
+#ifdef FEATURE_MANUALLY_MANAGED_CARD_BUNDLES
+                                bundle_byte = ((uint8_t*)g_gc_card_bundle_table)[slot_addr >> 21];
+#endif
+                                fprintf (stderr, "  holder slot card=0x%02x bundle=0x%02x\n",
+                                    (unsigned)card_byte, (unsigned)bundle_byte);
+                            }
                             fprintf (stderr, "  child region=%p flags=0x%x gen=%d escByte=%u arenaSafe=%d | holder region=%p flags=0x%x gen=%d arenaP=%d inScopeRegions=%d\n",
                                 (void*)get_region_start (dbgc), (unsigned)dbgc->flags, (int)heap_segment_gen_num (dbgc),
                                 (unsigned)arena_escape_byte (dbgc), (int)arena_safe_p,
