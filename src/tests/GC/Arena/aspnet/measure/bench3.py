@@ -561,6 +561,33 @@ def run(fls, shapes, loads, configs, reps, match_product, fourth):
 
 # ---------------------------------------------------------------- the probe
 
+def zero_fourth():
+    """A fourth repetition of every closed-loop, fixed-load and limited row whose three zero-cost states
+    (stockz, off-noprobe, on-unscoped-noprobe, or their -lim variants) have medians within 2 % of each
+    other: the row is in the regime where the comparison is pure noise, so it gets the fourth run."""
+    groups = ((("c64", "c256"), ("stockz", "off-noprobe", "on-unscoped-noprobe")),
+              (("l50", "l75"), ("stockz", "off-noprobe", "on-unscoped-noprobe")),
+              (("c64", "c256"), ("stockz-lim", "off-noprobe-lim", "on-unscoped-noprobe-lim")))
+    todo = []
+    for loads, cfgs in groups:
+        for fl in FLAVOURS:
+            for shape in SHAPES:
+                for load in loads:
+                    sps = [spec(fl, shape, load, c, "ref") for c in cfgs]
+                    vals = []
+                    for sp in sps:
+                        rs = [done(f"{sp['name']}-r{i}") for i in range(3)]
+                        if all(rs):
+                            vals.append(statistics.median(r["client"]["rps"] for r in rs))
+                    if len(vals) == 3 and (max(vals) - min(vals)) / statistics.median(vals) < 0.02:
+                        todo.append((fl, shape, load, cfgs))
+    for fl, shape, load, cfgs in todo:
+        print(f"fourth: {fl} {shape} {load} {cfgs}", flush=True)
+        for c in cfgs:
+            run_spec(spec(fl, shape, load, c, "ref"), 3)
+    return len(todo)
+
+
 def probe(fls, shapes, loads, product):
     check_stamps()
     match = jload("match.json")
@@ -886,6 +913,8 @@ if __name__ == "__main__":
         print(json.dumps(limits_from_base(), indent=1))
     elif mode == "probe":
         probe(fls, shapes, loads, arg("--product"))
+    elif mode == "zero-fourth":
+        print("rows given a fourth repetition:", zero_fourth())
     elif mode == "run":
         # A step-boundary pause: the step in flight (already imported this module) finishes its runs; the
         # next `run` exits without starting anything. artifacts/arena/bench3/STOP is written by the manager
