@@ -14,13 +14,12 @@ notes (w.3).
 is upstream `6d574553e55`; the scoped build is `c2a2b8e3693`, whose product code is the head of
 `t3/arena-fixes` except for the inert-site path, which the default (per-call-site back-off off) does
 not execute. The campaign's summary is `src/tests/GC/Arena/aspnet/results/bench3.md` (commit
-`046d2fd438a`); its per-run records are under `artifacts/arena/bench3/runs/` and exported to
-`bench3-runs.json`. Each cited record is `ok` and held the exclusive machine lock
-(`other_lock_holders` empty); every fixed-load and limit record also carries the CPU-idle sample
-(95 to 100 %). The closed-loop stock rows are from the campaign's first session, before the harness
-recorded the idle sample; they carry an empty `other_lock_holders` and a recorded load average. No
-figure from bench2 or from the first campaign is used; the withdrawn sets are under "Invalidated
-sets".
+`e13a762faab`); its per-run records are under `artifacts/arena/bench3/runs/` and exported to
+`bench3-runs.json`. Each cited record is `ok`, holds the exclusive machine lock
+(`other_lock_holders` empty) and carries the CPU-idle sample (`cpu_idle_pct`, 95 to 100 %). The
+closed-loop stock rows were re-measured on 14 December with the full guard; the 48 earlier stock
+records that predate the sample are under `invalid-no-idle-sample/` and none is cited. No figure from
+bench2 or from the first campaign is used; the withdrawn sets are under "Invalidated sets".
 Design findings cite the section of the design record,
 [`src/tests/GC/Arena/STRIP-NOTES.md`](../../../src/tests/GC/Arena/STRIP-NOTES.md), as "notes (x)".
 The last section maps each headline number to its source row.
@@ -65,40 +64,42 @@ Heavy is a synthetic endpoint. The full rows for every load and every configurat
 
 | Shape, in flight | Out of the box: req/s; paused % | Scopes: req/s (min–max; n; change); paused % | Peak RSS / committed, MB: out of the box → scopes |
 |---|--:|--:|--:|
-| Workstation, heavy, 64 | 13,372 req/s; 44.62 % | 33,790 req/s (33,711–34,397; n=3; +152.7 %); 1.66 % | 176 / 170 → 172 / 162 MB |
-| Workstation, heavy, 256 | 13,980 req/s; 46.98 % | 36,821 req/s (36,722–37,616; n=3; +163.4 %); 2.34 % | 182 / 175 → 175 / 165 MB |
-| Workstation, JSON API, 64 | 13,726 req/s; 22.02 % | 17,271 req/s (16,804–17,455; n=3; +25.8 %); 1.52 % | 177 / 177 → 179 / 173 MB |
-| Workstation, JSON API, 256 | 13,610 req/s; 26.78 % | 17,399 req/s (17,058–17,704; n=3; +27.8 %); 2.13 % | 196 / 202 → 193 / 200 MB |
-| Workstation, ingest, 64 | 29,197 req/s; 16.78 % | 31,367 req/s (30,390–31,756; n=4; +7.4 %); 1.82 % | 167 / 157 → 190 / 172 MB |
-| Workstation, ingest, 256 | 30,002 req/s; 27.25 % | 35,113 req/s (34,954–35,394; n=3; +17.0 %); 3.02 % | 174 / 163 → 196 / 180 MB |
-| Workstation, fortunes, 64 | 63,354 req/s; 14.89 % | 67,295 req/s (66,290–69,307; n=3; +6.2 %); 2.34 % | 160 / 155 → 201 / 176 MB |
-| Workstation, fortunes, 256 | 77,480 req/s; 33.18 % | 74,367 req/s (71,979–74,373; n=3; −4.0 %); 3.95 % | 166 / 160 → 200 / 176 MB |
-| Server, heavy, 64 | 22,838 req/s; 19.71 % | 34,521 req/s (34,194–34,994; n=3; +51.2 %); 0.52 % | 224 / 217 → 202 / 187 MB |
-| Server, heavy, 256 | 23,994 req/s; 20.45 % | 37,559 req/s (36,984–38,125; n=3; +56.5 %); 0.94 % | 233 / 224 → 225 / 201 MB |
-| Server, JSON API, 64 | 16,464 req/s; 8.35 % | 17,542 req/s (15,858–17,649; n=4; +6.5 %); 1.12 % | 209 / 208 → 212 / 197 MB |
-| Server, JSON API, 256 | 16,338 req/s; 12.79 % | 17,529 req/s (17,443–17,876; n=4; +7.3 %); 1.13 % | 230 / 234 → 246 / 243 MB |
-| Server, ingest, 64 | 31,395 req/s; 5.14 % | 31,714 req/s (31,316–31,906; n=4; +1.0 %); 1.42 % | 202 / 191 → 208 / 186 MB |
-| Server, ingest, 256 | 34,149 req/s; 10.08 % | 35,461 req/s (35,236–35,627; n=4; +3.8 %); 2.12 % | 190 / 179 → 210 / 186 MB |
-| Server, fortunes, 64 | 57,121 req/s; 25.90 % | 65,679 req/s (50,704–67,488; n=3; +15.0 %); 3.54 % | 156 / 150 → 181 / 168 MB |
-| Server, fortunes, 256 | 69,109 req/s; 10.05 % | 74,476 req/s (70,909–75,487; n=4; +7.8 %); 2.87 % | 182 / 174 → 189 / 176 MB |
+| Workstation, heavy, 64 | 13,542 req/s; 45.89 % | 33,790 req/s (33,711–34,397; n=3; +149.5 %); 1.66 % | 175 / 166 → 172 / 162 MB |
+| Workstation, heavy, 256 | 13,981 req/s; 46.68 % | 36,821 req/s (36,722–37,616; n=3; +163.4 %); 2.34 % | 181 / 175 → 175 / 165 MB |
+| Workstation, api, 64 | 13,638 req/s; 22.35 % | 17,271 req/s (16,804–17,455; n=3; +26.6 %); 1.52 % | 176 / 176 → 179 / 173 MB |
+| Workstation, api, 256 | 13,262 req/s; 27.03 % | 17,399 req/s (17,058–17,704; n=3; +31.2 %); 2.13 % | 197 / 205 → 193 / 200 MB |
+| Workstation, ingest, 64 | 28,771 req/s; 16.39 % | 31,367 req/s (30,390–31,756; n=4; +9.0 %); 1.82 % | 166 / 157 → 190 / 172 MB |
+| Workstation, ingest, 256 | 29,465 req/s; 27.40 % | 35,113 req/s (34,954–35,394; n=3; +19.2 %); 3.02 % | 174 / 164 → 196 / 180 MB |
+| Workstation, fortunes, 64 | 62,935 req/s; 15.01 % | 67,295 req/s (66,290–69,307; n=3; +6.9 %); 2.34 % | 160 / 155 → 201 / 176 MB |
+| Workstation, fortunes, 256 | 76,270 req/s; 34.08 % | 74,367 req/s (71,979–74,373; n=3; −2.5 %); 3.95 % | 166 / 160 → 200 / 176 MB |
+| Server, heavy, 64 | 23,146 req/s; 19.45 % | 34,521 req/s (34,194–34,994; n=3; +49.1 %); 0.52 % | 223 / 217 → 202 / 187 MB |
+| Server, heavy, 256 | 23,438 req/s; 21.01 % | 37,559 req/s (36,984–38,125; n=3; +60.2 %); 0.94 % | 232 / 223 → 225 / 201 MB |
+| Server, api, 64 | 16,317 req/s; 8.68 % | 17,542 req/s (15,858–17,649; n=4; +7.5 %); 1.12 % | 211 / 209 → 212 / 197 MB |
+| Server, api, 256 | 16,350 req/s; 13.05 % | 17,529 req/s (17,443–17,876; n=4; +7.2 %); 1.13 % | 211 / 218 → 246 / 243 MB |
+| Server, ingest, 64 | 30,748 req/s; 5.34 % | 31,714 req/s (31,316–31,906; n=4; +3.1 %); 1.42 % | 212 / 202 → 208 / 186 MB |
+| Server, ingest, 256 | 35,461 req/s; 7.10 % | 35,461 req/s (35,236–35,627; n=4; −0.0 %); 2.12 % | 210 / 200 → 210 / 186 MB |
+| Server, fortunes, 64 | 56,617 req/s; 26.15 % | 65,679 req/s (50,704–67,488; n=3; +16.0 %); 3.54 % | 156 / 150 → 181 / 168 MB |
+| Server, fortunes, 256 | 68,533 req/s; 9.65 % | 74,476 req/s (70,909–75,487; n=4; +8.7 %); 2.87 % | 182 / 174 → 189 / 176 MB |
 
-- **Against out of the box, scopes are ahead in 15 of the 16 closed-loop rows,** by 1.0 % to
-  163.4 %, and time paused is lower in every row. The loss is fortunes under workstation GC at 256
-  in flight: 74,367 against 77,480 requests per second, −4.0 %, with a worse p99 (6.98 against
-  6.92 ms) and a lower pause share (3.95 against 33.18 %). Its scopes reset (99.96 %), so this is
-  not a wrong hint: the scope's fixed cost is what the shape cannot pay back.
-- **Part of the small-shape gain is memory.** Peak resident memory is 23 MB higher than out of the
-  box on workstation ingest at 64 in flight and 41 MB higher on fortunes at 64; on the server rows
-  it is 6 to 25 MB higher on ingest and fortunes and 3 to 16 MB higher on the JSON API page. The
-  heavy request uses 4 to 22 MB less. Peak committed memory is lower than out of the box in 10 of
-  the 16 rows.
-- **The benefit scales with allocation per request.** At 145 KB per request scopes add 152.7 % and
-  163.4 % under workstation GC and 51.2 % and 56.5 % under server GC; at 52 KB, 25.8 %, 27.8 %,
-  6.5 % and 7.3 %; at 21 KB, 7.4 %, 17.0 %, 1.0 % and 3.8 %; at 11 KB, 6.2 %, −4.0 %, 15.0 % and
-  7.8 %.
+- **Against out of the box, scopes are ahead in 14 of the 16 closed-loop rows,** by 3.1 % to
+  163.4 %, and time paused is lower in every row. Server ingest at 256 in flight is level
+  (−0.0 %: 35,461 against 35,461 requests per second). The loss is fortunes under workstation GC at
+  256 in flight: 74,367 against 76,270, −2.5 %, with a slightly worse p99 (6.98 against 6.90 ms) and
+  a lower pause share (3.95 against 34.08 %). Its scopes reset (99.96 %), so this is not a wrong
+  hint: the scope's fixed cost is what the shape cannot pay back.
+- **Part of the small-shape gain is memory.** Peak resident memory is 22 to 24 MB higher than out of
+  the box on workstation ingest, 34 to 41 MB on workstation fortunes, 25 MB on server fortunes at
+  64 in flight and 35 MB on the server JSON API page at 256; the heavy rows use 3 to 21 MB less.
+  Peak committed memory is lower in 9 of the 16 rows: all four heavy rows, three of the four JSON
+  API rows, and both server ingest rows. It is higher on workstation ingest and fortunes (4 rows),
+  server fortunes (2) and the server JSON API page at 256.
+- **The benefit scales with allocation per request.** At 145 KB per request scopes add 149.5 % and
+  163.4 % under workstation GC and 49.1 % and 60.2 % under server GC; at 52 KB, 26.6 %, 31.2 %,
+  7.5 % and 7.2 %; at 21 KB, 9.0 %, 19.2 %, 3.1 % and −0.0 %; at 11 KB, 6.9 %, −2.5 %, 16.0 % and
+  8.7 %.
 - **Time paused is lower with scopes than out of the box in every row.** On the heavy request under
-  server GC at 256 in flight: 0.94 % paused with scopes, 20.45 % out of the box; p99 15.1 against
-  24.6 ms; peak resident memory 225 against 233 MB.
+  server GC at 256 in flight: 0.94 % paused with scopes, 21.01 % out of the box; p99 15.1 against
+  26.2 ms; peak resident memory 225 against 232 MB.
 - **At fixed load the p99 is lower in 11 of the 16 rows.** It is 174.03 against 3.79 ms at 75 % of
   the JSON API's rate under workstation GC and 1,347.09 against 3.43 ms at 75 % of the heavy
   request's under server GC. Five rows lose: workstation heavy at 50 % (4.93 against 2.24 ms) and
@@ -106,12 +107,13 @@ Heavy is a synthetic endpoint. The full rows for every load and every configurat
   50 % (27.44 against 5.60 ms) and ingest at 75 % (325.01 against 154.51 ms). The repetition spread
   is large: on the same rows stock's p99 spans up to 4,773 ms, and one scoped JSON API repetition at
   50 % hit 102.20 ms against a 2.33 ms median.
-- **Under a heap hard limit of 16 to 96 MB, taken from stock's own peak committed memory and
-  rounded up to 16 MB,** scopes are ahead in 15 of 16 rows, from +9.8 % to +177.4 %, and pause less
-  in all 16. The loss is server fortunes at 256 in flight under 48 MB: 74,446 against 74,816
-  requests per second, −0.5 %, still with less time paused (3.01 against 19.06 %).
+- **Under a heap hard limit of 16 to 96 MB, taken from stock under a 16 GB, non-binding hard limit
+  (the `stock-base` records) and rounded up to 16 MB,** scopes are ahead in 15 of 16 rows, from
+  +9.8 % to +177.4 %, and pause less in all 16. The one loss is server fortunes at 256 in flight
+  under 48 MB: 74,446 against 74,816 requests per second, −0.5 %, still with less time paused (3.01
+  against 19.06 %).
 - **Hand-tuned gen0 is a separate comparison, and it works.** Under server GC it raised throughput
-  and cut pause share in every row; under workstation GC it raised throughput in 6 of 8 and cut
+  and cut pause share in every row; under workstation GC it raised throughput in 7 of 8 and cut
   pause share in 7 of 8. It has to be chosen per workload and is not a default, which is why the
   headline is out of the box. Against it, scopes are still ahead in 10 of the 16 rows: all four
   heavy rows (for example 25,146 and 25,338 against 34,521 and 37,559 requests per second under
@@ -528,8 +530,10 @@ safe and are bounded by the wrong-hint rule. No product change was made for the 
 - **Runs:** 3 repetitions of each row, a fourth where the scoped row and a baseline were within 2 %;
   10 s of warm-up and 20 s measured per ASP.NET run, one run at a time under the campaign's
   exclusive machine lock. The fixed-load rate is 50 % or 75 % of out-of-the-box stock's largest
-  closed-loop rate, frozen in `rates.json`; the heap hard limit is out-of-the-box stock's peak
-  committed under the final harness, rounded up to 16 MB, frozen in `limits.json`.
+  closed-loop rate, frozen in `rates.json`. The heap hard limit is the peak committed memory of
+  stock under a 16 GB, non-binding hard limit (the `stock-base` records, whose small catalogues leave
+  11 to 88 MB), rounded up to 16 MB and frozen in `limits.json`; it is not the peak committed of the
+  out-of-the-box rows above, which is 150 to 228 MB.
 - **Figures:** median, with the minimum and maximum of the repetitions in brackets; n is the number
   of repetitions.
 - **Memory:** units of 2^20 bytes. Peak values are the server's `peakRssBytes` and
@@ -570,33 +574,21 @@ Workstation GC:
 
 | Shape, in flight | Out of the box: req/s; paused %; p99 ms | Scopes: req/s (min–max; n); change; paused %; p99 ms | Peak RSS / committed, MB: out of the box → scopes |
 |---|--:|--:|--:|
-| Heavy, 64 | 13,372 req/s; 44.62 %; 14.58 ms | 33,790 req/s (33,711–34,397; n=3); +152.7 %; 1.66 %; 5.88 ms | 176 / 170 → 172 / 162 MB |
-| Heavy, 256 | 13,980 req/s; 46.98 %; 44.99 ms | 36,821 req/s (36,722–37,616; n=3); +163.4 %; 2.34 %; 14.59 ms | 182 / 175 → 175 / 165 MB |
-| JSON API, 64 | 13,726 req/s; 22.02 %; 11.11 ms | 17,271 req/s (16,804–17,455; n=3); +25.8 %; 1.52 %; 9.64 ms | 177 / 177 → 179 / 173 MB |
-| JSON API, 256 | 13,610 req/s; 26.78 %; 38.97 ms | 17,399 req/s (17,058–17,704; n=3); +27.8 %; 2.13 %; 31.73 ms | 196 / 202 → 193 / 200 MB |
-| Ingest, 64 | 29,197 req/s; 16.78 %; 6.16 ms | 31,367 req/s (30,390–31,756; n=4); +7.4 %; 1.82 %; 6.08 ms | 167 / 157 → 190 / 172 MB |
-| Ingest, 256 | 30,002 req/s; 27.25 %; 17.65 ms | 35,113 req/s (34,954–35,394; n=3); +17.0 %; 3.02 %; 15.34 ms | 174 / 163 → 196 / 180 MB |
-| Fortunes, 64 | 63,354 req/s; 14.89 %; 2.64 ms | 67,295 req/s (66,290–69,307; n=3); +6.2 %; 2.34 %; 2.72 ms | 160 / 155 → 201 / 176 MB |
-| Fortunes, 256 | 77,480 req/s; 33.18 %; 6.92 ms | 74,367 req/s (71,979–74,373; n=3); −4.0 %; 3.95 %; 6.98 ms | 166 / 160 → 200 / 176 MB |
-
-Server GC:
-
-| Shape, in flight | Out of the box: req/s; paused %; p99 ms | Scopes: req/s (min–max; n); change; paused %; p99 ms | Peak RSS / committed, MB: out of the box → scopes |
-|---|--:|--:|--:|
-| Heavy, 64 | 22,838 req/s; 19.71 %; 9.67 ms | 34,521 req/s (34,194–34,994; n=3); +51.2 %; 0.52 %; 5.57 ms | 224 / 217 → 202 / 187 MB |
-| Heavy, 256 | 23,994 req/s; 20.45 %; 24.55 ms | 37,559 req/s (36,984–38,125; n=3); +56.5 %; 0.94 %; 15.06 ms | 233 / 224 → 225 / 201 MB |
-| JSON API, 64 | 16,464 req/s; 8.35 %; 10.06 ms | 17,542 req/s (15,858–17,649; n=4); +6.5 %; 1.12 %; 9.57 ms | 209 / 208 → 212 / 197 MB |
-| JSON API, 256 | 16,338 req/s; 12.79 %; 33.49 ms | 17,529 req/s (17,443–17,876; n=4); +7.3 %; 1.13 %; 31.87 ms | 230 / 234 → 246 / 243 MB |
-| Ingest, 64 | 31,395 req/s; 5.14 %; 6.13 ms | 31,714 req/s (31,316–31,906; n=4); +1.0 %; 1.42 %; 5.90 ms | 202 / 191 → 208 / 186 MB |
-| Ingest, 256 | 34,149 req/s; 10.08 %; 15.76 ms | 35,461 req/s (35,236–35,627; n=4); +3.8 %; 2.12 %; 15.87 ms | 190 / 179 → 210 / 186 MB |
-| Fortunes, 64 | 57,121 req/s; 25.90 %; 2.87 ms | 65,679 req/s (50,704–67,488; n=3); +15.0 %; 3.54 %; 2.79 ms | 156 / 150 → 181 / 168 MB |
-| Fortunes, 256 | 69,109 req/s; 10.05 %; 8.17 ms | 74,476 req/s (70,909–75,487; n=4); +7.8 %; 2.87 %; 7.36 ms | 182 / 174 → 189 / 176 MB |
+| Heavy, 64 | 23,146 req/s; 19.45 %; 9.37 ms | 34,521 req/s (34,194–34,994; n=3); +49.1 %; 0.52 %; 5.57 ms | 223 / 217 → 202 / 187 MB |
+| Heavy, 256 | 23,438 req/s; 21.01 %; 26.19 ms | 37,559 req/s (36,984–38,125; n=3); +60.2 %; 0.94 %; 15.06 ms | 232 / 223 → 225 / 201 MB |
+| JSON API, 64 | 16,317 req/s; 8.68 %; 10.24 ms | 17,542 req/s (15,858–17,649; n=4); +7.5 %; 1.12 %; 9.57 ms | 211 / 209 → 212 / 197 MB |
+| JSON API, 256 | 16,350 req/s; 13.05 %; 33.95 ms | 17,529 req/s (17,443–17,876; n=4); +7.2 %; 1.13 %; 31.87 ms | 211 / 218 → 246 / 243 MB |
+| Ingest, 64 | 30,748 req/s; 5.34 %; 6.35 ms | 31,714 req/s (31,316–31,906; n=4); +3.1 %; 1.42 %; 5.90 ms | 212 / 202 → 208 / 186 MB |
+| Ingest, 256 | 35,461 req/s; 7.10 %; 14.95 ms | 35,461 req/s (35,236–35,627; n=4); −0.0 %; 2.12 %; 15.87 ms | 210 / 200 → 210 / 186 MB |
+| Fortunes, 64 | 56,617 req/s; 26.15 %; 2.90 ms | 65,679 req/s (50,704–67,488; n=3); +16.0 %; 3.54 %; 2.79 ms | 156 / 150 → 181 / 168 MB |
+| Fortunes, 256 | 68,533 req/s; 9.65 %; 8.16 ms | 74,476 req/s (70,909–75,487; n=4); +8.7 %; 2.87 %; 7.36 ms | 182 / 174 → 189 / 176 MB |
 
 #### Heap hard limit
 
-The limit is out-of-the-box stock's peak committed memory under the same harness, rounded up to
-16 MB, so it lies between 16 and 96 MB. Every configuration started and completed with no
-out-of-memory.
+The limit is the peak committed memory of stock under a 16 GB, non-binding hard limit (the
+`stock-base` records: stock at the same harness but with small catalogues, 11 to 88 MB), rounded up
+to 16 MB; it lies between 16 and 96 MB and is not the out-of-the-box rows' 150 to 228 MB. Every
+configuration started and completed with no out-of-memory.
 
 Workstation GC:
 
@@ -659,29 +651,29 @@ Server GC:
 
 Stock with a fixed gen0 budget, the smallest and largest set to the same power of two, matched per
 row on the scoped run's peak resident memory. It answers "just give the GC more memory". It raised
-throughput and cut pause share in every server row; under workstation GC it raised throughput in 6
+throughput and cut pause share in every server row; under workstation GC it raised throughput in 7
 of 8 rows and cut pause share in 7 of 8, and it loses to stock on the heavy request at 256 in flight
-(4 MB, 11,702 against 13,980 requests per second) and on fortunes at 256 in flight (48 MB, −1.0 %).
-Because it has to be chosen per workload and is not a default, it is not the headline.
+(4 MB, 11,702 against 13,981 requests per second). Because it has to be chosen per workload and is
+not a default, it is not the headline.
 
-| GC, shape, in flight | Out of the box: req/s; paused % | Hand-tuned gen0: req/s (min–max; n); change; paused %; budget |
-|---|--:|--:|
-| Workstation, heavy, 64 | 13,372 req/s; 44.62 % | 16,471 req/s (16,350–16,548; n=3); +23.2 %; 37.07 %; 8 MB |
-| Workstation, heavy, 256 | 13,980 req/s; 46.98 % | 11,702 req/s (11,175–12,014; n=3); −16.3 %; 52.23 %; 4 MB |
-| Workstation, JSON API, 64 | 13,726 req/s; 22.02 % | 15,101 req/s (14,038–15,373; n=3); +10.0 %; 14.36 %; 8 MB |
-| Workstation, JSON API, 256 | 13,610 req/s; 26.78 % | 14,495 req/s (12,316–14,974; n=3); +6.5 %; 19.61 %; 8 MB |
-| Workstation, ingest, 64 | 29,197 req/s; 16.78 % | 31,679 req/s (30,923–33,000; n=4); +8.5 %; 3.32 %; 24 MB |
-| Workstation, ingest, 256 | 30,002 req/s; 27.25 % | 34,368 req/s (34,300–35,407; n=3); +14.6 %; 8.94 %; 16 MB |
-| Workstation, fortunes, 64 | 63,354 req/s; 14.89 % | 70,606 req/s (61,157–72,038; n=4); +11.4 %; 2.21 %; 32 MB |
-| Workstation, fortunes, 256 | 77,480 req/s; 33.18 % | 76,731 req/s (75,316–78,897; n=3); −1.0 %; 2.87 %; 48 MB |
-| Server, heavy, 64 | 22,838 req/s; 19.71 % | 25,146 req/s (24,819–25,693; n=3); +10.1 %; 14.75 %; 48 MB |
-| Server, heavy, 256 | 23,994 req/s; 20.45 % | 25,338 req/s (25,227–26,451; n=3); +5.6 %; 17.49 %; 64 MB |
-| Server, JSON API, 64 | 16,464 req/s; 8.35 % | 17,259 req/s (17,225–17,646; n=4); +4.8 %; 3.48 %; 48 MB |
-| Server, JSON API, 256 | 16,338 req/s; 12.79 % | 17,432 req/s (17,271–17,664; n=4); +6.7 %; 2.38 %; 64 MB |
-| Server, ingest, 64 | 31,395 req/s; 5.14 % | 31,675 req/s (31,533–32,596; n=4); +0.9 %; 1.90 %; 48 MB |
-| Server, ingest, 256 | 34,149 req/s; 10.08 % | 35,636 req/s (33,620–37,550; n=4); +4.4 %; 2.91 %; 48 MB |
-| Server, fortunes, 64 | 57,121 req/s; 25.90 % | 69,716 req/s (67,213–70,632; n=3); +22.0 %; 3.09 %; 24 MB |
-| Server, fortunes, 256 | 69,109 req/s; 10.05 % | 76,078 req/s (74,379–78,771; n=4); +10.1 %; 4.42 %; 32 MB |
+| GC, shape, in flight | Out of the box: req/s; paused %; peak RSS / committed, MB | Hand-tuned gen0: req/s (min–max; n); change; paused %; budget; peak RSS / committed, MB | Change in req/s |
+|---|--:|--:|--:|
+| Workstation, heavy, 64 | 13,542 req/s; 45.89 %; 175 / 166 MB | 16,471 req/s (16,350–16,548; n=3); +21.6 %; 37.07 %; 8 MB; 174 / 167 MB | +21.6 % |
+| Workstation, heavy, 256 | 13,981 req/s; 46.68 %; 181 / 175 MB | 11,702 req/s (11,175–12,014; n=3); −16.3 %; 52.23 %; 4 MB; 183 / 173 MB | −16.3 % |
+| Workstation, api, 64 | 13,638 req/s; 22.35 %; 176 / 176 MB | 15,101 req/s (14,038–15,373; n=3); +10.7 %; 14.36 %; 8 MB; 178 / 177 MB | +10.7 % |
+| Workstation, api, 256 | 13,262 req/s; 27.03 %; 197 / 205 MB | 14,495 req/s (12,316–14,974; n=3); +9.3 %; 19.61 %; 8 MB; 198 / 205 MB | +9.3 % |
+| Workstation, ingest, 64 | 28,771 req/s; 16.39 %; 166 / 157 MB | 31,679 req/s (30,923–33,000; n=4); +10.1 %; 3.32 %; 24 MB; 188 / 178 MB | +10.1 % |
+| Workstation, ingest, 256 | 29,465 req/s; 27.40 %; 174 / 164 MB | 34,368 req/s (34,300–35,407; n=3); +16.6 %; 8.94 %; 16 MB; 187 / 178 MB | +16.6 % |
+| Workstation, fortunes, 64 | 62,935 req/s; 15.01 %; 160 / 155 MB | 70,606 req/s (61,157–72,038; n=4); +12.2 %; 2.21 %; 32 MB; 187 / 181 MB | +12.2 % |
+| Workstation, fortunes, 256 | 76,270 req/s; 34.08 %; 166 / 160 MB | 76,731 req/s (75,316–78,897; n=3); +0.6 %; 2.87 %; 48 MB; 210 / 205 MB | +0.6 % |
+| Server, heavy, 64 | 23,146 req/s; 19.45 %; 223 / 217 MB | 25,146 req/s (24,819–25,693; n=3); +8.6 %; 14.75 %; 48 MB; 211 / 204 MB | +8.6 % |
+| Server, heavy, 256 | 23,438 req/s; 21.01 %; 232 / 223 MB | 25,338 req/s (25,227–26,451; n=3); +8.1 %; 17.49 %; 64 MB; 230 / 224 MB | +8.1 % |
+| Server, api, 64 | 16,317 req/s; 8.68 %; 211 / 209 MB | 17,259 req/s (17,225–17,646; n=4); +5.8 %; 3.48 %; 48 MB; 222 / 220 MB | +5.8 % |
+| Server, api, 256 | 16,350 req/s; 13.05 %; 211 / 218 MB | 17,432 req/s (17,271–17,664; n=4); +6.6 %; 2.38 %; 64 MB; 291 / 296 MB | +6.6 % |
+| Server, ingest, 64 | 30,748 req/s; 5.34 %; 212 / 202 MB | 31,675 req/s (31,533–32,596; n=4); +3.0 %; 1.90 %; 48 MB; 218 / 208 MB | +3.0 % |
+| Server, ingest, 256 | 35,461 req/s; 7.10 %; 210 / 200 MB | 35,636 req/s (33,620–37,550; n=4); +0.5 %; 2.91 %; 48 MB; 217 / 207 MB | +0.5 % |
+| Server, fortunes, 64 | 56,617 req/s; 26.15 %; 156 / 150 MB | 69,716 req/s (67,213–70,632; n=3); +23.1 %; 3.09 %; 24 MB; 180 / 173 MB | +23.1 % |
+| Server, fortunes, 256 | 68,533 req/s; 9.65 %; 182 / 174 MB | 76,078 req/s (74,379–78,771; n=4); +11.0 %; 4.42 %; 32 MB; 193 / 185 MB | +11.0 % |
 
 Against hand-tuned gen0, scopes still win on the allocation-heavy rows: under server GC at 145 KB,
 34,521 and 37,559 against 25,146 and 25,338 requests per second (+37.3 % and +48.2 %); at 52 KB,
@@ -725,22 +717,23 @@ possible follow-up. This is why the opt-in is not the default and why the headli
 
 **What it shows.**
 
-- **Against out of the box, scopes are ahead in 15 of the 16 closed-loop rows,** from +1.0 % to
-  +163.4 %, and pause less in every row. The loss is fortunes under workstation GC at 256 in
-  flight, −4.0 %, with a worse p99 (6.98 against 6.92 ms); its scopes reset (99.96 %), so it is the
-  fixed cost, not a wrong hint.
-- **On the small shapes part of the closed-loop gain is memory.** Peak resident memory is 23 to
-  41 MB higher than out of the box on workstation ingest and fortunes, 6 to 25 MB on their server
-  rows, and 2 to 16 MB on the JSON API page; the heavy request uses 4 to 22 MB less. Peak committed
-  memory is lower in 10 of the 16 rows. Hand-tuned gen0 is the like-for-like comparison, and the
-  back-off-off scopes are within 1.0 % of it on ingest and lose to it on fortunes (−2.1 % to
-  −5.8 %).
-- **The benefit scales with allocation per request:** +152.7 % and +163.4 % at 145 KB under
-  workstation GC, +51.2 % and +56.5 % under server GC, and no gain above +0.1 % at 21 KB or below
+- **Against out of the box, scopes are ahead in 14 of the 16 closed-loop rows,** from +3.1 % to
+  +163.4 %, and pause less in every row. Server ingest at 256 in flight is level (−0.0 %); the loss
+  is fortunes under workstation GC at 256 in flight, −2.5 %, with a slightly worse p99 (6.98 against
+  6.90 ms); its scopes reset (99.96 %), so it is the fixed cost, not a wrong hint.
+- **On the small shapes part of the closed-loop gain is memory.** Peak resident memory is 22 to
+  24 MB higher than out of the box on workstation ingest, 34 to 41 MB on workstation fortunes,
+  25 MB on server fortunes at 64 in flight and 35 MB on the server JSON API page at 256; the heavy
+  rows use 3 to 21 MB less. Peak committed memory is lower in 9 of the 16 rows (all four heavy
+  rows, three of the four JSON API rows and both server ingest rows). Hand-tuned gen0 is the
+  like-for-like comparison, and the back-off-off scopes are within 1.0 % of it on ingest and lose to
+  it on fortunes (−2.1 % to −5.8 %).
+- **The benefit scales with allocation per request:** +149.5 % and +163.4 % at 145 KB under
+  workstation GC, +49.1 % and +60.2 % under server GC, and no gain above +0.1 % at 21 KB or below
   against a hand-tuned budget.
 - **Time paused is lower with scopes than out of the box in every closed-loop and heap-limited row**
-  (0.52 to 5.50 % against 5.14 to 47.71 %).
-- **Fortunes at 256 in flight under workstation GC is the one closed-loop loss** (−4.0 %). It resets
+  (0.52 to 5.50 % against 5.34 to 47.71 %).
+- **Fortunes at 256 in flight under workstation GC is the one closed-loop loss** (−2.5 %). It resets
   almost every scope, so the loss is the fixed cost of the scope on about 11 KB of work.
 - **At fixed load, 5 of the 16 p99 rows lose:** workstation heavy at 50 % (+120.0 %), fortunes at
   50 % (+11.1 %) and 75 % (+62.4 %); server JSON API at 50 % (+390.0 %) and ingest at 75 %
@@ -758,8 +751,8 @@ possible follow-up. This is why the opt-in is not the default and why the headli
   can sit well off the scoped row's memory. The largest gap is the JSON API page under server GC at
   256 in flight: 290.6 MB against 245.6 MB with scopes. Memory is not the only difference: the 4 MB
   match on the heavy request under workstation GC at 256 in flight peaks at 183 MB against the
-  scoped 175 MB and is slower than stock (11,702 against 13,980 req/s), while the 64-in-flight match
-  is 8 MB and +23.2 %.
+  scoped 175 MB and is slower than stock (11,702 against 13,981 req/s), while the 64-in-flight match
+  is 8 MB and +21.6 %.
 - **The scoped and unscoped endpoints are the same handler;** the only difference is the scope
   around the synchronous work (the scoped heavy path is `/heavy-sync-open`, stock `/heavy-sync`).
 - **Odd repetitions** of requests per second (more than 5 % from their row's median) are listed in
@@ -773,9 +766,13 @@ possible follow-up. This is why the opt-in is not the default and why the headli
 - **Background GC is on in every row** (the default); the campaign did not record a per-window count
   for these shapes, so this document makes no claim about how often it ran.
 
-**Invalidated sets.** Four sets from the campaign are excluded, and none of their numbers appears
+**Invalidated sets.** Five sets from the campaign are excluded, and none of their numbers appears
 here:
 
+- `invalid-no-idle-sample/` (48 records, 13 December 16:34-16:59): the first stock closed-loop
+  session, before the driver recorded `cpu_idle_pct`. They carry the load average and an empty
+  other-lock-holder list but not the sample the owner's rule requires. Kept unmodified, not cited;
+  every closed-loop stock row was re-measured on 14 December with the full guard.
 - `invalid-contended/` (17 records, 13 December 15:06-15:33): measured beside the fixes worker's
   build and tests, so the machine was not exclusive.
 - `invalid-limit-harness/` (258 files): the server's own catalogues consumed part of the
@@ -816,7 +813,7 @@ scope. An inert enter costs 121.7 ns, because it allocates in gen0 with no scan,
 The fixed cost is why the shape range matters. Against a hand-tuned gen0 budget, scopes tie at
 21 KB per request (+0.1 % and −0.5 % under server GC) and win from 52 KB (+1.6 % and +0.6 % under
 server GC, +14.4 % and +20.0 % under workstation GC). Against out of the box they win at 21 KB
-(+1.0 % to +17.0 %) and lose once at 11 KB (−4.0 %). The break-even against hand-tuned gen0 is
+(+3.1 % to +19.2 %) and lose once at 11 KB (−2.5 %). The break-even against hand-tuned gen0 is
 therefore between 21 and 52 KB per request on this machine.
 
 ### Wrong hints
@@ -950,8 +947,8 @@ all fixed.
   bench3 sets both, and every hand-tuned record's `gen0Budget` equals the value it set.
 - **The heavy-request figures were replaced.** Earlier versions of this document led with the first
   campaign's figures for the heavy request. bench3 measured the same endpoint on the scoped build
-  together with three other request shapes: under server GC +51.2 % and +56.5 % against out of the
-  box, under workstation GC +152.7 % and +163.4 %. The framing changed with them: the heavy request
+  together with three other request shapes: under server GC +49.1 % and +60.2 % against out of the
+  box, under workstation GC +149.5 % and +163.4 %. The framing changed with them: the heavy request
   is the top of a range that falls to nothing at about 20 KB per request.
 - **The first campaign and bench2 are withdrawn as sources.** Their loops, await-first rows,
   switch-off and microbenchmark figures, and bench2's request shapes came from other builds and
@@ -971,7 +968,7 @@ all fixed.
   the hand-tuned budget the ingest request (21 KB) is a tie (−0.5 % to +2.2 %) and the fortunes
   request (11 KB) is 2.1 to 5.8 % slower, with a worse p99.
 - **The heavy request is synthetic.** The largest realistic shape measured, a JSON API page of
-  52 KB, gains 25.8 % and 27.8 % under workstation GC and 6.5 % and 7.3 % under server GC against out
+  52 KB, gains 26.6 % and 31.2 % under workstation GC and 7.5 % and 7.2 % under server GC against out
   of the box.
 - **A scope has a fixed cost,** about 0.3 microseconds on one thread, so it is for request-sized
   work. The enter-path microbenchmarks give the 1 KB and 100 KB figures.
@@ -1045,7 +1042,7 @@ all fixed.
    marking (a combined barrier; the concurrent mark skips scope regions). Is that acceptable?
 8. Which other platforms and configurations would be required first?
 9. Is the gain for allocation-heavy request work worth the mechanism's cost? The gain is large at
-   145 KB per request, 25.8 % and 27.8 % for a JSON API page under workstation GC, and nothing at
+   145 KB per request, 26.6 % and 31.2 % for a JSON API page under workstation GC, and nothing at
    about 21 KB and below.
 
 ## Future work
@@ -1085,18 +1082,17 @@ scope around an `await` can reset. See "Ownership and `await`".
 ## Where each headline number comes from
 
 Every figure in this document comes from the per-run records in
-`artifacts/arena/bench3/runs/` of the measurement checkout (commit `046d2fd438a`, which also holds
+`artifacts/arena/bench3/runs/` of the measurement checkout (commit `e13a762faab`, which also holds
 `src/tests/GC/Arena/aspnet/results/bench3.md`). Each record is one run and carries `fl` (GC mode),
 `shape`, `load`, `cfg`, `rate`, `limit_mb`, `gen0_mb`, `ok`, `other_lock_holders`, `cpu_idle_pct`,
 the client's `rps` and `latP99Us`, the server's `pauseShareWall`, `peakRssBytes` and
 `peakCommittedBytes`, and `arena.resetShare`. A figure is the median of the repetitions of one
 (row, configuration), with the minimum and maximum across them.
 
-The rows used are the campaign's, so the filter drops `probe-` and `check-` records (single-run
-probes and checks, not repetitions), `recheck-` records (a same-session stock control, cited only in
-"The per-call-site back-off"), and every record that is not `ok` or holds another lock. The
-closed-loop stock rows predate the idle sample and are kept because their lock list is empty and
-their load average is recorded (see "Method"). This recomputes any number in this document:
+The rows used are the campaign's. Each cited record is `ok`, holds no other lock and carries
+`cpu_idle_pct`; the filter drops `probe-` and `check-` records (single-run probes and checks, not
+repetitions) and `recheck-` records (a same-session stock control, cited only in "The per-call-site
+back-off"). This recomputes any number in this document:
 
 ```python
 import glob, json, statistics as st
@@ -1104,10 +1100,7 @@ recs = [json.load(open(f)) for f in glob.glob("artifacts/arena/bench3/runs/*.jso
         if not f.endswith(".client.json")]
 def usable(d):
     if d["name"].startswith(("probe-", "check-", "recheck-")): return False
-    if not d["ok"] or d["other_lock_holders"]: return False
-    if d.get("cpu_idle_pct") is not None: return True
-    return d["cfg"] == "stock" and d.get("shape") and d["load"] in ("c64", "c256") \
-        and d.get("rate") is None and d.get("limit_mb") is None
+    return bool(d["ok"]) and not d["other_lock_holders"] and d.get("cpu_idle_pct") is not None
 g = [d for d in recs if usable(d)]
 rows = {}
 for d in g:
@@ -1122,16 +1115,17 @@ for k, xs in sorted(rows.items()):
 ```
 
 A percentage is `100 * (scopes / baseline - 1)` on those medians. `rates.json` freezes the fixed-load
-rates and `limits.json` the per-row heap limits; both are derived from out-of-the-box stock's own
-medians, so they are reproducible from the same records.
+rates (from out-of-the-box stock's largest closed-loop rate) and `limits.json` the per-row heap
+limits (from the `stock-base` records' peak committed memory, rounded up to 16 MB). Both are
+reproducible from the same records.
 
 | Number in this document | Configuration and rows | Records, or how to get it |
 |---|---|---|
 | closed loop: every figure of the summary table, of "Closed loop" and of the draft's closed-loop tables (heavy, JSON API, ingest, fortunes; 64 and 256 in flight; both GC modes) | out of the box (`cfg=stock`) and scopes (`cfg=on-fix-nobackoff`), same row | per run: `wks-bgc-<shape>-c64-stock-r<n>` and `…-c256-…` against `wks-bgc-<shape>-c64-on-fix-nobackoff-r<n>` and `…-c256-…` (and `svr-bgc-…`); columns `client.rps`, `server.pauseShareWall`, `client.latP99Us`, `server.peakRssBytes`, `server.peakCommittedBytes` |
-| heap hard limit: limits 16 to 96 MB and every figure under "Heap hard limit" | out of the box (`cfg=stock-lim`) and scopes (`cfg=on-fix-nobackoff-lim`), same `limit_mb` | `…-stock-lim<limit>-r<n>` and `…-on-fix-nobackoff-lim<limit>-r<n>`; limits and `stock_peak_committed_mb` in `limits.json` |
+| heap hard limit: limits 16 to 96 MB and every figure under "Heap hard limit" | out of the box (`cfg=stock-lim`) and scopes (`cfg=on-fix-nobackoff-lim`), same `limit_mb` | `…-stock-lim<limit>-r<n>` and `…-on-fix-nobackoff-lim<limit>-r<n>`; `limits.json` holds each limit and `stock_peak_committed_mb`, which is the median peak committed of the `…-stock-base-lim16384-r<n>` records |
 | fixed load: rates and every p99 under "Fixed load at 50 % and 75 %" | out of the box (`cfg=stock`) and scopes (`cfg=on-fix-nobackoff`) at `rate` 6,990, 10,485, 6,863, 10,294, 15,001, 22,502, 38,740, 58,110 (workstation) and 11,997, 17,996, 8,246, 12,370, 16,927, 25,391, 34,733, 52,100 (server) req/s | `…-l50-stock-r<n>` and `…-l75-…` against `…-l50-on-fix-nobackoff-r<n>` and `…-l75-…`; `rates.json` holds the rate per shape; p99 is `client.latP99Us` |
 | hand-tuned gen0: every figure under "Side comparison" | `cfg=tuned`, same row; stock column is `cfg=stock` | `…-tuned<mb>-r<n>`; the budget is the digits after `tuned` and equals `gen0Budget` and `gen0_max_reported` in the record |
-| scopes beat out of the box in 15 of 16 closed-loop rows, +1.0 % to +163.4 %; pause lower in all 16; committed lower in 10 of 16 | the closed-loop rows above | the same 16 pairs |
+| scopes beat out of the box in 14 of 16 closed-loop rows, +3.1 % to +163.4 % (server ingest at 256 is level at −0.0 %); pause lower in all 16; committed lower in 9 of 16 (all four heavy rows, three of the four JSON API rows, both server ingest rows) | the closed-loop rows above | the same 16 pairs |
 | 15 of 16 heap-limited rows ahead, +9.8 % to +177.4 %; server fortunes 256 at 48 MB −0.5 % | the heap-limit rows above | `svr-bgc-fortunes-c256-stock-lim48-r*` 74,816 against `svr-bgc-fortunes-c256-on-fix-nobackoff-lim48-r*` 74,446 |
 | p99 lower in 11 of 16 fixed-load rows; the five losses (+120.0 %, +11.1 %, +62.4 %, +390.0 %, +110.3 %) | the fixed-load rows above | the same pairs |
 | 99.75 to 99.98 % of scopes reset | every scoped row | `arena.resetShare`; the minimum is `svr-bgc-api-c64-on-fix-nobackoff-lim64-r*` at 0.99747, the maximum `wks-bgc-fortunes-l50-on-fix-nobackoff-r*` at 0.99979 |
@@ -1141,7 +1135,7 @@ medians, so they are reproducible from the same records.
 | small shapes within 1.8 % of a same-session stock with the opt-in back-off; ingest −1.1 % and −1.8 %; server fortunes at 16 MB −8.9 % (51,046 against 56,057) | `cfg=on-fixsite` against `recheck-…-stock` | `…-on-fixsite-r*` and `…-on-fixsite-lim16-r*` against `recheck-…-stock-r*`; the cause's counters are in those records (`gen0Budget`, `server.gen0Count`, `peakCommittedBytes`) |
 | client scheduler lateness: 1.25 ms median, 12.35 ms largest; due-to-send 1.49 ms median, 1,361.15 ms largest | the 80 fixed-load rows (5 configurations × 4 shapes × 2 rates × 2 GC modes) | median per row of `client.schedLagP99Us` and `client.sendLagP99Us`, then median and maximum of those 80 medians; the largest due-to-send is `wks-bgc-fortunes-l75-on-fix-nobackoff-r*` |
 | odd repetitions (for example 50,704 against 65,679 req/s; 102.20 against 2.33 ms) | the rows named in `bench3.md` under "Odd repetitions" | the `-r<n>` records named there; they are kept in the medians |
-| invalidated sets (contended, limit harness, ingest GET, dump under limit) | excluded folders, see "Invalidated sets" | `invalid-contended/`, `invalid-limit-harness/`, `invalid-ingest-get/`, `invalid-dump-under-limit/`; no `ok` record from them is cited |
+| invalidated sets (no idle sample, contended, limit harness, ingest GET, dump under limit) | excluded folders, see "Invalidated sets" | `invalid-no-idle-sample/`, `invalid-contended/`, `invalid-limit-harness/`, `invalid-ingest-get/`, `invalid-dump-under-limit/`; no `ok` record from them is cited |
 | acceptance counts and test-tree results | the campaign's output, not bench3 | `src/tests/GC/Arena/verify/acceptance.sh` output for `8877dae3d02` and the cleanup commits; notes (r) to (v) |
 | every other number | the notes section cited next to it | — |
 
