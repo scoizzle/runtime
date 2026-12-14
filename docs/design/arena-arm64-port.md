@@ -522,13 +522,28 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
   with recorded escapes, and there is no arm64 `JIT_ByRefWriteBarrier`; R2R
   `WriteBarrier`/`CheckedWriteBarrier`/`BulkWriteBarrier` map to
   `CORINFO_HELP_ASSIGN_REF`/`CHECKED_ASSIGN_REF`/`BULK_WRITEBARRIER` in
-  `readytorunhelpers.h`. The corruption is read by an unscoped thread from
-  shared `Regex` state, so the leading suspect is a shared `Regex` cache object
-  created inside a scope and freed after a reset: `Regex.RegexReplacementWeakReference`
-  stores a new `WeakReference` into the gen2 `Regex` field with
-  `Interlocked.CompareExchange` and then sets its target through a weak handle;
-  when the weak reference already has a matching target no handle write happens
-  on later in-scope calls. Not confirmed.
+  `readytorunhelpers.h`. The R2R root with `DOTNET_ReadyToRun=0` (the same R2R
+  CoreLib JITted as IL) is **100/100 clean**, so the residual is in precompiled
+  code, not in the library or the runtime build.
+  Minimal repro `CasWeak` (inside a scope: `Interlocked.CompareExchange` of a
+  Node into a static, `Interlocked.Exchange`, a plain static store, a new
+  `WeakReference<Node>`, `GCHandle.Alloc(Weak)`, and CAS + weak reference /
+  CAS + weak handle together, then reading from an unscoped thread after
+  churn and GCs) passes on **IL and R2R**: every case folds with
+  `escaped=1` (the escape trace shows `Interlocked.CompareExchange` reaching
+  the C++ FCall and `ErectWriteBarrier`, path `erect`). Pool rent/store/return
+  and single-threaded Regex paths also fold on R2R.
+  So the simple CAS/weak/handle class records. The residual failure is still
+  an `AccessViolationException` / `NullReferenceException` in `Program.Digest`
+  / `Regex` on R2R with no oracle MISS (observed once in 80 oracle runs).
+  Oracle coverage gap found while chasing this: `arena_check_contract` walks
+  heap objects and `arena_check_strict` scans the closing thread's roots
+  (stack, thread statics, exceptions, GCFrames) and all handles, but **not the
+  process-wide statics** (`SystemDomain::EnumAllStaticGCRefs`); a reference
+  published into a plain static through an unrecorded store is therefore
+  invisible to the oracle as well, which fits "no MISS". The next step is to
+  scan statics in the oracle and to find the precompiled CoreLib store that
+  does not record. Not confirmed.
 - **`ArenaCloseCheck` `site-tier` OutOfMemoryException** (seen once in 3 runs):
   `MakeChain` fails to allocate inside `TestSiteTier`, which folds ~10k 4 MB
   regions in 1.5 s while folds are charged only for used bytes (the
