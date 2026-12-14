@@ -7927,10 +7927,13 @@ bool gc_heap::arena_check_region_objects (heap_segment* region, int align_const,
                             (void*)o, (void*)method_table (o), size (o), (size_t)((uint8_t*)poo - o), (void*)poo, (void*)child);
                         {
                             heap_segment* dbgc = region_of ((uint8_t*)child);
-                            fprintf (stderr, "  child region=%p flags=0x%x escByte=%u arenaSafe=%d head=%p tail=%p\n",
-                                (void*)get_region_start (dbgc), (unsigned)dbgc->flags,
+                            heap_segment* dbgh = region_of ((uint8_t*)o);
+                            fprintf (stderr, "  child region=%p flags=0x%x gen=%d escByte=%u arenaSafe=%d | holder region=%p flags=0x%x gen=%d arenaP=%d inScopeRegions=%d\n",
+                                (void*)get_region_start (dbgc), (unsigned)dbgc->flags, (int)heap_segment_gen_num (dbgc),
                                 (unsigned)arena_escape_byte (dbgc), (int)arena_safe_p,
-                                (void*)arena->head, (void*)arena->tail);
+                                (void*)get_region_start (dbgh), (unsigned)dbgh->flags, (int)heap_segment_gen_num (dbgh),
+                                (int)((dbgh->flags & heap_segment_flags_arena) != 0),
+                                (int)((dbgh == arena->head) || (heap_segment_next (dbgh) != nullptr)));
                         }
                         fflush (stderr);
                         FATAL_GC_ERROR();

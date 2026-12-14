@@ -3695,6 +3695,12 @@ gc_heap::init_gc_heap (int h_number)
         // Open instead (docs/design/arena-arm64-port.md).
         if (!arena_initialize_escape_table())
             return 0;
+#elif defined(TARGET_ARM64) && defined(TARGET_UNIX)
+        // Test-only discriminator (GCArenaInstallAtStartup): install at startup,
+        // the x64 way, to tell an install-visibility problem from a store-path
+        // problem (docs/design/arena-arm64-port.md).
+        if (GCConfig::GetGCArenaInstallAtStartup() && !arena_initialize_escape_table())
+            return 0;
 #endif // TARGET_AMD64 && TARGET_UNIX
 #endif //ARENA_SCOPES
         stomp_write_barrier_initialize(
@@ -3708,6 +3714,22 @@ gc_heap::init_gc_heap (int h_number)
 #endif //MULTIPLE_HEAPS || USE_REGIONS
         );
 #ifdef ARENA_SCOPES
+#if defined(TARGET_ARM64) && defined(TARGET_UNIX)
+        // Test-only: the barrier was selected above; install the arena flavour
+        // now (argument: the EE is still suspended and no managed code has run).
+        if (GCConfig::GetGCArenaInstallAtStartup() && (g_gc_arena_escape_table != nullptr))
+        {
+            WriteBarrierParameters arenaArgs = {};
+            arenaArgs.operation = WriteBarrierOp::InstallArenaEscapeBarrier;
+            arenaArgs.is_runtime_suspended = true;
+            arenaArgs.arena_escape_table = g_gc_arena_escape_table;
+            arenaArgs.lowest_address = g_gc_lowest_address;
+            arenaArgs.highest_address = g_gc_highest_address;
+            GCToEEInterface::StompWriteBarrier (&arenaArgs);
+            g_arena_escape_barrier_installed = arenaArgs.arena_escape_barrier_installed;
+            g_arena_escape_uncovered = arenaArgs.arena_escape_uncovered;
+        }
+#endif // TARGET_ARM64 && TARGET_UNIX
         if (g_gc_arena_escape_table != nullptr)
         {
             arena_note_escape_barrier (g_arena_escape_barrier_installed, g_arena_escape_uncovered);

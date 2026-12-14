@@ -489,38 +489,33 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
 ## 7. Open items
 
 - **Intermittent SIGSEGV in `ArenaRegex` (multi-threaded sub-test), OPEN.**
-  Bisect (50 runs each, `DOTNET_gcServer=0 DOTNET_gcConcurrent=0`): stock arm64
-  switches off 50/50; port switches off 50/50; unsafe reuse is not a control
-  (it fails by that mode's contract); safe reset after the install fixes: IL
-  38 pass / 9 crash / 3 fail, R2R 44 pass / 6 crash per 50. Every crash is the
-  GC's gen2 card scan (`mark_through_cards_for_segments` ->
-  `mark_object_simple1` -> `MethodTable::GetLoaderAllocatorObjectForGC`).
-  At `GCArenaVerifyClose=1` MISS the referenced object's region has
-  `escByte=1` (CLEAN) and `arenaSafe=1`, so the escape byte was never touched:
-  the store did not reach the barrier. The reported holders vary
-  (`size 4120` at slot +0x120/+0x340/+0x2a0 — a 512-element reference array,
-  the thread-statics array per the attribution `System.Object[]@threadstatic-base-of:...`;
-  a 456-byte object at +0x60).
-  Store-path audit on arm64 (all recorded): there is no
-  `JIT_ByRefWriteBarrier`/`CORINFO_HELP_ASSIGN_BYREF` in this tree; byref and
-  struct-with-ref stores lower to `CORINFO_HELP_CHECKED_ASSIGN_REF` or
-  `CORINFO_HELP_ASSIGN_REF` for the ref word plus raw stores for the int words
-  (disasm of `StructListBuilder<ReadOnlyMemory<char>>:GrowAndAdd`,
-  `SharedArrayPool<ReadOnlyMemory<char>>:Return`/`InitializeTlsBucketsAndTrimming`,
-  `RegexReplacement:ReplacementImpl`, all with `DOTNET_TieredCompilation=0`);
-  the checked barrier lives in the copied region and branches into the patched
-  `JIT_WriteBarrier`, so it runs the arena flavour; `Array.Copy` and
-  `CORINFO_HELP_BULK_WRITEBARRIER` -> `Buffer_BulkMoveWithWriteBarrierInternal`
-  -> `InlinedMemmoveGCRefsHelper`/`InlinedSetCardsAfterBulkCopyHelper` (arena
-  hook present); handles (`HndNoteArenaEscape`), sync blocks, `ErectWriteBarrier`
-  and Interlocked (ArenaEscape test) record. Minimal probes (direct ROM element
-  store, byref to array element/static field, `Array.Copy` into a pooled array,
-  pool rent/store/return with a warm gen2 pool, single-threaded Regex
-  operations) all fold with a recorded escape.
-  Fixed on the way: two first-Open races (concurrent installs creating two
-  escape tables and swapping twice; transient install failure latching before
-  the region barrier is selected) — committed, they took the failure rate down
-  but did not remove it.
+  Discriminators run on the lead's instruction (50 runs each, `--only threads`
+  and full test, workstation non-concurrent):
+  - **A, install visibility**: a test-only knob `GCArenaInstallAtStartup`
+    (off by default; GC creates the table and installs the arena barrier at
+    startup the x64 way, via a second `InstallArenaEscapeBarrier` stomp right
+    after `stomp_write_barrier_initialize`). It did **not** go clean and was
+    **worse**: 28/50 pass, 2 fail, 20 crash (vs 35-38 pass with the first-Open
+    install), while single-threaded `--only results` was 10/10 clean with the
+    knob. So "the in-place patch is not seen by some thread/core" is not
+    supported.
+  - **B, holder history**: the MISS print now includes the holder's region,
+    flags, generation and arena bit, and the child's region. At a MISS:
+    `child region flags=0x1000 gen=2 escByte=1 arenaSafe=1` (a clean arena
+    region) and `holder region flags=0x0 gen=1 arenaP=0` — the holder is an
+    ordinary gen1 region, not a folded or promoted arena region, and no stale
+    arena flags are involved. B's suspects are ruled out.
+  Default first-Open install, 50 runs, IL: 35 pass / 1 fail / 14 crash; R2R:
+  38 pass / 3 fail / 9 crash. Earlier 50-run batches in the same state varied
+  between 38 and 44 passes, so the rate is timing-dependent, about 1 in 5.
+  Store-path audit (unchanged): every arm64 store entry point records (no
+  `JIT_ByRefWriteBarrier` in this tree; struct/byref stores use
+  `CHECKED`/`UNCHECKED_ASSIGN_REF` with disasm; `Array.Copy` and
+  `CORINFO_HELP_BULK_WRITEBARRIER` go through the hooked C++ helper; handles,
+  sync blocks, `ErectWriteBarrier`, Interlocked and thread-static stores all
+  route through the patched copy or a hooked path). Minimal probes all fold
+  with a recorded escape. Still unexplained: a heap store of a clean-arena
+  object that never reached the barrier, only under 8-thread Regex work.
 
 - **ReadyToRun (E3) works on this port** for a CoreLib crossgen'd with the
   build's crossgen2 (§6). Not covered: R2R framework assemblies other than
