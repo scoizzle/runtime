@@ -1,16 +1,13 @@
 # Arena scopes on arm64: the osx-arm64 port
 
-**Status:** in progress. The portable half of the prototype now builds on
-osx-arm64. The JIT write barrier, which is what makes safe reset possible, is
-not built yet: the desktop thread has now specified how it must be installed
-(a swap at the first scope Open, never at startup, §3.1), and the body plus the
-swap are waiting on the details that will land in `arena-arm64-base`. With
-`DOTNET_GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1 GCArenaSafeReset=1`, no
-scope opens and the first attempted Open says so once on stderr. With the
-switches off, or on with no scope ever opened, nothing runs on a store or
-allocation path that did not run before and no table is allocated (the one
-always-on item is the close check's thread-local state, see the zero-cost
-checklist).
+**Status:** the arm64 port of safe reset is in, built and tested natively on
+osx-arm64 (Release): the escape-recording barrier is swapped in at the first
+scope Open, never at startup, per §3.1. With the switches off, or on with no
+scope ever opened, the barrier and the allocator are stock; the cost that
+remains in that state is documented in the zero-cost checklist (§5). The
+safe-reset tests pass except `ArenaCloseCheck --only threadstatic`, which folds
+by escape instead of by root (§7), and `ArenaRouting` with reuse off, which
+fails its accounting sub-test identically on stock arm64.
 
 Base: `arena-scopes` @ `04668da72e9` (the head of PR #1). `arena-arm64-base`
 had not been pushed when this work started (`git ls-remote --heads
@@ -235,6 +232,40 @@ first would be guessing at an interface that may be thrown away.
     runtime flag it already consults, and counting what that costs on the
     workloads in `TESTING.md`.
 
+### 3.4 What was built (the answer to "3f or 3g")
+
+**3f, the integrated flavour**, on arm64:
+
+- `vm/arm64/patchedcode.S`: `JIT_WriteBarrier_Arena_Byte_Region64` and
+  `JIT_WriteBarrier_Arena_Bit_Region64`, composed from the stock macros plus
+  `WRITE_BARRIER_ARENA_ESCAPE_STUB` (escape byte check before the ephemeral
+  and region early exits, release store `stlrb` of `GC_ARENA_ESC_STORE`, then
+  the card-table update; 24 bytes in the literal table for the escape table).
+- `WriteBarrierManager`: two new barrier types, `SwitchToArenaBarrier` (only
+  with the runtime suspended), and the escape-table literal entry updated only
+  while an arena flavour is installed.
+- `WriteBarrierOp::InstallArenaEscapeBarrier` (gcinterface.h, gcenv.ee.cpp) ->
+  `ArenaInstallEscapeBarrier()`; the GC calls it from
+  `gc_heap::arena_install_escape_barrier()` on the first Open
+  (`arena_enter`), after `arena_initialize_escape_table()`, under the oracle's
+  suspension (`arena_verify_suspend`/`arena_verify_restart`).
+- `arena_enter` keeps the `_ASSERTE` that the table exists and the barrier is
+  installed before any scope gets memory.
+
+That is a deliberate difference from the x64 prototype: arm64 never selects
+the arena barrier from `NeedDifferentWriteBarrier`; only `SwitchToArenaBarrier`
+does. 3g (a prefix stub retargeting the helpers) was not used: retargeting the
+JIT helper table does not affect code already jitted, while patching the
+barrier copy in place (what 3f does) does.
+
+Also done with the barrier: `FEATURE_ARENA_ESCAPE_HOOKS` is on for arm64 (the
+handle / bulk-copy / sync-block / `ErectWriteBarrier` hooks; each tests the
+escape table, one predictable branch, **not zero** when off as promised in
+§5); arm64 declares close-check shortcut 1 (call-site SP), not shortcut 2;
+the escape byte is stored with release ordering (`stlrb`, `VolatileStore`)
+after an intermittent multi-threaded SIGSEGV in `ArenaRegex` that the plain
+store produced on arm64 (C8).
+
 ## 4. Alloc helpers
 
 Nothing in the prototype's allocation fast path is x64-specific, which is why
@@ -265,6 +296,11 @@ table (`SetJitHelperFunction`).
   creates an escape table at startup and nothing asks the EE about a barrier
   (`gc.cpp`'s startup install is x64-only). The arm64 table and barrier are for
   the first Open, per §3.1, so on-but-never-opened is stock too.
+- **Also always on with the feature off on arm64:** the four C++ store hooks
+  now compiled there (`gchelpers.inl` bulk copy, `ErectWriteBarrier`,
+  `syncblk.cpp`, plus the pre-existing GC handle hook): one predictable load
+  of the null escape table and branch per call. Non-zero, by design of this
+  port; the desktop audit's gating is what removes it.
 - **The one cost that is always on:** compiling the close check on arm64
   allocates its thread-local tables for every thread even with the switches
   off: the per-site back-off table (32 x 16 bytes) and the site frame cache
@@ -310,7 +346,8 @@ all went through it. Nothing was run on x64.
 |---|---|---|
 | The seven test programs above, no arena switches | exit 100, 7/7 (scopes inert) | exit 100, 7/7; output **byte-identical** to stock for all seven |
 | `ArenaRouting` `ArenaReuse` `ArenaRegex` `ArenaMisuse` with `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1 GCArenaSafeReset=0` (unsafe reuse, no barrier needed) | `ArenaReuse`: `PASS active=True reuse=True tests=12`; `ArenaRouting` exit 100 | same: `PASS active=True reuse=True tests=12`, `ArenaRouting` exit 100 |
-| `ArenaReuse`, `ArenaEscape`, `ArenaCloseCheck`, `ArenaRegex`, `ArenaMisuse` with `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1 GCArenaSafeReset=1` (their `.csproj` settings; `ArenaRouting`'s own project sets safe reset to 0 and is in the row above) | four **fail**: "enter returned False", "the scope did not open", "20 clean scopes reset 0 times"; `ArenaMisuse` exits 139 under the unsafe mode it falls back to | **same results**, plus one line on stderr from the first attempted Open: `ARENA SAFE RESET OFF: no escape-recording write barrier is installed on this target; no scope opens` |
+| Safe reset, the `.csproj` settings (`GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1 GCArenaSafeReset=1`): `ArenaReuse`, `ArenaEscape`, `ArenaCloseCheck`, `ArenaRegex`, `ArenaMisuse`, plus `ArenaBarrierCopyOff`/`On` with `UseGCWriteBarrierCopy=0/1` | **all fail** (no barrier on stock arm64): "the scope did not open", "20 clean scopes reset 0 times", SIGSEGV in `ArenaMisuse` under the unsafe fallback | `ArenaReuse` **PASS** 12/12 (`active=True reuse=True`); `ArenaEscape` **PASS** 13/13; `ArenaRegex` **PASS** 5/5 (6 of 6 runs, 79996 closes / 50443 resets, 0 misses); `ArenaMisuse` **PASS** 33/33; `ArenaBarrierCopyOff`/`On` **PASS**; `ArenaCloseCheck` 11 of 12 sub-tests, `--only threadstatic` fails its counter check (§7) |
+| `ArenaRouting` with its `.csproj` settings (reuse off, safe reset off) | fails `accounting: no gen0 GC within 8364032 bytes after exit` | **identical failure** on port and stock arm64: pre-existing in the prototype on this platform, not a regression |
 
 | A probe that allocates 1.6 M objects and never opens a scope, switches off vs `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1 GCArenaSafeReset=1` (the "on but never opened" arm of §3.1) | `sum=1600000 gen0=9 total=True`, exit 100 | identical output, exit 100, and **no stderr**: nothing opened a scope, so on arm64 no table was allocated and no barrier was touched |
 
@@ -360,6 +397,28 @@ DOTNET_GCArenaSafeReset=1 $CRR/corerun out/ArenaCloseCheck.dll
 ```
 
 ## 7. Open items
+
+- **`ArenaCloseCheck --only threadstatic`** (1 of 12): the scope folds and the
+  object is intact, but it folds by *escape* (`escaped=1`) instead of by a
+  *root* (`rootFolds=0`), so the sub-test's counter assertion fails. On the
+  first store into `TSLast` on a test thread the grown thread-statics array was
+  allocated in gen0 while the old one was in the scope region (the escaping
+  store is the element copy in `GetThreadLocalStaticBase`, via
+  `ErectWriteBarrier`), so the barrier records an escape before the close
+  check sees the root. Not diagnosed further; it is a placement difference,
+  not a safety failure (the scope folds).
+- **ReadyToRun (E3) is untested**: all runs use the IL-only
+  `System.Private.CoreLib`. Shipped CoreLibs are precompiled and bind
+  `READYTORUN_HELPER_WriteBarrier`; whether they see a barrier swapped in after
+  load is the open question from the arch plan, now answerable on this port.
+- **The close-check call-site-SP shortcut on arm64 is enabled on a source
+  reading**, not on a written-up safety case like the x64 one; and the site
+  cache stays off. Both need the review the x64 shortcuts got.
+- **No escape-trace call-out in the arm64 barrier** (`GCArenaEscapeTrace` shows
+  only the C++ hook paths on arm64). Diagnostics only.
+- **Interpreter and conservative stack scanning** are still unsound on this
+  branch on x64 and arm64 alike (design doc); the close check needs those
+  guards before resets are claimed safe for them.
 
 - The write barrier (§3), including the ReadyToRun question and the
   weak-ordering review of the escape byte.
