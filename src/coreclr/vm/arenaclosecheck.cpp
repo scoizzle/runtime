@@ -69,6 +69,10 @@
 #include "frames.h"
 #include "stackwalk.h"
 #include "eetwain.h"
+#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+#include <minipal/cpufeatures.h>
+#include <immintrin.h>
+#endif
 
 int ArenaCloseCheck::s_enabled = -1;
 
@@ -238,6 +242,58 @@ namespace
         return ScanWords(check, p, end, hits, hitCount);
     }
 
+    // -1 unknown, 0 no AVX2, 1 AVX2 (the CPU has it and the OS saves its
+    // state). Asked once: the query runs CPUID, which is slow and traps to
+    // the hypervisor in a virtual machine.
+    int s_avx2 = -1;
+
+    bool UseAvx2()
+    {
+        LIMITED_METHOD_CONTRACT;
+        int state = s_avx2;
+        if (state < 0)
+        {
+            state = ((minipal_getcpufeatures() & XArchIntrinsicConstants_Avx2) != 0) ? 1 : 0;
+            s_avx2 = state;
+        }
+        return (state != 0);
+    }
+
+    // The same scan, eight words per step, where the CPU has AVX2 (ScanStack
+    // is the path everywhere else). The test of a word is the scalar one,
+    // word - lo <= span as unsigned: AVX2 has no unsigned 64-bit compare, so
+    // the sign bit of both sides is flipped and they are compared as signed; a
+    // lane is all ones when its word is outside the range. A step with a word
+    // inside goes through ScanWords, as in ScanStack, so the hits and their
+    // order are the same. Measured against the four-word loop, K closes a
+    // second of a resetting 1 KB scope: STRIP-NOTES (w).
+    __attribute__((target("avx2")))
+    size_t ScanStackAvx2(const ArenaCheck* check, TADDR* p, TADDR* end, TADDR* hits)
+    {
+        LIMITED_METHOD_CONTRACT;
+        const __m256i bias = _mm256_set1_epi64x((long long)0x8000000000000000ull);
+        const __m256i lo = _mm256_set1_epi64x((long long)(TADDR)check->lo);
+        const __m256i limit = _mm256_xor_si256(_mm256_set1_epi64x((long long)check->span), bias);
+        const __m256i ones = _mm256_set1_epi64x(-1);
+        size_t hitCount = 0;
+        while (end - p >= 8)
+        {
+            __m256i a = _mm256_xor_si256(_mm256_sub_epi64(_mm256_loadu_si256((const __m256i*)(p + 0)), lo), bias);
+            __m256i b = _mm256_xor_si256(_mm256_sub_epi64(_mm256_loadu_si256((const __m256i*)(p + 4)), lo), bias);
+            __m256i outside = _mm256_and_si256(_mm256_cmpgt_epi64(a, limit), _mm256_cmpgt_epi64(b, limit));
+            if (!_mm256_testc_si256(outside, ones))
+            {
+                hitCount = ScanWords(check, p, p + 8, hits, hitCount);
+                if (hitCount > ARENA_MAX_HITS)
+                {
+                    return hitCount;
+                }
+            }
+            p += 8;
+        }
+        return ScanWords(check, p, end, hits, hitCount);
+    }
+
     // Returns GC_ARENA_CLOSE_* flags.
     uint32_t RunCheck(Thread* pThread, ArenaCheck* check, TADDR scanStart, TADDR stackBase)
     {
@@ -261,7 +317,10 @@ namespace
 
         // 2. Conservative scan of [scanStart, stackBase).
         TADDR hits[ARENA_MAX_HITS];
-        size_t hitCount = ScanStack(check, (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR)), (TADDR*)stackBase, hits);
+        TADDR* scanFrom = (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR));
+        size_t hitCount = UseAvx2()
+            ? ScanStackAvx2(check, scanFrom, (TADDR*)stackBase, hits)
+            : ScanStack(check, scanFrom, (TADDR*)stackBase, hits);
         if (hitCount == 0)
         {
             return 0;

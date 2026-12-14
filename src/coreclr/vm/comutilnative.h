@@ -190,6 +190,7 @@ extern "C" int QCALLTYPE GCInterface_StartNoGCRegion(INT64 totalSize, BOOL lohSi
 extern "C" int QCALLTYPE GCInterface_EndNoGCRegion(QCallExceptionStatus* qcallError);
 
 extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcallError);
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeFromOpen(QCallExceptionStatus* qcallError);
 
 extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcallError);
 extern "C" void QCALLTYPE GCInterface_SpillArenaScope(QCallExceptionStatus* qcallError);

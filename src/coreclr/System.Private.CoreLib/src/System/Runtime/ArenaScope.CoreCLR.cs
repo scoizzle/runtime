@@ -53,6 +53,9 @@ namespace System.Runtime
             return token;
         }
 
+        // Not inlined: the runtime identifies the call site by the return address into Open's caller
+        // (the per-call-site size back-off: a site whose scopes allocate little stops opening them).
+        [MethodImpl(MethodImplOptions.NoInlining)]
         internal static ArenaScope Open()
         {
             // Everything this method needs from thread-local storage is read before the scope opens. The
@@ -68,7 +71,7 @@ namespace System.Runtime
             {
                 token = NewTokenBlock(thread);
             }
-            if (!GC._EnterArenaScope())
+            if (!GC._EnterArenaScopeFromOpen())
             {
                 return default;
             }

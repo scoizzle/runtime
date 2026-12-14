@@ -987,6 +987,8 @@ DEFINE_METHOD(VALUE_TYPE,           GET_HASH_CODE,          GetHashCode,        
 DEFINE_METHOD(VALUE_TYPE,           EQUALS,                 Equals,                 IM_Obj_RetBool)
 
 DEFINE_CLASS(GC,                    System,                 GC)
+DEFINE_CLASS(ARENA_SCOPE,           Runtime,                ArenaScope)
+DEFINE_METHOD(ARENA_SCOPE,          OPEN,                   Open,                       NoSig)
 DEFINE_METHOD(GC,                   KEEP_ALIVE,             KeepAlive,                  SM_Obj_RetVoid)
 DEFINE_METHOD(GC,                   RUN_FINALIZERS,         RunFinalizers,              SM_RetUInt)
 

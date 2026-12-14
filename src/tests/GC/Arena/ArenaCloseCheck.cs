@@ -26,6 +26,14 @@
 // exit frame saves, an out parameter): those must fold even when the walk
 // cleared hits at the same site just before.
 //
+// scan-lanes holds the conservative scan to every lane of its step: a
+// reference into the scope at any of the 32 words of a window in the opener's
+// frame must be found (the precise walk keeps it and the scope folds), and a
+// close whose window holds only references to objects outside the scope must
+// reset. The window's 32 slots cover every lane of the eight-word step whoever
+// its start is aligned to, and each fold is followed by 15 resets so the
+// wrong-hint bound does not pause the thread.
+//
 // Each sub-test runs on its own thread, so its wrong-hint history starts
 // empty. Scope bodies are [MethodImpl(MethodImplOptions.NoInlining)] methods
 // that are JIT-compiled outside any scope first; nothing here stores a scope
@@ -384,6 +392,7 @@ internal static class Program
             ("opener-noopt", TestOpenerNoOpt),
             ("opener-aggopt", TestOpenerAggOpt),
             ("every-close-checked", TestEveryCloseChecked),
+            ("scan-lanes", TestScanLanes),
             ("threads", TestThreads),
             ("site-cache", TestSiteCache),
             ("site-threads", TestSiteThreads),
@@ -917,6 +926,110 @@ internal static class Program
         {
             Check(ChainIntact(kept[i], 1000 + i * 10, 2), $"kept object {i} was corrupted");
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // The conservative scan, lane by lane (scan-lanes).
+
+    // 32 reference slots in one local, forced to the stack (passed by ref): a 256-byte window of the
+    // opener's frame, which the scan of a close in that frame reads. Kept alive to after the close
+    // (Touch), so every slot is reported to the GC at the close: a reference to a scope object in one is
+    // a hit the precise walk keeps (the scope folds), and a slot that holds a reference to an object
+    // outside the scope (or nothing) is not.
+    private struct Window32
+    {
+        public object W00, W01, W02, W03, W04, W05, W06, W07, W08, W09, W10, W11, W12, W13, W14, W15;
+        public object W16, W17, W18, W19, W20, W21, W22, W23, W24, W25, W26, W27, W28, W29, W30, W31;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void Touch(ref Window32 w) => _ = w.W00;
+
+    // An object allocated before any scope: its address is outside every scope (the one reference a
+    // window can hold that is not a hit).
+    private static readonly Node s_outside = new Node();
+
+    // Allocates the scope's two Nodes in this frame, which is gone before the close, so the opener keeps
+    // no reference to them. With index >= 0, stores one of them (which 0: the first object, 1: the last)
+    // or the outside object (2) in slot index of the window.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void PlantWindow(ref Window32 w, int index, int which)
+    {
+        Node first = new Node();
+        Node last = new Node();
+        if (index < 0)
+        {
+            return;
+        }
+        object o = (which == 2) ? s_outside : ((which == 1) ? last : first);
+        Unsafe.Add(ref Unsafe.As<Window32, object>(ref w), index) = o;
+    }
+
+    // A scope of two Nodes (its first and its last object), with at most one reference to the scope in
+    // the window. Nothing else refers to it at its close.
+    [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.AggressiveOptimization)]
+    private static void LaneScope(int index, int which)
+    {
+        Window32 w = default;
+        bool entered = Enter();
+        PlantWindow(ref w, index, which);
+        if (entered)
+        {
+            s_exit(); Closed();
+        }
+        Touch(ref w);
+    }
+
+    // The scan must find a reference into the scope wherever it lies in a step of the loop (eight words
+    // where the CPU has AVX2, four otherwise), and a close with none must reset. A missed lane would let
+    // the precise walk skip the slot, so the scope would reset instead of folding.
+    private static void TestScanLanes()
+    {
+        // Warm up on scopes that reset: the thread's wrong-hint history starts with resets and the first
+        // measured fold is not the first close of the kind.
+        for (int i = 0; i < 64; i++)
+        {
+            LaneScope(-1, 0);
+        }
+
+        void Expect(int index, int which, bool fold, string what)
+        {
+            var before = Snapshot.Take();
+            LaneScope(index, which);
+            var d = Snapshot.Take().Since(before);
+            if (!s_stress)
+            {
+                if (fold)
+                {
+                    Check(d.Folds == 1 && d.Hits == 1 && d.Reset == 0, $"{what}: the scan missed a reference into the scope; {d}");
+                }
+                else
+                {
+                    // A stale word in the thread's startup frames can point into the scope's region (the
+                    // runtime's own comment in arenaclosecheck.cpp); the hit it makes is cleared, and
+                    // what matters is that no reference kept the scope from resetting.
+                    Check(d.Reset == 1 && d.Folds == 0, $"{what}: a close with no reference into the scope did not reset; {d}");
+                }
+            }
+            // Two folds in any window of 16 closes at most: the wrong-hint bound must not pause the thread.
+            if (fold)
+            {
+                for (int i = 0; i < 15; i++)
+                {
+                    LaneScope(-1, 0);
+                }
+            }
+        }
+
+        Expect(-1, 0, false, "no reference");
+        Expect(0, 2, false, "a reference outside the scope");
+        Expect(0, 0, true, "the scope's first object");
+        Expect(0, 1, true, "the scope's last object");
+        for (int index = 0; index < 32; index++)
+        {
+            Expect(index, 0, true, $"window word {index}, a reference to the scope's first object");
+        }
+        Console.WriteLine("  scan-lanes: 32 window positions, a reference outside the scope, both ends of the scope");
     }
 
     private sealed class ThreadsState

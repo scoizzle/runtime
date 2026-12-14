@@ -18,5 +18,8 @@
     <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="0" />
     <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
     <CLRTestEnvironmentVariable Include="DOTNET_GCArenaScopes" Value="1" />
+    <!-- Not the size back-off's test: this project's ArenaScope.Open site opens many small scopes and
+         every enter that can open must open. -->
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaSiteBackoffBytes" Value="0" />
   </ItemGroup>
 </Project>

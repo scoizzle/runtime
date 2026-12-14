@@ -530,7 +530,7 @@ Every row is one exclusive lock call. Both campaigns: Release and Checked, works
 
 **The 1 KB loop on `47444fecd50`** (K scopes a second, median of 3; T4 build `84c69a9405c` in brackets): workstation 1 thread 1,600 (1,577), 12 threads 3,726 (3,585); server 1 thread 1,601 (1,533), 12 threads 4,457 (4,242).
 
-**The old Checked `find_next_marked` assert was a faulty memory cell on the test machine (12 Dec; corrected after a memory sweep).** Closed: hardware, not software. This entry first read "a stock defect, reproduced on upstream"; that conclusion was wrong. The evidence below is unchanged, and the sweep result is added at the end.
+**The old Checked `find_next_marked` assert has an unknown cause and is open (12 Dec; revised 14 Dec).** It is rare, its three dumps share one signature, and it reproduces on unmodified upstream; the measured facts are below. The cause is unknown and under investigation.
 - The record: `size (xl) > 0` in the GC's plan phase, seen once in about 1,540 runs on `e941af439d2` (red-team harness, case `hc-reset-pacing`), no dump. The re-loops of that time left 5 dumps; symbolized, all 5 were the EventPipe assert (`ep_buffer_write_event`), drafted for upstream separately, none this one.
 - Reproduction: the harness ported to the final build (scratch, never committed: the plain enter, one switch, a stale nesting check dropped, the removed 1 MB reset-budget knob replaced by a high memory load, `GCHeapHardLimit=0x40000000 GCHighMemPercent=1`; and the arena entry points optional, so it runs on a stock runtime as plain allocation). Server GC, non-concurrent, `GCMaxHeapCount=2`, `GCDTargetTCP=28` (DATAS moves the heap count between 1 and 2), `RSV_MS=3000`, about 22 s a run, full dumps.
 - Arms (interleaved where it says so, 4 at once, shared lock):
@@ -545,9 +545,9 @@ Every row is one exclusive lock call. Both campaigns: Release and Checked, works
 - The upstream dump has no matching symbols (its `.dbg` has another build ID and its build tree is gone), so it was matched by a scan of the whole dump for any rare word that becomes a very common method table once bit 0x80 is set: one hit in our dump (the known one), and in the upstream dump one at page offset 0xfd0 with the same shape (the `byte[]` method table, length 516); its crashing thread has the same stack shape (assert, plan phase, `gc1`, `garbage_collect`, the server GC thread).
 - A read-only search of the product diff (another model family) found no write that can clear bit 0x80 in the heap: every heap write the change adds is a whole word or a zeroing range; the tables that do bit clears (`set_region_plan_gen_num`, `clear_card`) live in separate reservations.
 - No sign that scopes raise the rate (2 in 237 on, 1 in 71 upstream).
-- **The memory sweep.** A sweep of the test machine's memory (17 GiB, 2 passes, 9 patterns) found one failing word, intermittent, with the identical signature: **bit 0x80 read as 0 after being written as 1, at page offset 0xfd0** (guest physical frame 0x5560b2).
-- **Conclusion.** The three crash dumps (the final build twice, upstream once) are this hardware fault. A single faulty cell explains what a software defect did not: always the same bit, always the same offset within a page, whatever the object and the runtime, upstream included. It is not a defect in the change or in .NET. The draft upstream report was never filed and is withdrawn; nothing is reported upstream.
-- **What it means for the other records.** Every run in these notes was made on this machine. A fault of this kind shows in correctness tests as a rare spurious failure, not as a false pass, and the benchmark medians repeated across sessions (the final table's `on` and `on-rerun` rows). The headline benchmark is to be repeated on sound hardware.
+- **A memory test.** A sweep of the test machine's memory (17 GiB, 2 passes, 9 patterns) reported one failing word, intermittent, with the identical signature: **bit 0x80 read as 0 after being written as 1, at page offset 0xfd0** (guest physical frame 0x5560b2). It is not established as the cause.
+- **Conclusion.** The assert is not attributed to this change: it reproduces on unmodified upstream `6d574553e55` (1 in 71) as well as on the final build (2 in 237 with scopes on, 0 in 81 with scopes off). The cause is unknown and under investigation. The draft upstream report was never filed; nothing is reported upstream yet.
+- **What it means for the other records.** Every run in these notes was made on this machine. The benchmark medians repeated across sessions (the final table's `on` and `on-rerun` rows).
 
 **Workstation GC, 12 threads, every 1 KB scope keeps an object (benchmark, not pursued).** Scopes on ran 14,163 ns an iteration against 7,183 off, with 45 % against 72 % of the time in GC and 55 against 33 MB resident; at 100 KB a scope, and under server GC, there was no difference. The wrong-hint bound was active (6.75 of 6.77 million enters inert; 3 scopes open and fold per 1,011 enters per thread). Gen0 collections per iteration were the same as with scopes off; the loss was outside GC, with CPU cycles 2.2 times and instructions 1.17 times scopes-off, and DRAM fills 2.3 times: waiting, not work. Reading: under workstation GC each of those folds, and the region the thread's next scope then takes, runs under the one allocation lock every thread needs to refill its allocation context, so a high fold rate of tiny scopes serialises the threads (server GC has a lock and a free list per heap). Committed memory ratchets with that region turnover, since workstation keeps freed regions committed. The "Exit" time in that benchmark is not the cost of an exit: an inert enter makes no exit call there, and the interval only collects waiting. Not pursued (owner, 12 Dec): nobody wraps a 1 KB task in a scope, so this loop measures fixed costs, not a placement the design must serve. An escalating pause for repeated wrong hints was proposed and dropped with it.
 
@@ -821,3 +821,151 @@ Decided by the manager, 2026-12-10, after the fold rules above:
 
 The tests of steps 11 to 13 are on `t3/arena-min-p2-tests`.
 
+
+## (w) The three fixes for the fortunes loss (owner-approved), 13 Dec 2026
+
+From `src/tests/GC/Arena/aspnet/results/fortunes.md` (branch `t3/arena-fortunes`): the fortunes shape (11 KB a request) lost 3.4-4.1 % of throughput under server GC and 1.5-2 % under workstation; the JSON page (52 KB) and heavy (145 KB) shapes won; ingest (21 KB) tied. Three changes, one commit each, on `t3/arena-fixes` from `t3/arena-min`. Evidence runs took the machine lock exclusively, one run per lock, and every odd single result was repeated.
+
+### (w.1) The close check's stack scan, eight words per step where the CPU has AVX2
+
+**Change.** `vm/arenaclosecheck.cpp`: `ScanStackAvx2` reads eight words a step, subtracts the range's base and flips the sign bit of each lane, and compares it as signed against the span with the sign bit flipped the same way (AVX2 has no unsigned 64-bit compare). A step with a word that may be inside goes through `ScanWords` over those eight words, so the hit list and its order are the scalar path's. `ScanStack` (four words, one branch) stays for every CPU without AVX2 and for the tail. The CPU test is `minipal_getcpufeatures() & XArchIntrinsicConstants_Avx2`, asked once per process (CPUID traps to the hypervisor in a virtual machine). The function is compiled with `__attribute__((target("avx2")))`, so no other code can pick up AVX2 instructions.
+
+**Test.** `ArenaCloseCheck`'s `scan-lanes`: a window of 32 reference slots in the opener's frame, kept alive to after the close so the GC reports every slot at the close; a reference to one of the scope's two objects in slot *i* must fold the scope (the conservative scan found the word, the precise walk kept it) for every *i* from 0 to 31, a reference to an object allocated outside the scope must reset it, and the scope's first and last objects are covered by name. The 32 slots cover every lane of the eight-word step whatever the window's alignment. Each fold is followed by 15 resets, so the wrong-hint bound never pauses the thread. A skipped lane would make the close reset (no fold): the test is red for exactly the bug it guards. Green on the scalar and the AVX2 runtime, four full runs of the test each (`PASS tests=14`, 418 K to 430 K closes a run).
+- **Red run (scratch, never committed).** The same tree with the AVX2 loop's step changed to 16 words (`p += 16`, so half the lanes are never read), Release, is red: the full `ArenaCloseCheck` stops at `keepalive` before reaching `scan-lanes` ("the kept scope object was corrupted after later scopes and a GC": a close whose lane was skipped reset a scope that still had a live reference), and `--only scan-lanes` dies with SIGSEGV, 2 runs of 2. Logs: `artifacts/arena/fixes/logs/scan-lanes-red-full.out` and `scan-lanes-red.out`. The probe was reverted and the line rebuilt before the final roots.
+
+**Measurement.** `ArenaCloseScanBench` (one thread opens a scope, allocates 1 KB and resets it; each frame below the loop holds 256 bytes of locals, so every close's scan reads that much more; 2 s a depth). Two Release runtimes from the same tree, one scalar, one AVX2 (only `arenaclosecheck.cpp` differs), five interleaved rounds under the exclusive lock, medians of 5. Closes a second:
+
+| Frames below the scope | scalar | AVX2 | |
+|---|--:|--:|--:|
+| 0 | 1,769,152 | 2,219,996 | +25.5 % |
+| 64 | 752,191 | 974,736 | +29.6 % |
+| 512 | 154,091 | 213,786 | +38.7 % |
+| 2,048 | 40,835 | 57,319 | +40.4 % |
+
+No close failed to reset or to open in any run (`not_reset=0 inert=0`). The scan is most of a check that finds nothing, so the win grows with the stack. On the fortunes stack (918 words, `fortunes.md` §1) the bench's 512-frame row applies: about 1.2 us a close becomes 0.87 us.
+
+### (w.2) A reset scope's charge to gen0's budget: none (item 1; no product change)
+
+**The rule holds.** A scope that resets charges nothing to `dd_new_allocation`. The only arena decrement of the budget is `arena_fold` (`allocation.cpp:8265`, what a fold keeps committed); `arena_reset_scope` and `arena_exit_locked` do not touch it, and `adjust_limit_clr` only feeds the ETW/allocation-tick figures (`update_alloc_info`, `allocated_since_last_gc`, a diagnostic-only per-heap field). The 40.9 KB in `fortunes.md` §2 is `bytesAllocated/scopesOpened` = **counter 4** (`arena_cnt_bytes_allocated`), bytes handed out in quanta: the 8 KB first quantum handed at the enter (`arena_hand_first_quantum`) plus a 32 KB arena quantum (`arena_try_allocate`), 40,992 bytes for a 10 KB scope. It is not a budget charge.
+
+**Probe** (`artifacts/arena/fixes/probe/reset-charge-base.out`, one exclusive lock call; 64,000 iterations of a 10 KB scope, fixed 16 MB gen0, one thread):
+
+| | bytes allocated | gen0 GCs |
+|---|--:|--:|
+| no scope, workstation | 634.8 MB | 40 |
+| scopes on, every scope resets, workstation | 634.8 MB | **0** |
+| no scope, server | 634.8 MB | 10 |
+| scopes on, every scope resets, server | 634.8 MB | **0** |
+| scopes on, 1,200 bytes outside each scope, workstation | 710.9 MB | 4 |
+| scopes on, 1,200 bytes outside each scope, server | 710.9 MB | 1 |
+
+64,000 opened, 64,000 reset, 0 folded by a collection, 0 inert. Per scope, counter 4 grew by 40,992 and counter 33 (bytes reclaimed at close) by 10,424. With bytes outside the scopes, the collections are the outside bytes' (4 x 16 MB of outside allocation for 4 workstation collections), not the scopes'.
+
+**The adaptive-budget difference `fortunes.md` saw is not a charge either.** At a fixed 32 MB budget the scoped run collects 52 times against stock's 240-493 (its own §2 table); at min 32 MB / max 200 MB the scoped run's lower gen0 survival moves the adaptive budget to a different value, so it collects 626. Nothing in the reset path feeds the budget.
+
+**Test.** `ArenaResetCharge`: a fixed 16 MB gen0 budget. A control of 4 budgets with no scope collects (4 collections). 8 budgets in 12,905 resetting 10 KB scopes collect **0**; every scope opens and resets; the resets reclaim what they allocated. Two Release runs of two passed (`PASS`, exit 100). It would go red if a reset's bytes reached the budget, and it names counter 4's 40,992 bytes so the two figures are not read for each other again.
+
+### (w.3) The per-call-site size back-off (item 2)
+
+**Rule** (`vm/comutilnative.cpp`, `GCInterface_EnterArenaScopeFromOpen`). A scope costs a fixed ~2 us (enter, close check, exit, reset) and saves the gen0 work of what it allocates, so a site whose scopes allocate little costs more than it saves. The unit is the **call site of `ArenaScope.Open`**, not the thread: all threads run the same handler, so one site's behaviour is one decision for the process.
+
+- **The site.** `Open` is `[MethodImpl(NoInlining)]` and calls the new QCall `GC._EnterArenaScopeFromOpen`, whose only caller it is. The runtime takes the `InlinedCallFrame`'s caller return address (into `Open`) and unwinds frames (`Thread::VirtualUnwindCallFrame`) until it reaches `Open`, returning the return address into `Open`'s caller. Per code address the distance from its stack pointer to its caller's is cached (32 slots, keyed by the code address, torn reads rejected by a 32-bit check of the address), so an enter after the first pays a few loads, not a walk. No new public API and no `CallerFilePath`/`CallerLineNumber`.
+- **The decision.** A per-process table of 1,024 slots, indexed by a hash of the site address; sites that collide share a slot. Each slot keeps the bytes of its last window of 64 closes. When a window completes with an average under `GCArenaSiteBackoffBytes`, the site goes inert: its enters return `false` without calling the GC, exactly as when the GC refuses an enter. Every 1,024th **inert enter on a thread** is a probe that opens a real scope; a probe that allocates at least the threshold re-admits the site, one below it leaves it inert. **The default is 0 (off); 32,768 opts in.** See "Default off" below.
+- **Default off (owner decision, 13 Dec 2026, after bench3).** bench3, uncontended, medians of 3, stock out of the box: with the back-off on at 32,768, the shapes whose single `Open` site goes inert (fortunes 11 KB, ingest 21 KB; the counters showed one site inert and about 280,000 to 750,000 inert enters a run, one probe per 1,024) were consistently **slower than stock**: wks ingest -6 % / -4 %, wks fortunes -4 % / -3 %, svr ingest -3 % / -1 %, svr fortunes -2 % / 0 % (64 / 256 in flight). With the back-off off the same shapes won +1 % to +17 % (one row -4 %). P2 says a declined hint costs no more than none, so the inert path breaks P2, and that is exactly the cost this item exists to avoid; the owner made the back-off **off by default and opt-in** through `GCArenaSiteBackoffBytes`. The 32,768 threshold remains the value to opt in at: the break-even it came from (fortunes 11 KB and ingest 21 KB tie or lose, the JSON page at 52 KB wins) is unchanged. `ArenaSiteBackoff` sets 32,768; the inert path's own cost is under measurement, (w.4).
+- **What is measured.** The thread's exact SOH allocated bytes (`alloc_bytes - unused` of the allocation context, the figure `GC.GetAllocatedBytesForCurrentThread` reports), sampled at the enter and at the close. The enter's gen0 retirement and the close's take-back do not change it. A scope folded by a collection still counts what it allocated; a scope spilled at a suspension has no sample.
+- **Not backed off:** the enters of `GC._EnterArenaScope` (the tests' direct calls), a scope whose site could not be found (counter 104), and any enter while the switch is off. Field updates are lock-free; a lost update only delays a decision.
+- **Why 32 KB.** The measured break-even (`fortunes.md` §2 and §5): fortunes at 11 KB and ingest at 21 KB tie or lose, the JSON page at 52 KB wins. 32 KB is above the first two and below the third.
+- **Counters** (VM ids, read through the existing `GC._GetArenaCounter`): 100 enters an inert site made inert, 101 probes, 102 sites that went inert, 103 probes that re-admitted a site, 104 enters from `Open` whose site was not found. They are process totals from per-thread sharded counters ((w.4)): an inert enter bumps a thread-private cache line.
+
+**Test** (`ArenaSiteBackoff`, its own call sites as dynamic methods). Small: a 4 KB site goes inert after 64 closes; of the next 4,096 enters exactly 4 are probes, 4,092 are inert at the site, and no other state changes. Large: 512 scopes of 100 KB and the site never goes inert (512 opened, 0 inert). Growing: a 4 KB site goes inert, then 64 KB scopes: the first probe opens and re-admits (1,024 inert enters, 1 probe, 1 re-admit), and the next window opens every time. Red on the item-3 runtime (`small` and `growing` fail: 4,096 scopes of 4 KB and the site never goes inert), green on the item-2 runtime, workstation and server GC; 2 runs each.
+
+**Enter cost** (`ArenaEnterCostBench`: one dynamic-method call site; opens, allocates, closes; Release, `TieredCompilation=0`, 2 s, five interleaved exclusive rounds, medians):
+
+| Site | runtime | ns per open+alloc+close | opened |
+|---|---|--:|--:|
+| 1 KB | item-3 runtime (no back-off) | 414.5 (376.4-429.1) | 100 % |
+| 1 KB | item-2, `GCArenaSiteBackoffBytes=0` | 343.7 (339.6-445.4) | 100 % |
+| 1 KB | item-2, opt-in 32,768, after the first window | **121.7 (115.6-125.5)** | 0.098 % (1 probe in 1,024) |
+| 100 KB | item-3 runtime | 2,899.5 (2,855.0-3,384.2) | 100 % |
+| 100 KB | item-2, back-off off | 2,930.7 (2,823.0-3,059.0) | 100 % |
+| 100 KB | item-2, opt-in 32,768 (never inert) | 2,961.2 (2,900.9-3,040.5) | 100 % |
+
+With the back-off off the new call path costs nothing measurable (343.7 against 414.5 at 1 KB; ranges overlap). At a site that keeps opening the site lookup is at most ~1 % of a 100 KB scope (2,961 against 2,931; run-to-run noise is of that size). Once a 1 KB site is inert, the per-request cost falls from 414.5 ns to 121.7 ns (-70.6 %): the inert enter allocates in gen0, with no scan, exit or reset.
+
+**Projects that must keep every enter opening** set `DOTNET_GCArenaSiteBackoffBytes=0` (the default now; kept explicit against a future opt-in): `ArenaAbandonedScope` and `ArenaAbandonedScopeServer`, `ArenaOwnership` and `ArenaOwnershipRuntimeAsync`, `ArenaPlumbingConservative`, `ArenaPlumbingNoBarrierCopy`, `ArenaPlumbingNoEscapeTable`, `ArenaPlumbingScopesOn`. They call `ArenaScope.Open` from one site (a dynamic method or a reflection invoke) and are about ownership, abandonment and plumbing, not the back-off; a 64-close window could otherwise make them inert. `ArenaPlumbing` itself (`GCArenaScopes=0`) needs nothing.
+
+### (w.4) The inert path's cost: analysis and fix (measurement pending, 13 Dec 2026)
+
+**Symptom.** With the back-off on and a shape's one `Open` site inert, throughput was 2-6 % below stock, while the same runtime with the site opening scopes was above it. The single-thread figure (121.7 ns an inert open+close, (w.3)) is ~0.7 % of a 60 K request/s process and cannot explain that; the cost must grow with threads. The hypotheses below are read from the code; none is measured yet.
+
+**What one inert enter does** (`GCInterface_EnterArenaScopeFromOpen`, `vm/comutilnative.cpp`):
+1. `GCX_COOP()` and, at the end, `UpdateCombinedLimit`, then the QCall's return transition (the managed `Open` is `NoInlining`, so a real call and frame).
+2. `ArenaFindSite`: hash the `InlinedCallFrame`'s caller return address, read the 32-slot per-code-address frame cache, read the return address from the stack; after the first enter per code address, no unwinding.
+3. Hash the site into `s_arenaSites[1024]`, read `inert`; if inert, **read-modify-write `enters`** (a plain volatile load + store) and **`InterlockedIncrement64` counter 100**; every 1,024th enter sets `probe` instead. (This is the path before the fix below.)
+
+**Candidates, by expected weight under 12 threads:**
+- **(a) Counter 100 on every inert enter: a locked (interlocked) read-modify-write on one process-wide 8-byte field, on one cache line, from every thread.** Locked RMWs on a line shared by 12 cores serialise and drain store buffers; 1-2 us per op under contention is ordinary. This is the only per-enter operation that gets more expensive with more threads, and it is my first suspect.
+- **(b) The site slot's `enters` on every inert enter: a plain RMW on the same 64-byte line the enter also reads (`inert`).** Every inert enter dirties that line, so 12 threads ping-pong it; the line also holds `closes`/`bytes`, which a learning or probe close writes. Second suspect, and it compounds (a): two shared lines dirty per request.
+- **(c) `ArenaFindSite`'s frame cache (32 slots) and the site table lookups** are read-mostly after warmup and clean in every core's cache; a per-enter read should cost a few cycles. Not expected to scale with threads. A one-entry per-thread memo (`t_arenaLastRa` -> slot) would remove the hash and the frame-cache read if (c) matters.
+- **(d) The QCall transition and the non-inlined `Open`** are a constant per request (~100 ns in the single-thread bench). The back-off-off rows pay the same transition and still beat stock, so it is the floor, not the differentiator.
+- **(e) The probe every 1,024th enter** opens a real 1 KB scope (first quantum, commit, close check, reset): ~415 ns amortised to 0.4 ns. Not it.
+- **(f) False sharing inside the table** is avoided: `ArenaSite` is `alignas(64)`. But the EE counters 100-104 share one line (only 100 is hot) and `s_arenaSiteThreshold` is read-only.
+
+**Likely cause: (a) + (b)** - two contended shared writes on every inert enter. 121.7 ns single-threaded is consistent with cheap uncontended atomics; at 12 threads the same lines serialise the process.
+
+**Fix applied (13 Dec 2026; measurement pending on the machine):**
+1. **Counter 100 is off the hot line.** The EE counters are 16 padded shards per id, and a thread takes a shard once (`ArenaSiteShard`, a thread-local round-robin index). Each inert enter increments its own shard's line; `GetArenaCounter` sums the 16. Probes/backoffs/readmits/unknown (101-104) are rare and use the same shards.
+2. **No shared write per inert enter.** The site's `enters` RMW is gone; the probe is driven by a thread-local countdown (`t_arenaProbeCountdown`), one clock per thread across inert sites, advanced only on inert enters: 0 arms it at 1,024, and when it reaches 0 that enter is a probe and the clock reloads to 1,024. An inert enter now reads the site's `inert` flag (a clean line in every core) and writes only thread-local state.
+3. **No last-site memo:** not cheap here. The input to `ArenaFindSite` is the return address into `Open`, the same for every caller, and the site itself is the return address read from the caller's stack, so a one-entry memo would still have to read it and could return the wrong site for a method with two `Open` sites. The per-code-address frame cache already removes the unwinding.
+4. **Floor:** the QCall transition stays. If the fixed inert path is still above stock by more than noise at 12 threads, the remaining gap is (d), and P2 would need a managed-side skip that the current API cannot express without a per-site token; measure (d) first (the `GCArenaScopes=0` `Open` path, which does the QCall and nothing else).
+
+**Measurement plan (when the benchmark worker gives the machine back):**
+- **Multi-threaded inert microbench** (new, scratch or committed): one shared dynamic-method `Open` site, N = 1, 2, 4, 8, 12 threads, 1 KB scopes, 2 s each, exclusive lock; runtimes/arms: stock/no `Open`, item-2 threshold 0, item-2 32,768 (inert), and the fixed build. Report ns per enter and the open rate. Prediction: the inert ns/enter rises with N before the fix and is flat after; the threshold-0 arm is flat in both.
+- **QCall floor:** the same bench with `DOTNET_GCArenaScopes=0` (Open calls the QCall, no arena state) against an arm that does not call Open at all.
+- **bench3 inert shapes:** fortunes and ingest, wks and svr, 64/256 in flight, medians of 3, stock and the fixed runtime with 32,768; require the inert rows within noise of stock and the back-off-off rows unchanged; the counters must still show one inert site.
+- **P2 check:** inert-site throughput against the same endpoint with no `Open` at all (stock), within noise.
+
+**Measured (14 Dec 2026; after = `33e5d3b7fb4`, before = `c2a2b8e3693`; exclusive, idle-guarded: load 1.67-1.99 and CPU idle 99-100 % before every arm):**
+
+`ArenaSiteEnterBench`, one shared `Open` site, 1/2/4/8/12 threads, 2 s, five interleaved rounds, medians; ns per open+close normalised to one thread:
+
+| bytes | arm | 1 | 2 | 4 | 8 | 12 |
+|---:|---|--:|--:|--:|--:|--:|
+| 0 | no `Open` (control) | 3.9 | 4.3 | 4.8 | 6.2 | 8.7 |
+| 0 | before, inert | 42.6 | 103.2 | 179.0 | 252.3 | **354.9** |
+| 0 | after, inert | 45.3 | 52.9 | 55.1 | 69.4 | **88.4** |
+| 1024 | no `Open` (control) | 70.4 | 189.4 | 375.6 | 1,070.2 | 2,020.7 |
+| 1024 | before, inert | 114.7 | 272.5 | 499.6 | 1,177.4 | 2,194.4 |
+| 1024 | after, inert | 116.6 | 256.8 | 414.1 | 1,097.6 | 2,161.6 |
+| 1024 | before, opening | 329.3 | 569.6 | 1,039.2 | 1,683.0 | 2,218.5 |
+| 1024 | after, opening | 331.7 | 545.7 | 1,052.4 | 1,687.6 | 2,168.0 |
+
+- **The inert enter is flat after the fix.** 45.3 to 88.4 ns from 1 to 12 threads (1.95x), the same ratio as the no-`Open` control (3.9 to 8.7, 2.2x: six cores, twelve SMT threads). Before: 42.6 to 354.9 (8.3x). At 12 threads the fix is 4.0x faster, at 8 3.6x, at 4 3.3x, at 2 2.0x, at 1 unchanged.
+- **At 1 KB the arm is allocation-bound**, not enter-bound: the no-`Open` control is 2,020.7 ns at 12 threads. Before-inert is 2,194.4 and after-inert 2,161.6; the inert increment over no-`Open` falls from 173.3 to 140.9 ns at 12 threads and from 124.0 to 38.5 ns at 4.
+
+**bench3, small shapes with the back-off opted in (`DOTNET_GCArenaSiteBackoffBytes=32768`; medians of 3; stock out of the box and under the heap limit; the paused campaign's stock records, plus a same-session `recheck-` stock run for six rows):**
+
+| row | stock | on-fixsite | vs stock | same-session stock | vs it | old on-fix (before) |
+|---|--:|--:|--:|--:|--:|--:|
+| wks fortunes c64 | 62,964 | 62,933 | -0.1 % | - | - | -4.0 % |
+| wks fortunes c256 | 77,480 | 76,632 | -1.1 % | - | - | -3.0 % |
+| wks ingest c64 | 29,301 | 28,495 | -2.7 % | 28,814 | -1.1 % | -5.9 % |
+| wks ingest c256 | 30,002 | 29,118 | -2.9 % | 29,657 | -1.8 % | -3.8 % |
+| svr fortunes c64 | 57,121 | 57,272 | +0.3 % | - | - | -2.0 % |
+| svr fortunes c256 | 69,467 | 72,923 | +5.0 % | - | - | 0.0 % |
+| svr ingest c64 | 31,369 | 31,204 | -0.5 % | - | - | -2.7 % |
+| svr ingest c256 | 33,855 | 33,961 | +0.3 % | - | - | -0.7 % |
+| wks fortunes c64 lim16 | 49,701 | 53,084 | +6.8 % | 51,515 | +3.0 % | - |
+| wks fortunes c256 lim32 | 62,347 | 64,699 | +3.8 % | - | - | - |
+| wks ingest c64 lim32 | 26,015 | 26,179 | +0.6 % | - | - | - |
+| wks ingest c256 lim32 | 25,602 | 26,072 | +1.8 % | 26,649 | -2.2 % | - |
+| svr fortunes c64 lim16 | 55,377 | 51,046 | -7.8 % | 56,057 | **-8.9 %** | - |
+| svr fortunes c256 lim48 | 74,816 | 76,640 | +2.4 % | - | - | - |
+| svr ingest c64 lim48 | 28,092 | 29,292 | +4.3 % | - | - | - |
+| svr ingest c256 lim48 | 32,876 | 32,070 | -2.5 % | 33,197 | -3.4 % | - |
+
+The counters in every opt-in row show one inert site and about one probe per 1,024 inert enters (e.g. 1,262,048 inert and 1,233 probes in wks fortunes c64), so the back-off was active as intended. Without the limit the fix moves the small shapes from -5.9 to -3.8 points (before) to within 1.8 points of a same-session stock (wks ingest -1.1/-1.8; the rest within 0.5 or above). **One limit-on row remains out:** svr fortunes c64 at a 16 MB heap hard limit is -8.9 %. Its cause is measured, and it is not the enter path: the arena's cached regions (kept alive by the 1-in-1,024 probes) count as committed under the hard limit, so that row runs at a gen0 budget of 1.33-1.60 MB against stock's 2.28-3.25 MB, with 7,728-9,089 gen0 collections against 5,117-5,738 and 13-16 MB committed against 11-12. It is a property of opting in, and the default is off; making probes give their region back instead of caching it is a possible follow-up.
+
+**Tests (code head `33e5d3b7fb4`):** focused rows 240 PASS, 0 FAIL, 0 N/A (Release + Checked, workstation and server, background GC off and on, Checked again with `DOTNET_HeapVerify=1`); trimmed campaign `acceptance.sh --no-trees --jobs 4` 457 PASS, 0 FAIL, 4 N/A of 461. The four N/A are the known full-GC-notification rows with background GC on (`ArenaFullGcNotify` and `ArenaFullGcNotifyServer`, Release bgc1).
+
+**Done when (owner's criteria):** the inert microbenchmark's cost is flat across 1/2/4/8/12 threads; the bench3 small-shape rows with the back-off opted in (fortunes and ingest, wks and svr, 64/256, medians of 3) match stock within noise; `ArenaSiteBackoff`, the focused rows and the trimmed campaign pass; item 1 (default off) and item 2 committed separately.
