@@ -106,6 +106,7 @@ internal static class Program
     private const int CheckNanos = 54;
     private const int SiteCached = 58;
     private const int SiteFills = 59;
+    private const int SpilledScopes = 67;
 
     private static bool s_verify;
     private static bool s_siteCache;
@@ -186,7 +187,12 @@ internal static class Program
         }
         string verifyText = Environment.GetEnvironmentVariable("DOTNET_GCArenaVerifyClose");
         s_verify = (verifyText == "1" || verifyText == "2");
-        s_siteCache = Environment.GetEnvironmentVariable("DOTNET_GCArenaCheckSiteCache") != "0";
+        // The per-site frame cache (close-check shortcut 2) is compiled for
+        // x64 only; arm64 has no proof for it yet and always walks
+        // (docs/design/arena-arm64-port.md), so it is off there whatever the
+        // switch says.
+        bool arm64Cache = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64;
+        s_siteCache = !arm64Cache && Environment.GetEnvironmentVariable("DOTNET_GCArenaCheckSiteCache") != "0";
 
         (string Name, Action Body)[] tests =
         {
@@ -272,7 +278,7 @@ internal static class Program
     {
         // Escaped: closes folded because escape tracking recorded an escape
         // (counter 42; the close check does not run for them).
-        public long Reset, Folds, Hits, Cleared, Roots, Skipped, Escaped, Cached, Fills;
+        public long Reset, Folds, Hits, Cleared, Roots, Skipped, Escaped, Cached, Fills, Spilled;
 
         public static Snapshot Take() => new Snapshot
         {
@@ -285,6 +291,7 @@ internal static class Program
             Escaped = C(EscapedCloses),
             Cached = C(SiteCached),
             Fills = C(SiteFills),
+            Spilled = C(SpilledScopes),
         };
 
         public Snapshot Since(Snapshot before) => new Snapshot
@@ -298,10 +305,11 @@ internal static class Program
             Escaped = Escaped - before.Escaped,
             Cached = Cached - before.Cached,
             Fills = Fills - before.Fills,
+            Spilled = Spilled - before.Spilled,
         };
 
         public override string ToString() =>
-            $"reset={Reset} folds={Folds} stackHits={Hits} cleared={Cleared} rootFolds={Roots} skipped={Skipped} escaped={Escaped} siteCached={Cached} siteFills={Fills}";
+            $"reset={Reset} folds={Folds} stackHits={Hits} cleared={Cleared} rootFolds={Roots} skipped={Skipped} escaped={Escaped} spilled={Spilled} siteCached={Cached} siteFills={Fills}";
     }
 
     // ---------------------------------------------------------------------
@@ -531,7 +539,21 @@ internal static class Program
         ThreadStaticOpener(51);
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  threadstatic: {d}");
-        CheckFold(d.Folds == 1 && d.Reset == 0 && d.Roots == 1, d.Reset == 0, $"the first thread static store in a scope did not fold by a root; {d}");
+        // On x64 the new thread's thread statics array is small when this scope
+        // opens, so the first access to TSLast grows it inside the scope: the
+        // new array is in the scope and the close check folds by that root.
+        // On arm64 the runtime's first thread-static access on a new thread
+        // asks for an index whose allocation (index + 8) already covers TSLast,
+        // so no growth happens in the scope: the array stays in gen0 and the
+        // store of a scope object into it is a genuine escape, recorded by the
+        // write barrier (fold by escape, Escaped == 1, object intact). Both are
+        // correct folds; the expectation is gated per target.
+        bool arm64 = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64;
+        bool folded = arm64
+            ? (d.Escaped == 1 && d.Folds == 0 && d.Roots == 0)
+            : (d.Folds == 1 && d.Roots == 1 && d.Escaped == 0);
+        CheckFold(folded && d.Reset == 0, d.Reset == 0,
+            arm64 ? $"the thread static store did not fold by an escape; {d}" : $"the first thread static store in a scope did not fold by a root; {d}");
         Churn(5100);
         Check(ChainIntact(TSLast.Value, 51, 3), "the thread static object was corrupted after later scopes and a GC");
         TSLast.Value = null;
@@ -1052,7 +1074,12 @@ internal static class Program
             if (keep)
             {
                 keepCloses++;
-                if ((!s_stress && ((e.Folds + e.Escaped) != 1)) || e.Reset != 0)
+                // A scope that spilled into gen0 before closing (a folded
+                // region per keeping close exhausts the reserved region range,
+                // which is small on machines with less memory) carried the
+                // chain in gen0 from the spill on: it closes with no close
+                // counter at all. It never reset, which is what this checks.
+                if (e.Reset != 0 || (!s_stress && ((e.Folds + e.Escaped) != 1) && (e.Spilled == 0)))
                 {
                     badKeeps++;
                 }

@@ -1790,7 +1790,12 @@ enum arena_counter_id
     // Reuse mode: gen0 GCs started at a close because the bytes reset since
     // the last GC reached GCArenaResetGCBudget (arena_pace_reset_budget).
     arena_cnt_gcs_reset_budget = 66,
-    arena_cnt_count = 67
+    // Scopes that spilled into gen0 before closing (arena_try_allocate could
+    // not get a region or a block: regions are exhausted or the scope is at
+    // its cap). The close then has nothing to reset or fold and records no
+    // other close counter.
+    arena_cnt_spilled_scopes = 67,
+    arena_cnt_count = 68
 };
 
 // Outcome of gc_heap::arena_exit.

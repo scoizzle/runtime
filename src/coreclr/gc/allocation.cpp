@@ -7519,6 +7519,7 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
         }
     }
 
+    arena_count (arena_cnt_spilled_scopes, 1);
     // Spill: fold what the scope allocated so far into gen0 and serve the rest
     // of the scope from gen0. A spilled scope must never use an arena again
     // (references from folded objects promoted later to newer arena objects

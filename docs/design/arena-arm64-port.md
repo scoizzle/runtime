@@ -43,8 +43,8 @@ commits described in §2.
 | C3 | `dlfcn.h` / `dladdr` | `vm/arenaclosecheck.cpp:100`, `vm/comutilnative.cpp` | POSIX include compiled unconditionally | Guarded by `TARGET_UNIX`; diagnostics only | **Ported (include)** |
 | C4 | `__builtin_return_address` | `vm/gchelpers.cpp:1360` | GCC/Clang builtin; MSVC needs `_ReturnAddress` | clang on Apple arm64 supports it | No change needed |
 | C5 | 64-bit hash and shift | `vm/arenaclosecheck.cpp:177,959-960` | 64-bit `TADDR` | Same on arm64 (regions are 64-bit only) | No change needed |
-| C6 | Shortcut 1: the scan starts at the exit `InlinedCallFrame`'s call-site SP | `vm/arenaclosecheck.cpp` `CheckAndExit` | Proven only for SysV x64 | Needs a proof for the Apple ABI: the prolog saves the callee-saved registers inside the frame, and `m_pCallSiteSP` is the SP at the call | Declared **unproven** (`ARENA_CLOSE_CHECK_SHORTCUT_CALLSITE_SP 0`): the check declines and every close folds |
-| C7 | Site cache key: RBP − SP, SP fixed after the prolog | `vm/arenaclosecheck.cpp` `FillSiteFrame`, `RunCheck` | Depends on C6 and on the frame register | Should use `Fp`; the JIT forces a frame pointer in a method with an inlined P/Invoke, but the key has not been written up | Declared **unproven** (`ARENA_CLOSE_CHECK_SHORTCUT_SITE_CACHE 0`): every hit takes the precise walk |
+| C6 | Shortcut 1: the scan starts at the exit `InlinedCallFrame`'s call-site SP | `vm/arenaclosecheck.cpp` `CheckAndExit` | Proven only for SysV x64 | Needs a proof for the Apple ABI: the prolog saves the callee-saved registers inside the frame, and `m_pCallSiteSP` is the SP at the call | **Ported and enabled** on arm64; the case is written up in §3.5 |
+| C7 | Site cache key: RBP − SP, SP fixed after the prolog | `vm/arenaclosecheck.cpp` `FillSiteFrame`, `RunCheck` | Depends on C6 and on the frame register | Would use `Fp`; the JIT forces a frame pointer in a method with an inlined P/Invoke, but the key has not been written up | **Off** on arm64 (`ARENA_CLOSE_CHECK_SHORTCUT_SITE_CACHE 0`): every hit takes the precise walk |
 | C8 | Escape-byte protocol: plain byte stores | `vm/gchelpers.inl:52-60`, `gc/handletable.inl:39-55`, A1 | Correct because it uses only single-thread program order | arm64 is the first weakly-ordered target; the argument needs a review before resets are enabled | **Open, blocks the barrier** |
 | F1 | FP callee-saved registers | A1, C1 | SysV x64 has none; Windows x64 has `xmm6-xmm15` | arm64 has `v8-v15` (low 64 bits), which the JIT keeps GC references out of | Out of scope for the first port; a GC reference is never in a FP register, so the close check does not need them. The barrier must not clobber them, which a leaf barrier does not |
 
@@ -266,6 +266,78 @@ the escape byte is stored with release ordering (`stlrb`, `VolatileStore`)
 after an intermittent multi-threaded SIGSEGV in `ArenaRegex` that the plain
 store produced on arm64 (C8).
 
+### 3.5 Close-check shortcut 1 on arm64: the safety case
+
+Shortcut 1 (`ARENA_CLOSE_CHECK_SHORTCUT_CALLSITE_SP`) lets the conservative
+stack scan start at the exit call's `InlinedCallFrame` call-site SP instead of
+the stack base, so the native frames below it (the QCall entry and its callees)
+are not scanned. The claim to justify on arm64:
+
+> At the moment the exit QCall runs, every managed reference still usable by a
+> managed frame of the closing thread is also present as a word in
+> `[callSiteSP, stackBase)`, and no word below `callSiteSP` is the only
+> location of such a reference.
+
+The argument, with the arm64 sources it rests on:
+
+1. **The frame's registers are saved inside the frame above `callSiteSP`.**
+   The method holding the inlined P/Invoke (`_ExitArenaScopeCore`) has
+   `compMethodRequiresPInvokeFrame()` true. `CodeGen::Init` then marks every
+   integer callee-saved register modified
+   (`regSet.rsSetRegsModified(RBM_INT_CALLEE_SAVED & ~RBM_FPBASE)`,
+   `jit/codegencommon.cpp:4943-4949`) — on arm64 `RBM_INT_CALLEE_SAVED` is
+   x19-x28 — and asserts `isFramePointerUsed()` (same block). `genProlog`
+   saves every modified register into the frame (`stp x19, x20, [sp, #off]`
+   ..., `jit/codegenarm64.cpp`), i.e. at addresses `>= sp`.
+2. **`callSiteSP` is that frame's SP, and the walker resumes there.**
+   `InlinedCallFrame::UpdateRegDisplay_Impl` (`vm/arm64/stubs.cpp:346-410`)
+   sets `Pc = m_pCallerReturnAddress`, `Sp = m_pCallSiteSP`,
+   `Fp = m_pCalleeSavedFP`, sets the x19-x28 pointers to null (their values
+   come from the method's own prolog saves, read through its GC info at the
+   return address) and sets `ControlPC`/`SP` to the same. The x64 safety case
+   established that `m_pCallSiteSP` is the SP at the call; on arm64 the frame
+   size is fixed after the prolog (no dynamic SP change in a method with a
+   P/Invoke frame without a frame pointer), so `[callSiteSP, callerSp)`
+   covers every slot of this frame, including the saved callee-saved
+   registers.
+3. **FP and LR are paired.** The P/Invoke frame requires a frame pointer, so
+   arm64's frame record is `stp fp, lr, [sp, #-16]!` and the InlinedCallFrame
+   keeps the caller FP (`m_pCalleeSavedFP`); the walker's frame-pointer chain
+   and the register list the close check uses for its stop rule
+   (`ENUM_CALLEE_SAVED_REGISTERS`: Fp, Lr, X19-X28, `vm/arm64/cgencpu.h:21`,
+   `vm/stackwalk.cpp:1480`) are the same list.
+4. **References held in a caller's callee-saved register are on the stack.**
+   A caller such as `TierOpener` may keep a reference in x19 across the exit
+   call (disassembly of optimized Tier1 `TierOpener`: `mov x19, x0` before
+   `blr Action.Invoke`). Point 1's prolog saves x19 into the frame of the
+   method with the inlined P/Invoke; the caller's GC info reports it live at
+   that slot when the precise walk reaches the caller, and the stop rule in
+   `ArenaCheckCrawl` sees the same value in `caller->X19` on the way.
+5. **Funclets.** A funclet is a separate code range whose frame shares the
+   same P/Invoke-style prolog (fp/lr pair, x19-x28 saved) and whose GC info
+   reports its own live slots; the walker reports funclets through their
+   parent, and the scan range `[callSiteSP, stackBase)` covers them while
+   active. The site cache (shortcut 2) refuses funclets; shortcut 1 does not
+   need to know about them.
+6. **Nothing below `callSiteSP` is a managed slot.** Below the call-site SP
+   are the QCall entry stub and native callee frames. Any callee-saved value
+   they hold is also saved above by point 1, and any reference in a scratch
+   register or a native slot is not reported by any frame's GC info (a GC at
+   this point would not keep it alive either), so missing it cannot make a
+   live managed reference dangle.
+
+What this does **not** cover: shortcut 2 (the per-site frame cache), which is
+off on arm64 and stays off until its own proof (SP fixed after prolog, key
+`Fp - SP`) is written; and, like x64, the interpreter and conservative stack
+scanning (out of scope here). If a hole is found, setting
+`ARENA_CLOSE_CHECK_SHORTCUT_CALLSITE_SP 0` in `vm/arenaclosecheck.cpp` turns
+the check off and every close folds.
+
+Evidence that the case holds in practice on this port is in §6: every test of
+a reference kept across the exit folds on a stack hit or on the precise walk
+(`keepalive`, `out-param`, `threads`, `site-threads`, `site-tier` under
+tiering), with `misses=0` under the oracle.
+
 ## 4. Alloc helpers
 
 Nothing in the prototype's allocation fast path is x64-specific, which is why
@@ -326,8 +398,9 @@ table (`SetJitHelperFunction`).
 ## 6. How this was verified on osx-arm64
 
 All runs are Release (`artifacts/bin/coreclr/osx.arm64.Release`), workstation
-non-concurrent GC, `corerun` from the build, an IL-only `System.Private.CoreLib`
-(the prototype's own verification used IL-only too), one test at a time. Exit
+non-concurrent GC, `corerun` from the build, one test at a time; the main runs
+use the IL `System.Private.CoreLib` (as the prototype's own verification did)
+and the E3 row uses a crossgen2'd ReadyToRun CoreLib. Exit
 code 100 is a pass. "Stock" is `04668da72e9` built and run the same way.
 
 Stock build before any change: `./build.sh clr+libs -rc Release -lc Release`
@@ -346,25 +419,35 @@ all went through it. Nothing was run on x64.
 |---|---|---|
 | The seven test programs above, no arena switches | exit 100, 7/7 (scopes inert) | exit 100, 7/7; output **byte-identical** to stock for all seven |
 | `ArenaRouting` `ArenaReuse` `ArenaRegex` `ArenaMisuse` with `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1 GCArenaSafeReset=0` (unsafe reuse, no barrier needed) | `ArenaReuse`: `PASS active=True reuse=True tests=12`; `ArenaRouting` exit 100 | same: `PASS active=True reuse=True tests=12`, `ArenaRouting` exit 100 |
-| Safe reset, the `.csproj` settings (`GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1 GCArenaSafeReset=1`): `ArenaReuse`, `ArenaEscape`, `ArenaCloseCheck`, `ArenaRegex`, `ArenaMisuse`, plus `ArenaBarrierCopyOff`/`On` with `UseGCWriteBarrierCopy=0/1` | **all fail** (no barrier on stock arm64): "the scope did not open", "20 clean scopes reset 0 times", SIGSEGV in `ArenaMisuse` under the unsafe fallback | `ArenaReuse` **PASS** 12/12 (`active=True reuse=True`); `ArenaEscape` **PASS** 13/13; `ArenaRegex` **PASS** 5/5 (6 of 6 runs, 79996 closes / 50443 resets, 0 misses); `ArenaMisuse` **PASS** 33/33; `ArenaBarrierCopyOff`/`On` **PASS**; `ArenaCloseCheck` 11 of 12 sub-tests, `--only threadstatic` fails its counter check (§7) |
-| `ArenaRouting` with its `.csproj` settings (reuse off, safe reset off) | fails `accounting: no gen0 GC within 8364032 bytes after exit` | **identical failure** on port and stock arm64: pre-existing in the prototype on this platform, not a regression |
+| Safe reset, the `.csproj` settings (`GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1 GCArenaSafeReset=1`): `ArenaReuse`, `ArenaEscape`, `ArenaCloseCheck`, `ArenaRegex`, `ArenaMisuse`, plus `ArenaBarrierCopyOff`/`On` | **all fail** (no barrier on stock arm64) | `ArenaReuse` **PASS** 12/12; `ArenaEscape` **PASS** 13/13; `ArenaCloseCheck` **PASS** 12/12 (two runs; `misses=0`); `ArenaRegex` **PASS** 5/5; `ArenaMisuse` **PASS** 33/33; `ArenaBarrierCopyOff`/`On` **PASS** |
+| Same safe-reset set with a **ReadyToRun CoreLib** (E3): `System.Private.CoreLib.dll` crossgen2'd for arm64, rest IL | n/a | `ArenaReuse`, `ArenaEscape`, `ArenaCloseCheck`, `ArenaRegex`, `ArenaMisuse` all **PASS**; the 7 no-scope programs exit 100 with output identical to the IL run. R2R code binds the swapped barrier: a probe whose `List<T>.Add`/`Capacity` (R2R CoreLib) stores scope objects into heap arrays passes with `ReadyToRun=1` (2000 scopes, GCs) |
+| `ArenaRouting` with its `.csproj` settings (reuse off, safe reset off) | fails `accounting: no gen0 GC within 8364032 bytes after exit` | **identical failure** on port and stock arm64: pre-existing, not a regression |
+| A probe that allocates 1.6 M objects and never opens a scope, switches off vs safe reset on | `sum=1600000 gen0=9 total=True`, exit 100 | identical output, exit 100, **no stderr**: nothing opened a scope, so on arm64 no table was allocated and no barrier was touched |
 
-| A probe that allocates 1.6 M objects and never opens a scope, switches off vs `GCArenaUnsafeNoBarrier=1 GCArenaReuseAtClose=1 GCArenaSafeReset=1` (the "on but never opened" arm of §3.1) | `sum=1600000 gen0=9 total=True`, exit 100 | identical output, exit 100, and **no stderr**: nothing opened a scope, so on arm64 no table was allocated and no barrier was touched |
+Two test expectations were gated per target after diagnosis, with comments in
+`src/tests/GC/Arena/ArenaCloseCheck.cs`:
 
-So the port does not regress anything and does not, on its own, make the
-safe-reset tests pass: they need the barrier in §3. The second row is the
-evidence that the GC side, the scope bookkeeping, allocation in regions and
-reset-at-close all work natively on osx-arm64 (`ArenaReuse` 12/12 with
-`active=True reuse=True`), and the third row is the blocked item stated as a
-test result rather than a promise.
-
-`ArenaMisuse` fails in the third row for a different reason and the same way on
-stock: when the barrier is missing the runtime falls back to the unsafe reuse
-mode its contract forbids for a kept object, so a kept object does not survive
-the reset. That is the documented contract of the unsafe mode, not a port
-defect. `ArenaBarrierCopyOff`/`ArenaBarrierCopyOn` are not in the table: they
-test the `DOTNET_UseGCWriteBarrierCopy` fallback, which exists only where a
-copied barrier exists, and were not run.
+- `threadstatic`: the scope folds (`reset=0`, object intact) but on arm64 it
+  folds by **escape** (`escaped=1`) instead of by a **root** (`rootFolds=1`).
+  Instrumented diagnosis: a fresh thread's first thread-static access (idx 24)
+  already allocates an array of `idx + 8 = 32` slots in gen0 before the test's
+  scope opens; `TSLast` (idx 25) fits, so no growth happens inside the scope
+  and the store of a scope object into the gen0 array is a genuine escape
+  recorded by the barrier. On x64 `TSLast`'s access grows the array inside the
+  scope, the new array is in the arena and the native root
+  `pNonCollectibleTlsArrayData` is found by the close check. Both are correct
+  folds; arm64 expects `escaped=1, folds=0`.
+- `site-cache`: the per-site frame cache (shortcut 2) is off on arm64, so the
+  test's `s_siteCache` flag is false there and it expects no cache counters.
+- `site-tier`: a keeping close may now also be explained by a **spill**: on
+  this 16 GB machine the GC's reserved region range is 2 GB (512 regions), and
+  the test folds a whole region per keeping close while folds are charged only
+  for used bytes (the prototype's known fold-pacing gap), so the free list
+  empties and scopes spill into gen0 mid-scope; the close then records no
+  close counter at all (`spilled=1`, `reset=0`). A new GC counter 67
+  (`arena_cnt_spilled_scopes`) is incremented on the spill path and the test
+  accepts a zero-counter keep only when it spilled. `site-tier` prints
+  `spilled=10761` on this machine and passes.
 
 Test programs are built and run by hand with `corerun`, as in
 `src/tests/GC/Arena/docs/TESTING.md` §10:
@@ -391,29 +474,40 @@ $CRR/corerun out/ArenaRouting.dll
 DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 \
 DOTNET_GCArenaSafeReset=0 $CRR/corerun out/ArenaReuse.dll
 
-# what the safe-reset projects ask for (blocked on the barrier on arm64)
+# what the safe-reset projects ask for
 DOTNET_gcServer=0 DOTNET_gcConcurrent=0 DOTNET_GCArenaUnsafeNoBarrier=1 DOTNET_GCArenaReuseAtClose=1 \
 DOTNET_GCArenaSafeReset=1 $CRR/corerun out/ArenaCloseCheck.dll
+
+# E3: ReadyToRun CoreLib (crossgen2 from the build)
+IL=artifacts/bin/coreclr/osx.arm64.Release/IL
+DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/crossgen2/crossgen2.dll \
+  --targetarch arm64 --targetos osx -o root-r2r/System.Private.CoreLib.dll \
+  -r $IL/System.Private.CoreLib.dll --compilebubblegenerics $IL/System.Private.CoreLib.dll
+# then copy the same corerun/libcoreclr/libclrjit over root-r2r and run the sets above
 ```
 
 ## 7. Open items
 
-- **`ArenaCloseCheck --only threadstatic`** (1 of 12): the scope folds and the
-  object is intact, but it folds by *escape* (`escaped=1`) instead of by a
-  *root* (`rootFolds=0`), so the sub-test's counter assertion fails. On the
-  first store into `TSLast` on a test thread the grown thread-statics array was
-  allocated in gen0 while the old one was in the scope region (the escaping
-  store is the element copy in `GetThreadLocalStaticBase`, via
-  `ErectWriteBarrier`), so the barrier records an escape before the close
-  check sees the root. Not diagnosed further; it is a placement difference,
-  not a safety failure (the scope folds).
-- **ReadyToRun (E3) is untested**: all runs use the IL-only
-  `System.Private.CoreLib`. Shipped CoreLibs are precompiled and bind
-  `READYTORUN_HELPER_WriteBarrier`; whether they see a barrier swapped in after
-  load is the open question from the arch plan, now answerable on this port.
-- **The close-check call-site-SP shortcut on arm64 is enabled on a source
-  reading**, not on a written-up safety case like the x64 one; and the site
-  cache stays off. Both need the review the x64 shortcuts got.
+- **Intermittent SIGSEGV in `ArenaRegex` (multi-threaded sub-test), open.**
+  After the release-ordering fix (which took it from 1 in 4 runs to rare), one
+  run in about fifteen still crashes, in the GC's card scan
+  (`mark_through_cards_for_segments` -> `mark_object_simple1`, a null
+  dereference) during a GC triggered from an allocation, i.e. a gen2 holder
+  with a card whose slot is not a valid reference; not yet isolated. Setting
+  no card for destinations already inside an arena region did not remove it
+  (that experiment was reverted to keep parity with the x64 barrier), so the
+  stale-card hypothesis is not confirmed. Needs a repro under the oracle or a
+  GC-break trace before resets are trusted under multi-threaded regex work.
+
+- **ReadyToRun (E3) works on this port** for a CoreLib crossgen'd with the
+  build's crossgen2 (§6). Not covered: R2R framework assemblies other than
+  CoreLib, composite R2R, and R2R code that resolves the barrier before the
+  swap through a path other than the copied barrier address (the swap happens
+  on the copy, which the startup fixups already point at).
+- **Close-check shortcut 1 on arm64 is written up in §3.5** from the arm64 JIT
+  and stack-walk sources and validated by the safe-reset suites; it has not
+  had the adversarial review the x64 shortcuts got. Shortcut 2 (site cache)
+  stays off on arm64.
 - **No escape-trace call-out in the arm64 barrier** (`GCArenaEscapeTrace` shows
   only the C++ hook paths on arm64). Diagnostics only.
 - **Interpreter and conservative stack scanning** are still unsound on this
