@@ -1273,7 +1273,7 @@ void GCToEEInterface::StompWriteBarrier(WriteBarrierParameters* args)
         // first scope Open: nothing was installed at startup.
         assert(args->arena_escape_table != nullptr);
         g_arena_escape_table = args->arena_escape_table;
-        args->arena_escape_barrier_installed = ::ArenaInstallEscapeBarrier(true, &args->arena_escape_uncovered);
+        args->arena_escape_barrier_installed = ::ArenaInstallEscapeBarrier(true, &args->arena_escape_uncovered, &args->arena_escape_barrier_retryable);
 #else
         args->arena_escape_barrier_installed = false;
         args->arena_escape_uncovered = "JIT_WriteBarrier (the arena barrier is installed at startup on this target)";

@@ -133,6 +133,10 @@ struct WriteBarrierParameters
     // a scope); arena_escape_uncovered names the first such path.
     bool arena_escape_barrier_installed;
     const char* arena_escape_uncovered;
+    // Set by the EE (out) with WriteBarrierOp::InstallArenaEscapeBarrier: the
+    // failure is transient (the write barrier has not been selected yet), so
+    // the GC retries at the next Open instead of giving up.
+    bool arena_escape_barrier_retryable;
 
     // Arena scope prototype (GCArenaPoisonReset). Used for WriteBarrierOp::Initialize only.
     // Null unless poison mode is on. Otherwise the EE calls it from its SIGSEGV handler with

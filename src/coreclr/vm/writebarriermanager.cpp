@@ -740,6 +740,10 @@ bool WriteBarrierManager::SwitchToArenaBarrier(bool isRuntimeSuspended)
         case WRITE_BARRIER_BIT_REGIONS64:
             target = WRITE_BARRIER_ARENA_BIT_REGIONS64;
             break;
+        case WRITE_BARRIER_ARENA_BYTE_REGIONS64:
+        case WRITE_BARRIER_ARENA_BIT_REGIONS64:
+            // Already swapped in (a concurrent first Open won); success.
+            return true;
         default:
             return false;
     }
@@ -1378,10 +1382,11 @@ bool IsArenaEscapeBarrierInstalled(const char** uncovered)
 // startup, so a process that opens no scope runs the stock barrier byte for
 // byte. Returns whether every JIT store now records escapes; if not, names the
 // path that does not.
-bool ArenaInstallEscapeBarrier(bool isRuntimeSuspended, const char** uncovered)
+bool ArenaInstallEscapeBarrier(bool isRuntimeSuspended, const char** uncovered, bool* retryable)
 {
     WRAPPER_NO_CONTRACT;
     _ASSERTE(isRuntimeSuspended);
+    *retryable = false;
 
     if (!IsWriteBarrierCopyEnabled())
     {
@@ -1403,7 +1408,10 @@ bool ArenaInstallEscapeBarrier(bool isRuntimeSuspended, const char** uncovered)
     g_arena_escape_trace = ArenaEscapeTraceConfig();
     if (!g_WriteBarrierManager.SwitchToArenaBarrier(isRuntimeSuspended))
     {
-        *uncovered = "JIT_WriteBarrier (the installed barrier has no arm64 arena variant)";
+        // The write barrier has not been selected yet (or is not a region
+        // barrier): transient, the GC retries at the next Open.
+        *uncovered = "JIT_WriteBarrier (the write barrier is not a region barrier yet)";
+        *retryable = true;
         return false;
     }
     *uncovered = nullptr;

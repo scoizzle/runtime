@@ -488,16 +488,32 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
 
 ## 7. Open items
 
-- **Intermittent SIGSEGV in `ArenaRegex` (multi-threaded sub-test), open.**
-  After the release-ordering fix (which took it from 1 in 4 runs to rare), one
-  run in about fifteen still crashes, in the GC's card scan
-  (`mark_through_cards_for_segments` -> `mark_object_simple1`, a null
-  dereference) during a GC triggered from an allocation, i.e. a gen2 holder
-  with a card whose slot is not a valid reference; not yet isolated. Setting
-  no card for destinations already inside an arena region did not remove it
-  (that experiment was reverted to keep parity with the x64 barrier), so the
-  stale-card hypothesis is not confirmed. Needs a repro under the oracle or a
-  GC-break trace before resets are trusted under multi-threaded regex work.
+- **Intermittent SIGSEGV in `ArenaRegex` (multi-threaded sub-test), OPEN.**
+  Bisect (50 runs each, `DOTNET_gcServer=0 DOTNET_gcConcurrent=0`): stock arm64
+  switches off 50/50 pass; port switches off 50/50 pass; unsafe reuse (no
+  barrier) fails/crashes as that mode's contract allows; safe reset: IL 50 runs
+  had 7 crashes and 3 failures, R2R 8 crashes and 2 failures (before the fixes
+  below). The crash is always in the GC's gen2 card scan
+  (`mark_through_cards_for_segments` -> `mark_object_simple1` ->
+  `MethodTable::GetLoaderAllocatorObjectForGC`), from a GC at
+  `arena_exit` or at an allocation. With `GCArenaVerifyClose=1` the oracle
+  prints one `ARENA SAFE RESET MISS heap` (holder `System.ReadOnlyMemory<char>[]`,
+  size 4120, slot +0x2a0, method table checked against a per-process print of
+  `TypeHandle.Value`s) and aborts: a pooled `ArrayPool`-backed
+  `StructListBuilder` array holding a scope string, with no recorded escape.
+  Minimal probes (pool rent/store/return with a warm gen2 pool, direct
+  `ReadOnlyMemory<char>` element store, `Array.Copy` into a pooled array,
+  one-ref struct element/field stores) all record an escape and fold, so the
+  obvious store paths are covered. With `GCArenaVerifyClose=2` (counting)
+  crashes still occur (11 of 20 threads-only runs) with c52/c53 = 0 in the
+  passing runs, so the crash may be a missing **card** (or a card inside a
+  folded arena region promoted to gen2, whose bricks are -1) rather than a
+  wrong reset. Fixed on the way, and still in the tree: the first-install race
+  (two threads could each create an escape table and swap the barrier; now
+  serialized under `more_space_lock_soh`) and transient install failure (the
+  barrier is not yet a region barrier at the first Open; now retried). After
+  those, ArenaRegex full test is 16/20 pass, 1 test failure, 3 crashes; not
+  fixed yet.
 
 - **ReadyToRun (E3) works on this port** for a CoreLib crossgen'd with the
   build's crossgen2 (§6). Not covered: R2R framework assemblies other than

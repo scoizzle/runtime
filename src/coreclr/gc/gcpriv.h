@@ -169,6 +169,7 @@ inline void FATAL_GC_ERROR()
 #define ARENA_SCOPES
 #endif //USE_REGIONS && !MULTIPLE_HEAPS
 
+
 #ifdef USE_REGIONS
 // Currently this -
 // + creates some pins on our own

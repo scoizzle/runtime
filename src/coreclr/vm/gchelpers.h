@@ -125,7 +125,7 @@ bool IsArenaEscapeBarrierInstalled(const char** uncovered);
 // Swaps the escape-recording barrier in at the first scope Open, with the
 // runtime suspended (writebarriermanager.cpp). Never called at startup; see
 // docs/design/arena-arm64-port.md.
-bool ArenaInstallEscapeBarrier(bool isRuntimeSuspended, const char** uncovered);
+bool ArenaInstallEscapeBarrier(bool isRuntimeSuspended, const char** uncovered, bool* retryable);
 #endif // TARGET_ARM64
 
 // Diagnostics (GCArenaEscapeTrace, off by default): escaping stores are

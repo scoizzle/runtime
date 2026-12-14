@@ -6353,9 +6353,19 @@ static void arena_report_no_barrier (const char* why)
 }
 
 #if defined(TARGET_ARM64) && defined(TARGET_UNIX)
-// Set once the first Open has tried the on-demand install, so a target whose
-// barrier cannot be swapped does not suspend the runtime on every Open.
-static bool g_arena_install_attempted = false;
+// Set when the install failed for good (no copied barrier, no regions): no
+// later Open retries it.
+static bool g_arena_install_latched = false;
+
+// The arm64 install is serialized by more_space_lock_soh: arena_enter takes it
+// before calling arena_install_escape_barrier, and the install takes gc_lock
+// inside it, the lock order an allocation-triggered GC uses. Concurrent first
+// Opens (the multi-threaded tests open scopes from several threads at once)
+// must not each create an escape table: the barrier's literal entry is patched
+// with the table the installer created, so a second table would take every
+// later escape somewhere the GC never reads and every close would reset with
+// live references. A thread that waits for the lock re-checks arena_safe_p and
+// finds the install done.
 
 // First Open with safe reset: create the escape table and swap the
 // escape-recording barrier in, both before the scope gets any memory. Called
@@ -6364,11 +6374,10 @@ static bool g_arena_install_attempted = false;
 // barrier the way it does for any write-barrier stomp.
 void gc_heap::arena_install_escape_barrier ()
 {
-    g_arena_install_attempted = true;
-    if (!arena_initialize_escape_table ())
+    assert (arena_safe_reset_p && !arena_safe_reset_covered_p);
+    if ((g_gc_arena_escape_table == nullptr) && !arena_initialize_escape_table ())
     {
         // Out of memory: no table, no barrier. A later Open tries again.
-        g_arena_install_attempted = false;
         arena_report_no_barrier ("the arena escape table could not be allocated");
         return;
     }
@@ -6387,9 +6396,14 @@ void gc_heap::arena_install_escape_barrier ()
 
     // arena_initialize_escape_table set arena_safe_p (the table exists); the
     // EE's answer says whether every store path records escapes with it.
+    // arena_initialize_escape_table set arena_safe_p (the table exists); the
+    // EE's answer says whether every store path records escapes with it. A
+    // transient failure (the barrier is not selected yet) is retried at the
+    // next Open; a permanent one stops the retries.
     arena_safe_reset_covered_p = args.arena_escape_barrier_installed;
-    if (!arena_safe_reset_covered_p)
+    if (!args.arena_escape_barrier_installed)
     {
+        g_arena_install_latched = !args.arena_escape_barrier_retryable;
         arena_report_no_barrier ((args.arena_escape_uncovered != nullptr)
             ? args.arena_escape_uncovered
             : "the escape-recording write barrier could not be installed");
@@ -6406,9 +6420,17 @@ bool gc_heap::arena_enter (alloc_context* acontext, size_t size_hint)
     // (docs/design/arena-arm64-port.md §3.1). The first Open performs the swap;
     // the assertion below checks it finished before a scope gets memory.
     if ((acontext != nullptr) && arena_enabled_p && arena_safe_reset_p &&
-        !arena_safe_p && !g_arena_install_attempted)
+        !arena_safe_reset_covered_p && !g_arena_install_latched)
     {
-        arena_install_escape_barrier ();
+        // Serialized by the allocation lock, which arena_install_escape_barrier
+        // needs (it takes gc_lock inside it). A thread that waited here finds
+        // the install done and skips it.
+        enter_spin_lock_msl (&more_space_lock_soh);
+        if (!arena_safe_reset_covered_p && !g_arena_install_latched)
+        {
+            arena_install_escape_barrier ();
+        }
+        leave_spin_lock (&more_space_lock_soh);
     }
 #endif // TARGET_ARM64 && TARGET_UNIX
     // Safe reset needs every store path to record escapes. When one does not
@@ -7901,16 +7923,16 @@ bool gc_heap::arena_check_region_objects (heap_segment* region, int align_const,
                     else if (arena_safe_check_p)
                     {
                         fprintf (stderr,
-                            "ARENA SAFE RESET MISS heap: object %p (method table %p) slot %p refers to %p in an arena scope with no recorded escape that is being reset\n",
-                            (void*)o, (void*)method_table (o), (void*)poo, (void*)child);
+                            "ARENA SAFE RESET MISS heap: object %p (method table %p, size %zu, slot +0x%zx) slot %p refers to %p in an arena scope with no recorded escape that is being reset\n",
+                            (void*)o, (void*)method_table (o), size (o), (size_t)((uint8_t*)poo - o), (void*)poo, (void*)child);
                         fflush (stderr);
                         FATAL_GC_ERROR();
                     }
                     else
                     {
                         fprintf (stderr,
-                            "ARENA CONTRACT VIOLATION: object %p (method table %p) slot %p refers to %p in an arena scope that is being folded (closed or spilled)\n",
-                            (void*)o, (void*)method_table (o), (void*)poo, (void*)child);
+                            "ARENA CONTRACT VIOLATION: object %p (method table %p, size %zu, slot +0x%zx) slot %p refers to %p in an arena scope that is being folded (closed or spilled)\n",
+                            (void*)o, (void*)method_table (o), size (o), (size_t)((uint8_t*)poo - o), (void*)poo, (void*)child);
                         fflush (stderr);
                         FATAL_GC_ERROR();
                     }
