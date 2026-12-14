@@ -679,17 +679,9 @@ def table(products):
         g = match.get(product, {}).get(f"{fl}-{shape}-{load}")
         return (g["mb"], rows.get((fl, shape, load, "tuned", g["mb"]))) if g else (None, None)
 
-    def configs_of(fl, shape, load, suffix=""):
-        """(label, Row, product or None, tuned budget or None) in display order."""
+    def scoped_lines(fl, shape, load, suffix=""):
+        """Out of the box and the scoped configurations: the headline comparison (no tuned rows)."""
         lines = [("out of the box", rows.get((fl, shape, load, "stock" + suffix, None)), None, None)]
-        if not suffix:
-            shown = set()
-            for p in products:
-                mb, t = tuned_of(fl, shape, load, p)
-                if mb and mb not in shown:
-                    shown.add(mb)
-                    who = [q for q in products if tuned_of(fl, shape, load, q)[0] == mb]
-                    lines.append((f"tuned, gen0 fixed at {mb} MB" + (f" (matches {' and '.join(lab[q].split(',')[1].strip().split(' ')[0] for q in who)})" if len(products) > 1 else ""), t, None, mb))
         for p in products:
             for extra, tag in (("", ""), ("-nobackoff", ", back-off off")):
                 r = rows.get((fl, shape, load, f"on-{p}{extra}" + suffix, None))
@@ -697,63 +689,97 @@ def table(products):
                     lines.append((lab[p] + tag, r, p, None))
         return lines
 
-    for fl in FLAVOURS:
-        gc = {"wks-bgc": "workstation GC", "svr-bgc": "server GC"}[fl]
-        P(f"\n### Closed loop, {gc}: throughput\n")
-        P("| shape, in flight | configuration | req/s, median (min-max), n | req/s vs out of the box; vs its tuned match |")
+    def tuned_lines(fl, shape, load):
+        """Out of the box and the hand-tuned (fixed gen0 budget) row: the side comparison."""
+        lines = [("out of the box", rows.get((fl, shape, load, "stock", None)), None, None)]
+        shown = set()
+        for p in products:
+            mb, r = tuned_of(fl, shape, load, p)
+            if mb and mb not in shown:
+                shown.add(mb)
+                lines.append((f"tuned, gen0 fixed at {mb} MB", r, None, mb))
+        return lines
+
+    def throughput(fl, lines_of, title):
+        P(f"\n### {title}\n")
+        P("| shape, in flight | configuration | req/s, median (min-max), n | req/s vs out of the box |")
         P("|---|---|--:|--:|")
         for shape in SHAPES:
             for load in ("c64", "c256"):
-                lines = configs_of(fl, shape, load)
+                lines = lines_of(fl, shape, load)
                 stock = lines[0][1]
                 for label, r, prod, mb in lines:
                     if not r or not r.n:
                         continue
-                    vs = "-"
-                    if prod:
-                        _, t = tuned_of(fl, shape, load, prod)
-                        vs = f"{pct(r.rps, stock and stock.rps)}; {pct(r.rps, t and t.rps)}"
-                    elif mb:
-                        vs = f"{pct(r.rps, stock and stock.rps)}; -"
-                    P(f"| {shape}, {load[1:]} | {label} | {fnum(r.rps)} req/s ({fnum(r.rps_lo)}-{fnum(r.rps_hi)}), n={r.n} | {vs} |")
-        P(f"\n### Closed loop, {gc}: pauses and memory\n")
+                    P(f"| {shape}, {load[1:]} | {label} | {fnum(r.rps)} req/s ({fnum(r.rps_lo)}-{fnum(r.rps_hi)}), n={r.n} | "
+                      f"{pct(r.rps, stock and stock.rps) if (prod or mb) else '-'} |")
+
+    def pauses(fl, lines_of, title):
+        P(f"\n### {title}\n")
         P("| shape, in flight | configuration | pause share of wall time; p99 latency | peak RSS / peak committed |")
         P("|---|---|--:|--:|")
         for shape in SHAPES:
             for load in ("c64", "c256"):
-                for label, r, prod, mb in configs_of(fl, shape, load):
+                for label, r, prod, mb in lines_of(fl, shape, load):
                     if r and r.n:
-                        P(f"| {shape}, {load[1:]} | {label} | {fnum(r.pause)} %; {fnum(r.p99)} ms | {fnum(r.rss)} MB / {fnum(r.com)} MB |")
-        for load, share in (("l50", "50 %"), ("l75", "75 %")):
-            P(f"\n### Fixed load at {share} of out-of-the-box stock's largest req/s, {gc}: latency from the scheduled send time\n")
-            P("| shape, request rate | configuration | latency p50 / p99 / p99.9 / max | pause share; peak RSS / peak committed |")
-            P("|---|---|--:|--:|")
-            for shape in SHAPES:
+                        P(f"| {shape}, {load[1:]} | {label} | {fnum(r.pause)} %; {fnum(r.p99)} ms | "
+                          f"{fnum(r.rss)} MB / {fnum(r.com)} MB |")
+
+    def latency(fl, lines_of, title):
+        P(f"\n### {title}\n")
+        P("| shape, request rate | configuration | latency p50 / p99 / p99.9 / max | pause share; peak RSS / peak committed |")
+        P("|---|---|--:|--:|")
+        for shape in SHAPES:
+            for load in ("l50", "l75"):
                 rate = (rates.get(f"{fl}:{shape}") or {}).get(load)
-                for label, r, prod, mb in configs_of(fl, shape, load):
+                for label, r, prod, mb in lines_of(fl, shape, load):
                     if r and r.n:
                         P(f"| {shape}, {fnum(rate)} req/s | {label} | {fnum(r.p50)} / {fnum(r.p99)} / {fnum(r.p999)} / {fnum(r.pmax)} ms | "
                           f"{fnum(r.pause)} %; {fnum(r.rss)} MB / {fnum(r.com)} MB |")
-        for suffix, what in (("-lim", "out-of-the-box stock's peak committed, rounded up to 16 MB"), ("-lim80", "80 % of that limit")):
-            if not any(k[0] == fl and k[3].endswith(suffix) for k in rows):
-                continue
-            P(f"\n### Heap hard limit = {what}, {gc}: closed loop\n")
-            P("| shape, in flight, limit | configuration | req/s (vs out of the box under the limit); p99 latency | pause share; peak RSS; out of memory |")
-            P("|---|---|--:|--:|")
-            for shape in SHAPES:
-                for load in ("c64", "c256"):
-                    L = limits.get(f"{fl}:{shape}:{load}") or {}
-                    lim = L.get("limit80_mb" if suffix == "-lim80" else "limit_mb")
-                    lines = configs_of(fl, shape, load, suffix)
-                    stock = lines[0][1]
-                    for label, r, prod, mb in lines:
-                        if not r:
-                            continue
-                        oom = "none" if not (r.oom or r.failed_reqs or r.died) else \
-                            f"{r.oom:,} thrown, {r.failed_reqs:,} failed requests, server gone in {r.died} of {len(r.recs)} runs"
-                        perf = "no valid run" if not r.n else (f"{fnum(r.rps)} req/s" + (f" ({pct(r.rps, stock and stock.rps)})" if prod else "") + f"; {fnum(r.p99)} ms")
-                        mem = "n/a" if not r.n else f"{fnum(r.pause)} %; {fnum(r.rss)} MB"
-                        P(f"| {shape}, {load[1:]}, {fnum(lim)} MB | {label} | {perf} | {mem}; {oom} |")
+
+    def limited(fl, gc, suffix, what, lines_of):
+        if not any(k[0] == fl and k[3].endswith(suffix) for k in rows):
+            return
+        P(f"\n### Heap hard limit = {what}, {gc}: closed loop\n")
+        P("| shape, in flight, limit | configuration | req/s (vs out of the box under the limit); p99 latency | pause share; peak RSS; out of memory |")
+        P("|---|---|--:|--:|")
+        for shape in SHAPES:
+            for load in ("c64", "c256"):
+                L = limits.get(f"{fl}:{shape}:{load}") or {}
+                lim = L.get("limit80_mb" if suffix == "-lim80" else "limit_mb")
+                lines = lines_of(fl, shape, load, suffix)
+                stock = lines[0][1]
+                for label, r, prod, mb in lines:
+                    if not r:
+                        continue
+                    oom = "none" if not (r.oom or r.failed_reqs or r.died) else \
+                        f"{r.oom:,} thrown, {r.failed_reqs:,} failed requests, server gone in {r.died} of {len(r.recs)} runs"
+                    perf = "no valid run" if not r.n else (f"{fnum(r.rps)} req/s" + (f" ({pct(r.rps, stock and stock.rps)})" if prod else "") + f"; {fnum(r.p99)} ms")
+                    mem = "n/a" if not r.n else f"{fnum(r.pause)} %; {fnum(r.rss)} MB"
+                    P(f"| {shape}, {load[1:]}, {fnum(lim)} MB | {label} | {perf} | {mem}; {oom} |")
+
+    # HEADLINE: scopes against stock's defaults, every GC mode, all three run types.
+    P("\n## Headline: scopes against stock's defaults")
+    for fl in FLAVOURS:
+        gc = {"wks-bgc": "workstation GC", "svr-bgc": "server GC"}[fl]
+        P(f"\n## {gc}")
+        throughput(fl, scoped_lines, f"Closed loop, {gc}: throughput")
+        pauses(fl, scoped_lines, f"Closed loop, {gc}: pauses and memory")
+        latency(fl, scoped_lines, f"Fixed load at 50 % and 75 % of out-of-the-box stock's largest req/s, {gc}: latency from the scheduled send time")
+        limited(fl, gc, "-lim", "out-of-the-box stock's peak committed under the final harness, rounded up to 16 MB", scoped_lines)
+        limited(fl, gc, "-lim80", "80 % of that limit", scoped_lines)
+
+    # SIDE: hand-tuned gen0. Only the definition; no interpretation.
+    P("\n## Side comparison: hand-tuned gen0")
+    P("\nStock with a fixed gen0 budget (the smallest and largest budget set to the same value), matched per row "
+      "on the scoped run's peak resident memory. Separate from the headline above.")
+    for fl in FLAVOURS:
+        gc = {"wks-bgc": "workstation GC", "svr-bgc": "server GC"}[fl]
+        P(f"\n### {gc}")
+        throughput(fl, tuned_lines, f"Closed loop, {gc}: throughput")
+        pauses(fl, tuned_lines, f"Closed loop, {gc}: pauses and memory")
+        latency(fl, tuned_lines, f"Fixed load at 50 % and 75 %, {gc}: latency from the scheduled send time")
+
     lags = [(row.lag99, row.sched99, k) for k, row in rows.items() if k[2][0] == "l" and row.n and row.lag99 == row.lag99]
     if lags:
         worst = max(lags)
