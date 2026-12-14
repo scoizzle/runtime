@@ -572,6 +572,21 @@ DOTNET_ROOT=$PWD/.dotnet .dotnet/dotnet artifacts/bin/coreclr/osx.arm64.Release/
   unscoped `PlainDigest` thread) with **no ARENA USE AFTER RESET report**, i.e.
   the faulting address was not a quarantined/decommitted reset region. So a
   reset region wiped under a live object is not supported as the mechanism.
+  One AV caught under lldb (after 214 runs; the runtime translated the
+  SIGSEGV into `AccessViolationException` and then aborted on SIGABRT, so the
+  stop showed the managed stack rather than the faulting instruction) has a
+  sharper stack than the earlier NREs:
+  `StructListBuilder<ReadOnlyMemory<char>>` <- `Regex+<>c.<Replace>b__102_0`
+  <- `Regex.RunAllMatchesWithCallback` <- `Regex.Replace(MatchEvaluator, ...)`
+  <- `Program.Digest` <- `Program.PlainDigest` (an **unscoped** thread). The
+  fault is inside the segments builder's array access on a pooled
+  `ReadOnlyMemory<char>[]` that the unscoped thread just rented: the pool
+  handed out an array whose memory is not a live object. A multithreaded
+  ArrayPool probe (`PoolMT`: 8 threads, half scoped, rent/fill/read/return
+  40k times each) passes 15/15 on IL and R2R, so the pool path alone does not
+  reproduce it. Next: narrow the builder path under the lldb SIGSEGV stop
+  (forcing SIGSEGV stop in lldb did not hit in 250 runs) and log pool
+  rent/return identities against scopes.
 - **`ArenaCloseCheck` `site-tier` OutOfMemoryException** (seen once in 3 runs):
   `MakeChain` fails to allocate inside `TestSiteTier`, which folds ~10k 4 MB
   regions in 1.5 s while folds are charged only for used bytes (the
