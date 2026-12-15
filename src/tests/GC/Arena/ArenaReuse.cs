@@ -993,21 +993,44 @@ internal static class Program
             long expected = GcMid(300 + round, Count, pres);
             Check(expected != long.MinValue, "unscoped run changed across GCs");
 
-            pres = MakePres(16);   // fresh gen0 objects for the scope to refer to
-            long c8 = C(8), c32 = C(RegionsResetAtClose);
-            long sum = Scoped(Body.GcMid, 300 + round, Count, pres);
-            Check(sum == expected, $"round {round}: checksum {sum} != {expected} (MinValue = changed across GCs in the scope)");
-            for (int i = 0; i < pres.Length; i++)
+            // Enters are inert while a background GC runs (counter 85): with
+            // background GC on, one the GCs above or another sub-test started
+            // can still be running here, and then no scope opens, nothing is
+            // folded and nothing is reset. That attempt checks the body and
+            // runs again; the fold below must still be seen in a scope that
+            // opened.
+            for (int attempt = 0; ; attempt++)
             {
-                Check(pres[i].Value == 5000 + (i * 17), $"round {round}: pre-scope object {i} corrupted");
-            }
-            if (s_active)
-            {
+                pres = MakePres(16);   // fresh gen0 objects for the scope to refer to
+                long c1 = C(ScopesOpened), c8 = C(8), c32 = C(RegionsResetAtClose), c85 = C(85);
+                long sum = Scoped(Body.GcMid, 300 + round, Count, pres);
+                Check(sum == expected, $"round {round}: checksum {sum} != {expected} (MinValue = changed across GCs in the scope)");
+                for (int i = 0; i < pres.Length; i++)
+                {
+                    Check(pres[i].Value == 5000 + (i * 17), $"round {round}: pre-scope object {i} corrupted");
+                }
+                if (!s_active)
+                {
+                    break;
+                }
+
+                string deltas = $"opened (1) {C(ScopesOpened) - c1}, folded by a GC (8) {C(8) - c8}, " +
+                                $"reset (32) {C(RegionsResetAtClose) - c32}, inert by a background GC (85) {C(85) - c85}";
+                if ((C(ScopesOpened) == c1) && (C(85) > c85))
+                {
+                    Check(C(RegionsResetAtClose) == c32, $"round {round}: a scope whose enter a background GC made inert was reset; {deltas}");
+                    Check(attempt < 50, $"round {round}: 50 enters in a row were inert by a background GC; {deltas}");
+                    Console.WriteLine($"gc-mid-scope: round {round} attempt {attempt}: enter inert by a background GC, again; {deltas}");
+                    Thread.Sleep(10);
+                    continue;
+                }
+
                 // Under GC stress every stress GC may be a blocking gen2 GC that
                 // spills the scope before its first allocation (0 regions folded,
                 // counter 8 unchanged): there the scope must still not be reset.
                 Check((C(8) > c8) || (s_stress && (C(RegionsResetAtClose) == c32)),
-                    $"round {round}: the gen2 GC in the scope did not fold it (counter 8)");
+                    $"round {round}: the gen2 GC in the scope did not fold it (counter 8); {deltas}");
+                break;
             }
 
             // Later scopes on the thread work.
