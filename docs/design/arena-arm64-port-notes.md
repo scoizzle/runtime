@@ -111,3 +111,68 @@ stand today:
 
 Changes to the barrier or allocation-helper design will be noted in
 `src/tests/GC/Arena/STRIP-NOTES.md` as they land.
+
+## Status on osx-arm64 (branch `arena-arm64`)
+
+Ported on top of the zero-cost gating base (`ab6c0f9caba`):
+
+| Commit | Change |
+|---|---|
+| `7f8479df9b2` | arm64 arena barrier bodies, byte and bitwise cards (`JIT_WriteBarrier_Arena_Byte_Region64`, `JIT_WriteBarrier_Arena_Region64`), escape-table literal slot; `ldarb`/`stlrb` on the arena path only |
+| `5db06ed0e9d` | gate on for arm64 Unix; `ArmArenaBarrier` picks the arena flavour of the installed card granularity; the escape-table literal is written only while an arena flavour is installed |
+| `04725f87739` | the close check builds on arm64 Unix (`ENUM_CALLEE_SAVED_REGISTERS`, scalar scan); x64 unchanged |
+| `c857be4c7fd`, `13f9d5c6f06` | test portability (ArenaCloseCheck, ArenaRegionDemand) |
+
+The instruction-cache flush the arm64 swap needs is the one
+`ArenaArmOnFirstEnter` already issues on `SWB_ICACHE_FLUSH`. Without it
+(`arena-arm64-pregating`) stale lines of the stock barrier ran interleaved with
+the arena body and an R2R CoreLib faulted about 2 runs in 100.
+
+Tests: the 43 `.csproj` in `src/tests/GC/Arena`, each with its own environment
+and arguments, Release, IL CoreLib: 42 pass; R2R CoreLib (crossgen2'd with the
+same JIT): 42 pass. The failure in both is `ArenaSiteBackoff`: the per-site
+back-off (`comutilnative.cpp`, opt-in through `GCArenaSiteBackoffBytes`) stays
+x64-only, because its frame cache reads the return address at caller SP - 8,
+where an x64 call leaves it; arm64 saves LR in the frame record at a
+layout-dependent offset, so it needs a different cache.
+
+### Zero cost with no scope
+
+Upstream stock is `6d574553e55` built with the same command. All runs exit 100.
+
+| | port, GCArenaScopes=0 | port, =1, no scope | stock |
+|---|---|---|---|
+| ArenaStoreBench ns/store (median of 5) | 4.956 | 4.953 | 4.960 |
+| ArenaBulkCopyBench ns/copy (median of 5) | 76.31 | 75.66 | 76.14 |
+| ArenaOffSame | collection counts identical to stock (script PASS) | | |
+
+Instructions retired (`/usr/bin/time -l`, interleaved runs) show a small
+excess for the port: ArenaOffSame +0.16 % (median of 50, Mann-Whitney
+p = 0.0002 against the base), an empty program +0.5 to +0.8 M of 316 M. The
+same measurement puts the unported base at stock (ArenaOffSame +0.03 %,
+p = 0.43). What it is:
+
+- It is a fixed startup amount, not per operation: the empty program shows
+  the same excess as ArenaOffSame.
+- The C++ store hooks are not it: the port with `ArenaNoteStore` and the bulk
+  copy hook compiled out measures the same (+0.27 %, p = 0.07 against the
+  port).
+- It is binary layout, not executed code: the asm-only commit `7f8479df9b2`,
+  whose new code never runs without a scope, already measures +0.44 M over a
+  build of the base from the same worktree, and two builds of identical source
+  (`04725f87739` twice) differ by 0.23 to 0.4 M. The count correlates only
+  weakly with page reclaims (r = 0.23), so the layout effect is not only page
+  faults.
+
+So with no scope the port adds no executed path this measurement can resolve;
+the residual is inside the build-to-build layout variance of about 0.4 M
+instructions (0.1 %) per process. Time per store and per bulk copy is at stock.
+
+### Throughput before the gating base (`arena-arm64-pregating`)
+
+`run-bench.sh`, 14 configurations x 3 shapes x 5 repetitions, no checksum
+mismatch and no violating close. Port off-plain against stock: S1 +6.5 %,
+S2 -0.6 %, S3 +1.4 %; switch on, no scope: +5.7 %, +2.4 %, +0.3 %. Reset at
+close: S1 +33 % (gen0 GCs 9654 to 75), S2 +903 %, S3 +15 %. Folding every
+scope to gen0 under 256 threads (S3 on-scope) is -56 % with a 205 ms p99
+pause: a policy point, not a port issue.
