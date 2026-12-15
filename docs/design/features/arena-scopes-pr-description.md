@@ -1,7 +1,8 @@
 # [Research prototype, not for merge] Arena scopes: allocation scopes the GC can reset without a collection
 
-**Research prototype, not for merge.** A measurement vehicle for a design discussion: Linux x64
-with regions only, off by default, internal.
+**Research prototype, not for merge.** A measurement vehicle for a design discussion: x64 Linux and
+arm64 Unix with regions (arm64 tested on macOS only; Linux arm64 untested; Windows not implemented,
+scopes never open), off by default, internal.
 
 ## The problem
 
@@ -26,7 +27,12 @@ using (ArenaScope.Open())
 ## What it buys
 
 Four ASP.NET Core endpoints, 11–145 KB per request, against stock .NET (`6d574553e55`); scopes are
-`c2a2b8e3693`, back-off off.
+`c2a2b8e3693`, back-off off. This table and "The losses" are from that earlier build (bench3, 13 and
+14 December 2026). The merged build `3d91900425e` was measured again on 15 December 2026, with fresh
+stock runs: scopes are ahead of stock in every closed-loop and heap-limit row, and fixed-load p99 is
+noisy and worse on three rows; see
+[bench3-merged.md](../../../src/tests/GC/Arena/aspnet/results/bench3-merged.md). arm64 (macOS,
+micro-benchmark): [arm64-merged.md](../../../src/tests/GC/Arena/aspnet/results/arm64-merged.md).
 
 | Shape, GC | Closed loop, req/s vs stock (64 / 256) | Heap limit, req/s vs stock (64 / 256) | Fixed-load p99 |
 |---|--:|--:|---|
@@ -78,6 +84,9 @@ notification with background GC on). Numbers and back-off measurements are in no
 - Conservative scanning makes scopes inert; an interpreter frame folds.
 - Scopes stand aside during a background GC; keeping them working is future work.
 
-Design: [arena-scopes.md](arena-scopes.md); results:
-[bench3.md](../../../src/tests/GC/Arena/aspnet/results/bench3.md), notes (x) of
+Design: [arena-scopes.md](arena-scopes.md); arm64 port:
+[arena-arm64-port-notes.md](../arena-arm64-port-notes.md); results:
+[bench3-merged.md](../../../src/tests/GC/Arena/aspnet/results/bench3-merged.md) (merged build),
+[arm64-merged.md](../../../src/tests/GC/Arena/aspnet/results/arm64-merged.md),
+[bench3.md](../../../src/tests/GC/Arena/aspnet/results/bench3.md) (earlier build), notes (x) of
 `STRIP-NOTES.md` and [zero-cost.md](../../../src/tests/GC/Arena/aspnet/results/zero-cost.md).

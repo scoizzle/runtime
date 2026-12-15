@@ -11,21 +11,42 @@ at a time. An arena scope marks such a stretch: the thread allocates from GC reg
 its own, and at close the runtime resets them if nothing outside refers in, else folds them into
 gen0. It is a hint: a reachable object is never freed. Four ASP.NET Core endpoints, 11–145 KB per
 request, with and without a scope. **Stock:** .NET `6d574553e55`, defaults; server GC has DATAS
-on. **Scopes:** `c2a2b8e3693` with `DOTNET_GCArenaScopes=1` and the opt-in back-off off.
+on. **Scopes:** `3d91900425e` (branch `arena-scopes-merged`) with `DOTNET_GCArenaScopes=1`; the
+opt-in back-off is off by default and was not used. Linux x64, one campaign on 15 December 2026.
+
+The scoped configuration was run as two independent repetition sets, A and B (B also sets
+`DOTNET_GCArenaSiteBackoffBytes=0`, which is already the default, so A and B run the same code).
+Each cell shows A (B); where they disagree, that is run-to-run spread.
 
 | Shape, GC | Closed loop, req/s vs stock, 64 / 256 | Heap limit, req/s vs stock, 64 / 256 | Fixed-load p99 (50 % / 75 %) |
 |---|--:|--:|---|
-| Heavy, workstation | +149.5 / +163.4 % | +157.7 / +177.4 % | loses at 50 % (4.9 vs 2.2 ms) |
-| Heavy, server | +49.1 / +60.2 % | +70.9 / +83.0 % | better |
-| JSON API, workstation | +26.6 / +31.2 % | +28.1 / +32.1 % | better |
-| JSON API, server | +7.5 / +7.2 % | +18.2 / +15.3 % | loses at 50 % (27.4 vs 5.6 ms) |
-| Ingest, workstation | +9.0 / +19.2 % | +20.8 / +39.5 % | better |
-| Ingest, server | +3.1 / −0.0 % | +12.5 / +9.8 % | loses at 75 % (325 vs 155 ms) |
-| Fortunes, workstation | +6.9 / −2.5 % | +34.5 / +18.4 % | loses at 50 % and 75 % (8.0 vs 7.2; 1,366 vs 841 ms) |
-| Fortunes, server | +16.0 / +8.7 % | +19.3 / −0.5 % | better |
+| Heavy, workstation | +146.4 / +163.0 % (+148.9 / +163.6 %) | +148.3 / +163.8 % (+154.1 / +162.2 %) | better in both sets |
+| Heavy, server | +49.9 / +58.0 % (+51.1 / +54.9 %) | +66.4 / +74.6 % (+57.7 / +75.3 %) | better in both sets |
+| JSON API, workstation | +27.3 / +34.7 % (+26.4 / +34.0 %) | +27.4 / +31.9 % (+27.2 / +30.1 %) | better in both sets |
+| JSON API, server | +8.5 / +13.3 % (+6.3 / +13.6 %) | +16.6 / +17.7 % (+17.5 / +18.1 %) | better in both sets (75 %: 294 and 9.10 vs 374 ms) |
+| Ingest, workstation | +14.8 / +26.3 % (+15.5 / +26.8 %) | +23.5 / +38.8 % (+23.7 / +39.0 %) | worse at 50 % in set A only (25.6 vs 8.97 ms; set B 5.19 ms) |
+| Ingest, server | +2.7 / +4.9 % (+3.6 / +6.4 %) | +12.6 / +14.9 % (+12.8 / +14.6 %) | worse at 75 % in both sets (880 and 1,143 vs 122 ms) |
+| Fortunes, workstation | +12.2 / +9.4 % (+12.8 / +11.4 %) | +52.1 / +32.7 % (+51.9 / +34.4 %) | worse at 75 % in both sets (1,414 and 1,016 vs 684 ms) |
+| Fortunes, server | +28.8 / +2.4 % (+28.1 / +1.7 %) | +31.1 / +10.4 % (+29.8 / +11.6 %) | better in both sets |
 
-Heap limit: 16–96 MB, from stock at a non-binding 16 GB limit (small catalogues). Losses:
-workstation fortunes closed loop −2.5 %; server fortunes under 48 MB −0.5 %.
+Closed loop and heap limit: scopes ahead of stock in every row in both sets; the smallest gains are
+server fortunes at 256 (+2.4 % / +1.7 %) and server ingest at 64 (+2.7 % / +3.6 %). Heap limit:
+16–96 MB, from stock at a non-binding 16 GB limit (small catalogues). Fixed-load p99 is noisy: the
+two identical sets give 25.6 and 5.19 ms for workstation ingest at 50 %, and 294 and 9.10 ms for
+server JSON API at 75 %; stock server ingest at 75 % ranges from 115 to 778 ms over its three runs.
+Read single fixed-load p99 cells as indicative, not as a measured difference.
+
+On arm64 (Apple M-series, macOS; a micro-benchmark, `ArenaBench`, iterations per second, median of 5)
+the merged branch gains as well:
+
+| Shape | Stock, workstation | Stock, server | Scopes, workstation (vs stock workstation) | Scopes, server (vs stock server) |
+|---|--:|--:|--:|--:|
+| S1, 1 thread | 183,877 | 120,044 | 222,154 (+20.8 %) | 224,442 (+87.0 %) |
+| S2, 12 threads | 125,214 | 251,460 | 771,097 (+515.8 %) | bimodal, about 660 k or 860–913 k: 2.6–3.6× stock server |
+| S3, 256 threads | 17,797 | 3,354 | 19,965 (+12.2 %) | 20,414 (+508.7 %; +14.7 % vs stock workstation) |
+
+Stock server GC collapses on S3 (507 gen2 GCs), so most of S3's server gain is stock's loss. With
+the switch unset the port is within noise of stock workstation (S1 −1.8 %, S2 −0.4 %, S3 +0.9 %).
 
 ### API Proposal
 
@@ -66,7 +87,8 @@ app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
 - Safety: an escape record and a stack scan before any reset, with fatal checks in every build.
 - About 0.3 microseconds of fixed cost per scope, so small shapes gain little.
 - The opt-in back-off declines scopes at small sites; off by default, unused here.
-- x64 Linux with regions only.
+- Platforms: x64 Linux and arm64 Unix, with regions. arm64 is tested on macOS only; Linux arm64
+  is built by the same code but untested. Windows is not implemented: scopes never open there.
 - Fewer gen0 collections, so finalizers run later (backstop: 1 GB of resets).
 
 ### Open questions
@@ -75,107 +97,102 @@ app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
 2. Is folding open scopes at every collection the permanent rule?
 
 More in the
-[design document](https://github.com/scoizzle/runtime/blob/arena-scopes-min/docs/design/features/arena-scopes.md).
+[design document](https://github.com/scoizzle/runtime/blob/arena-scopes-merged/docs/design/features/arena-scopes.md).
 
 <details>
 <summary>Measurements</summary>
 
-Medians of 3 or 4 runs; scopes use the default back-off off.
+Linux x64, AMD Ryzen 5 2600X under WSL2, load generator on the same machine. Medians of 3 or 4
+runs. Stock `6d574553e55` out of the box; scopes `3d91900425e` in two independent repetition sets
+of the same configuration, A and B (see above). The hand-tuned gen0 side comparison was not run on
+this build and is not shown. Full tables:
+[bench3-merged.md](https://github.com/scoizzle/runtime/blob/arena-scopes-merged/src/tests/GC/Arena/aspnet/results/bench3-merged.md);
+arm64:
+[arm64-merged.md](https://github.com/scoizzle/runtime/blob/arena-scopes-merged/src/tests/GC/Arena/aspnet/results/arm64-merged.md).
 
 **Closed loop, workstation GC**
 
-| Shape, in flight | Stock, req/s | Scopes, req/s (change) |
-|---|--:|--:|
-| Heavy, 64 | 13,542 | 33,790 (+149.5 %) |
-| Heavy, 256 | 13,981 | 36,821 (+163.4 %) |
-| JSON API, 64 | 13,638 | 17,271 (+26.6 %) |
-| JSON API, 256 | 13,262 | 17,399 (+31.2 %) |
-| Ingest, 64 | 28,771 | 31,367 (+9.0 %) |
-| Ingest, 256 | 29,465 | 35,113 (+19.2 %) |
-| Fortunes, 64 | 62,935 | 67,295 (+6.9 %) |
-| Fortunes, 256 | 76,270 | 74,367 (−2.5 %) |
+| Shape, in flight | Stock, req/s | Scopes A, req/s (change) | Scopes B, req/s (change) |
+|---|--:|--:|--:|
+| Heavy, 64 | 13,357 | 32,914 (+146.4 %) | 33,247 (+148.9 %) |
+| Heavy, 256 | 13,716 | 36,068 (+163.0 %) | 36,153 (+163.6 %) |
+| JSON API, 64 | 13,264 | 16,881 (+27.3 %) | 16,768 (+26.4 %) |
+| JSON API, 256 | 12,778 | 17,207 (+34.7 %) | 17,128 (+34.0 %) |
+| Ingest, 64 | 27,927 | 32,049 (+14.8 %) | 32,268 (+15.5 %) |
+| Ingest, 256 | 28,936 | 36,551 (+26.3 %) | 36,701 (+26.8 %) |
+| Fortunes, 64 | 69,076 | 77,498 (+12.2 %) | 77,921 (+12.8 %) |
+| Fortunes, 256 | 78,025 | 85,335 (+9.4 %) | 86,930 (+11.4 %) |
 
 **Closed loop, server GC**
 
-| Shape, in flight | Stock, req/s | Scopes, req/s (change) |
-|---|--:|--:|
-| Heavy, 64 | 23,146 | 34,521 (+49.1 %) |
-| Heavy, 256 | 23,438 | 37,559 (+60.2 %) |
-| JSON API, 64 | 16,317 | 17,542 (+7.5 %) |
-| JSON API, 256 | 16,350 | 17,529 (+7.2 %) |
-| Ingest, 64 | 30,748 | 31,714 (+3.1 %) |
-| Ingest, 256 | 35,461 | 35,461 (−0.0 %) |
-| Fortunes, 64 | 56,617 | 65,679 (+16.0 %) |
-| Fortunes, 256 | 68,533 | 74,476 (+8.7 %) |
+| Shape, in flight | Stock, req/s | Scopes A, req/s (change) | Scopes B, req/s (change) |
+|---|--:|--:|--:|
+| Heavy, 64 | 22,002 | 32,976 (+49.9 %) | 33,237 (+51.1 %) |
+| Heavy, 256 | 23,264 | 36,762 (+58.0 %) | 36,046 (+54.9 %) |
+| JSON API, 64 | 15,681 | 17,009 (+8.5 %) | 16,663 (+6.3 %) |
+| JSON API, 256 | 15,331 | 17,375 (+13.3 %) | 17,416 (+13.6 %) |
+| Ingest, 64 | 31,154 | 31,984 (+2.7 %) | 32,267 (+3.6 %) |
+| Ingest, 256 | 34,649 | 36,351 (+4.9 %) | 36,865 (+6.4 %) |
+| Fortunes, 64 | 59,616 | 76,780 (+28.8 %) | 76,384 (+28.1 %) |
+| Fortunes, 256 | 83,654 | 85,671 (+2.4 %) | 85,062 (+1.7 %) |
 
-Scopes pause less in every heap-limited row (0.72–5.50 % vs 12.80–47.71 %).
+Scopes pause less in every heap-limited row (0.95–6.65 % vs 12.7–47.5 %).
 
 **Heap limit, workstation GC**
 
-| Shape, in flight, limit | Stock, req/s | Scopes, req/s (change) |
-|---|--:|--:|
-| Heavy, 64, 32 MB | 13,349 | 34,401 (+157.7 %) |
-| Heavy, 256, 48 MB | 13,320 | 36,952 (+177.4 %) |
-| JSON API, 64, 48 MB | 13,407 | 17,174 (+28.1 %) |
-| JSON API, 256, 80 MB | 13,143 | 17,357 (+32.1 %) |
-| Ingest, 64, 32 MB | 26,015 | 31,415 (+20.8 %) |
-| Ingest, 256, 32 MB | 25,602 | 35,715 (+39.5 %) |
-| Fortunes, 64, 16 MB | 49,701 | 66,868 (+34.5 %) |
-| Fortunes, 256, 32 MB | 62,347 | 73,838 (+18.4 %) |
+| Shape, in flight, limit | Stock, req/s | Scopes A, req/s (change) | Scopes B, req/s (change) |
+|---|--:|--:|--:|
+| Heavy, 64, 32 MB | 13,207 | 32,798 (+148.3 %) | 33,557 (+154.1 %) |
+| Heavy, 256, 48 MB | 13,825 | 36,473 (+163.8 %) | 36,248 (+162.2 %) |
+| JSON API, 64, 48 MB | 13,288 | 16,933 (+27.4 %) | 16,897 (+27.2 %) |
+| JSON API, 256, 80 MB | 12,981 | 17,121 (+31.9 %) | 16,888 (+30.1 %) |
+| Ingest, 64, 32 MB | 25,680 | 31,727 (+23.5 %) | 31,763 (+23.7 %) |
+| Ingest, 256, 32 MB | 25,894 | 35,930 (+38.8 %) | 36,003 (+39.0 %) |
+| Fortunes, 64, 16 MB | 50,557 | 76,885 (+52.1 %) | 76,815 (+51.9 %) |
+| Fortunes, 256, 32 MB | 65,215 | 86,548 (+32.7 %) | 87,630 (+34.4 %) |
 
 **Heap limit, server GC**
 
-| Shape, in flight, limit | Stock, req/s | Scopes, req/s (change) |
-|---|--:|--:|
-| Heavy, 64, 80 MB | 20,012 | 34,202 (+70.9 %) |
-| Heavy, 256, 96 MB | 20,626 | 37,752 (+83.0 %) |
-| JSON API, 64, 64 MB | 14,858 | 17,568 (+18.2 %) |
-| JSON API, 256, 80 MB | 14,848 | 17,117 (+15.3 %) |
-| Ingest, 64, 48 MB | 28,092 | 31,590 (+12.5 %) |
-| Ingest, 256, 48 MB | 32,876 | 36,100 (+9.8 %) |
-| Fortunes, 64, 16 MB | 55,377 | 66,087 (+19.3 %) |
-| Fortunes, 256, 48 MB | 74,816 | 74,446 (−0.5 %) |
+| Shape, in flight, limit | Stock, req/s | Scopes A, req/s (change) | Scopes B, req/s (change) |
+|---|--:|--:|--:|
+| Heavy, 64, 80 MB | 19,946 | 33,193 (+66.4 %) | 31,460 (+57.7 %) |
+| Heavy, 256, 96 MB | 20,912 | 36,503 (+74.6 %) | 36,666 (+75.3 %) |
+| JSON API, 64, 64 MB | 14,440 | 16,841 (+16.6 %) | 16,968 (+17.5 %) |
+| JSON API, 256, 80 MB | 14,667 | 17,260 (+17.7 %) | 17,324 (+18.1 %) |
+| Ingest, 64, 48 MB | 28,228 | 31,784 (+12.6 %) | 31,839 (+12.8 %) |
+| Ingest, 256, 48 MB | 31,659 | 36,373 (+14.9 %) | 36,297 (+14.6 %) |
+| Fortunes, 64, 16 MB | 58,480 | 76,683 (+31.1 %) | 75,882 (+29.8 %) |
+| Fortunes, 256, 48 MB | 78,790 | 87,012 (+10.4 %) | 87,939 (+11.6 %) |
 
-**Fixed load, workstation GC**
+**Fixed load, workstation GC** (p99 from the scheduled send time, ms, median (min–max) of 3 runs)
 
-| Shape, rate | Stock p99, ms (min–max) | Scopes p99, ms (min–max; change) |
-|---|--:|--:|
-| Heavy, 6,990 req/s | 2.24 (2.07–2.59) | 4.93 (1.54–11.37); +120.0 % |
-| Heavy, 10,485 req/s | 3.33 (3.29–207.06) | 2.14 (2.14–9.31); −35.8 % |
-| JSON API, 6,863 req/s | 3.02 (2.77–4.45) | 2.33 (2.05–102.20); −22.6 % |
-| JSON API, 10,294 req/s | 174.03 (156.59–682.58) | 3.79 (3.49–3.93); −97.8 % |
-| Ingest, 15,001 req/s | 4.86 (4.07–4.88) | 4.54 (4.50–4.59); −6.6 % |
-| Ingest, 22,502 req/s | 925.68 (361.80–1,402.39) | 7.92 (7.86–24.16); −99.1 % |
-| Fortunes, 38,740 req/s | 7.20 (6.73–43.56) | 8.00 (7.46–10.75); +11.1 % |
-| Fortunes, 58,110 req/s | 841.06 (686.46–1,010.73) | 1,365.51 (1,350.84–1,575.97); +62.4 % |
+| Shape, rate | Stock p99 | Scopes A p99 | Scopes B p99 |
+|---|--:|--:|--:|
+| Heavy, 6,990 req/s | 2.25 (2.16–2.46) | 1.80 (1.57–2.09) | 1.67 (1.58–1.76) |
+| Heavy, 10,485 req/s | 19.7 (8.14–45.3) | 2.31 (2.24–3.18) | 2.37 (2.11–4.00) |
+| JSON API, 6,863 req/s | 13.9 (2.76–63.1) | 2.84 (2.66–2.84) | 2.31 (2.27–3.64) |
+| JSON API, 10,294 req/s | 320 (71.1–733) | 4.47 (4.23–4.79) | 5.20 (4.65–65.0) |
+| Ingest, 15,001 req/s | 8.97 (4.19–26.9) | 25.6 (3.55–26.8) | 5.19 (3.46–8.26) |
+| Ingest, 22,502 req/s | 537 (463–663) | 368 (6.83–555) | 438 (8.86–444) |
+| Fortunes, 38,740 req/s | 5.74 (5.27–31.9) | 5.28 (5.20–10.2) | 5.66 (5.33–6.05) |
+| Fortunes, 58,110 req/s | 684 (260–736) | 1,414 (1,194–1,447) | 1,016 (928–1,285) |
 
-**Fixed load, server GC**
+**Fixed load, server GC** (same units)
 
-| Shape, rate | Stock p99, ms (min–max) | Scopes p99, ms (min–max; change) |
-|---|--:|--:|
-| Heavy, 11,997 req/s | 59.25 (8.01–93.62) | 2.34 (2.11–2.42); −96.0 % |
-| Heavy, 17,996 req/s | 1,347.09 (83.05–4,772.78) | 3.43 (3.38–3.87); −99.7 % |
-| JSON API, 8,246 req/s | 5.60 (4.46–23.36) | 27.44 (4.77–38.83); +390.0 % |
-| JSON API, 12,370 req/s | 586.00 (102.96–1,716.75) | 7.89 (7.80–9.80); −98.7 % |
-| Ingest, 16,927 req/s | 26.59 (22.91–32.37) | 6.18 (5.83–44.73); −76.7 % |
-| Ingest, 25,391 req/s | 154.51 (105.40–471.80) | 325.01 (287.15–554.65); +110.3 % |
-| Fortunes, 34,733 req/s | 40.60 (8.28–58.63) | 6.90 (6.08–7.33); −83.0 % |
-| Fortunes, 52,100 req/s | 576.42 (62.76–725.67) | 175.83 (13.46–256.34); −69.5 % |
+| Shape, rate | Stock p99 | Scopes A p99 | Scopes B p99 |
+|---|--:|--:|--:|
+| Heavy, 11,997 req/s | 17.4 (4.57–71.3) | 2.28 (2.26–2.54) | 2.39 (2.20–2.42) |
+| Heavy, 17,996 req/s | 16.3 (15.8–17.9) | 4.53 (3.32–17.2) | 2.91 (2.86–3.23) |
+| JSON API, 8,246 req/s | 21.1 (4.73–632) | 3.62 (2.69–26.6) | 2.86 (2.64–2.95) |
+| JSON API, 12,370 req/s | 374 (14.1–488) | 294 (6.87–295) | 9.10 (6.17–387) |
+| Ingest, 16,927 req/s | 11.0 (5.78–283) | 3.82 (3.72–28.1) | 4.38 (3.57–4.93) |
+| Ingest, 25,391 req/s | 122 (115–778) | 880 (816–1,141) | 1,143 (673–1,182) |
+| Fortunes, 34,733 req/s | 49.0 (9.26–638) | 6.11 (5.24–9.82) | 5.46 (5.14–134) |
+| Fortunes, 52,100 req/s | 657 (543–2,543) | 401 (26.5–629) | 274 (33.1–305) |
 
-**Side comparison: hand-tuned gen0**
+Many fixed-load ranges span an order of magnitude within one configuration; the A and B columns run
+the same code. Scopes' p99 is worse than stock's on workstation ingest at 50 % (set A only),
+workstation fortunes at 75 % (both sets) and server ingest at 75 % (both sets).
 
-It raised throughput and cut pause share in 7 of 8 workstation and 8 of 8 server rows.
-
-| Shape | Workstation: stock → hand-tuned gen0, req/s (change; budget) | Server: stock → hand-tuned gen0, req/s (change; budget) |
-|---|--:|--:|
-| Heavy, 64 | 13,542 → 16,471 (+21.6 %; 8 MB) | 23,146 → 25,146 (+8.6 %; 48 MB) |
-| Heavy, 256 | 13,981 → 11,702 (−16.3 %; 4 MB) | 23,438 → 25,338 (+8.1 %; 64 MB) |
-| JSON API, 64 | 13,638 → 15,101 (+10.7 %; 8 MB) | 16,317 → 17,259 (+5.8 %; 48 MB) |
-| JSON API, 256 | 13,262 → 14,495 (+9.3 %; 8 MB) | 16,350 → 17,432 (+6.6 %; 64 MB) |
-| Ingest, 64 | 28,771 → 31,679 (+10.1 %; 24 MB) | 30,748 → 31,675 (+3.0 %; 48 MB) |
-| Ingest, 256 | 29,465 → 34,368 (+16.6 %; 16 MB) | 35,461 → 35,636 (+0.5 %; 48 MB) |
-| Fortunes, 64 | 62,935 → 70,606 (+12.2 %; 32 MB) | 56,617 → 69,716 (+23.1 %; 24 MB) |
-| Fortunes, 256 | 76,270 → 76,731 (+0.6 %; 48 MB) | 68,533 → 76,078 (+11.0 %; 32 MB) |
-
-All numbers: bench3 records that are ok, idle-guarded and hold no other lock.
+All numbers: the bench3-merged records, tabulated by the bench3 table generator.
 </details>

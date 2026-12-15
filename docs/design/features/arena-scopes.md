@@ -1,9 +1,13 @@
 # Arena scopes: scope-bounded allocation the GC can reset
 
-**Status:** experimental prototype, off by default, Linux x64 with regions only. It is written up here
+**Status:** experimental prototype, off by default, on x64 Linux and arm64 Unix with regions (arm64
+is tested on macOS only; Linux arm64 is built by the same code but untested; on Windows it is not
+implemented and scopes never open; see [the arm64 port notes](../arena-arm64-port-notes.md)). It is written up here
 to support a design discussion with the runtime team, not as a change that is ready to merge.
 
-**Where the code is:** fork `github.com/scoizzle/runtime`, branch `arena-scopes-min`, on upstream base
+**Where the code is:** fork `github.com/scoizzle/runtime`, branch `arena-scopes-merged` (the x64
+prototype described here with the arm64 port merged; scoped build `3d91900425e` in the latest
+measurements), on upstream base
 `6d574553e55`. Phase 1 is commit `a942be7812e`, phase 2 is `d87eb5c7d37`. The commits after it are
 a cleanup of phase 2 (notes (v)), the December fixes and documentation. The product branch is
 `t3/arena-fixes`, head `f9417d166aa`; this document describes phase 2 with the cleanup and those
@@ -23,6 +27,13 @@ bench2 or from the first campaign is used; the withdrawn sets are under "Invalid
 Design findings cite the section of the design record,
 [`src/tests/GC/Arena/STRIP-NOTES.md`](../../../src/tests/GC/Arena/STRIP-NOTES.md), as "notes (x)".
 The last section maps each headline number to its source row.
+
+**Latest numbers (merged build):** bench3 was re-run on 15 December 2026 against the merged build
+`3d91900425e`, with fresh stock `6d574553e55` runs in the same campaign:
+[`bench3-merged.md`](../../../src/tests/GC/Arena/aspnet/results/bench3-merged.md). arm64
+micro-benchmark results are in
+[`arm64-merged.md`](../../../src/tests/GC/Arena/aspnet/results/arm64-merged.md). The bench3 figures
+for `c2a2b8e3693` in this document are kept as history; see "Merged build" under "Measurements".
 
 ## Summary
 
@@ -232,8 +243,9 @@ product switch, and it has no `runtimeconfig.json` name yet. The per-call-site b
 opt-in, `DOTNET_GCArenaSiteBackoffBytes` (0, off, by default; 32,768 opts in). A scope does not open
 when:
 
-- the platform is not Linux x64 with regions (the escape table, the barrier flavour and the close
-  check are compiled only for `TARGET_AMD64 && TARGET_UNIX`);
+- the platform is not x64 or arm64 Unix with regions (the escape table, the barrier flavour and the
+  close check are compiled only for `(TARGET_AMD64 || TARGET_ARM64) && TARGET_UNIX`; see
+  [the arm64 port notes](../arena-arm64-port-notes.md));
 - stack roots are reported conservatively (`DOTNET_gcConservative=1`): the close check could not
   see them;
 - `DOTNET_UseGCWriteBarrierCopy=0`: some store paths would record no escape. The runtime prints
@@ -546,6 +558,23 @@ Checked runtime starts that table at 8 entries and shows it; a Release runtime s
 safe and are bounded by the wrong-hint rule. No product change was made for the cast cache.
 
 ## Measurements
+
+### Merged build
+
+bench3 was run again on 15 December 2026 (11:05 to 15:20) with the same harness, machine, pinning,
+`rates.json` and `limits.json`: stock `6d574553e55` out of the box, fresh runs in the same campaign,
+against the merged build `3d91900425e` with `DOTNET_GCArenaScopes=1`. The scoped configuration ran
+as two independent repetition sets of the same code (the back-off is opt-in and off by default, and
+every scoped record's site counters are 0). Closed loop and heap limit: scopes ahead of stock in
+every row in both sets. Fixed-load p99 is noisy and worse than stock on workstation ingest at 50 %
+(one set only), workstation fortunes at 75 % and server ingest at 75 %. The hand-tuned gen0 side
+comparison was not run. Tables:
+[`bench3-merged.md`](../../../src/tests/GC/Arena/aspnet/results/bench3-merged.md). arm64 (Apple
+M-series, macOS, `ArenaBench` micro-benchmark):
+[`arm64-merged.md`](../../../src/tests/GC/Arena/aspnet/results/arm64-merged.md).
+
+The rest of this section is the earlier bench3 campaign against `c2a2b8e3693` (13 and 14 December
+2026), kept as history; the number map at the end refers to it.
 
 ### Method
 
@@ -1054,8 +1083,10 @@ all fixed.
 - **Unexplained variation.** The number of scopes that collections catch open in one server test
   varies by a factor of 2.5 between runs of the same build (notes (g)); the rule does not depend on
   the count.
-- **Platforms.** Linux x64 only. ARM64 would need a barrier flavour with escape recording and the
-  region-shift patching; fold publication is already ordered correctly for it (notes (m)).
+- **Platforms.** x64 Linux and arm64 Unix, with regions. arm64 is tested on macOS only (42 of 43
+  Arena tests pass; `ArenaSiteBackoff` is x64 Linux only); Linux arm64 is built by the same code
+  paths but untested. Windows is not implemented: scopes never open there. See
+  [the arm64 port notes](../arena-arm64-port-notes.md).
 - **Conservative scanning and the interpreter.** Scopes are inert under conservative stack scanning;
   a close with an interpreter frame on the thread folds.
 - **Unsafe code.** The two rules under "What is outside the contract". The programs that demonstrate

@@ -1,9 +1,13 @@
 # Arena scopes: notes for an arm64 port
 
-The prototype is built and tested only on Linux x64. On every other target the
-feature compiles to "scopes never open": `ArenaScope.Open()` is inert and no
-escape is recorded, so the runtime behaves like stock. This file lists every
-x64-specific piece a port has to replace. Paths are relative to the repository
+The port is done and merged with the x64 prototype (branch
+`arena-scopes-merged`; see "Merged branch" at the end). Scopes now run on x64
+Linux and arm64 Unix with regions; arm64 is tested on macOS only, and Linux
+arm64 is built by the same code paths (gate `TARGET_ARM64 && TARGET_UNIX`) but
+untested. On every other target, Windows included, the feature compiles to
+"scopes never open": `ArenaScope.Open()` is inert and no escape is recorded, so
+the runtime behaves like stock. This file lists every x64-specific piece the
+port had to replace. Paths are relative to the repository
 root. The base is upstream `6d574553e55`; `git diff 6d574553e55 -- src/coreclr`
 shows the whole change.
 
@@ -246,3 +250,32 @@ Suggestions for the x64 design (not changed here):
 - A cached managed check of `GCArenaScopes` before the QCall would make `Open`
   free with the switch off. A process that never calls `Open` already pays
   nothing; this would extend that to code that is written against scopes.
+
+## Merged branch
+
+Merged with the x64 prototype on `arena-scopes-merged`, built clean on
+osx-arm64 (Apple M-series Mac mini, macOS); 42 of 43 Arena tests pass
+(`ArenaSiteBackoff` is unsupported off x64 Linux). `ArenaBench`, iterations per
+second, median of 5; every run exited 100, checksums matched, 0 violating
+closes. Stock is `6d574553e55`.
+
+| Shape | Stock wks | Stock server | Scopes wks (vs stock wks) | Scopes server (vs stock server) |
+|---|--:|--:|--:|--:|
+| S1, 1 thread | 183,877 | 120,044 | 222,154 (+20.8 %) | 224,442 (+87.0 %) |
+| S2, 12 threads | 125,214 | 251,460 | 771,097 (+515.8 %) | 657,380 (+161.4 %), bimodal |
+| S3, 256 threads | 17,797 | 3,354 | 19,965 (+12.2 %) | 20,414 (+508.7 %) |
+
+- S2 re-run (5 repetitions each): stock wks 125,183; scopes wks 768,538; stock
+  server 249,367; scopes server 903,607 / 657,833 / 665,496 / 859,080 /
+  913,252 (median 859,080). Scopes server on S2 is bimodal, about 660 k or
+  860 to 913 k: about 2.6 to 3.6 times stock server.
+- Stock server GC is slower than stock workstation on S1 and S3 (S3: 507 gen2
+  GCs, p99 pause about 500 ms in the earlier run), so S3's +508.7 % mostly
+  reflects stock server GC's collapse; against stock workstation, scopes server
+  on S3 is +14.7 %.
+- Switch unset, against stock wks: S1 −1.8 %, S2 −0.4 %, S3 +0.9 %.
+- Background GC on, S3: stock wks 4,705 (very noisy; earlier repetitions 3,791
+  to 6,074) against scopes 19,980.
+- Linux arm64: not tested.
+
+Details: `src/tests/GC/Arena/aspnet/results/arm64-merged.md`.
