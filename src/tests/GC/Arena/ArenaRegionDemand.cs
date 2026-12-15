@@ -65,6 +65,12 @@ internal static class Program
 
     private static long ResidentMB()
     {
+        // /proc exists only on Linux; elsewhere (macOS) the runtime reads the
+        // resident set size from the OS (Environment.WorkingSet).
+        if (!OperatingSystem.IsLinux())
+        {
+            return Environment.WorkingSet / (1024 * 1024);
+        }
         try
         {
             foreach (string line in System.IO.File.ReadAllLines("/proc/self/status"))
