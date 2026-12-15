@@ -564,15 +564,21 @@ safe and are bounded by the wrong-hint rule. No product change was made for the 
 An escape record is never withdrawn: a store of a scope object into another region marks the scope,
 even if the slot is cleared again before the scope closes. Library code that briefly parks a
 caller's object in a long-lived object therefore folds every scope it runs in, although at close
-nothing refers into the scope. `Regex` is the case found: it stores the input string into its
-cached runner and a `Match`, and clears them before returning (`Regex.cs`, `RegexRunner.cs`).
+nothing refers into the scope. `Regex`'s `string` APIs are the case found: they store the input
+string into the cached runner (`Regex.cs:578`, `runner.runtext = input`) and, for `Match`, a
+`Match` object, and clear them before returning. The span APIs do not store the input.
 
 - On the merged build (`3d91900425e`, Release, workstation and server GC, a probe of 4,000 warm
-  iterations per body): a scope that builds and upper-cases a string resets every time (4,000 of
-  4,000); a scope that runs a cached `Regex` instance's `Match`, static `Regex.IsMatch` or
-  `Regex.Replace` folds every time it opens (12 of 12 each, all escapes found at close, counter 42),
-  and the wrong-hint rule then makes the thread's next enters inert, so only 12 of 4,000 opened. The
-  cost is bounded; the gain is lost.
+  iterations per body, each body in its own process): a scope that builds and upper-cases a string
+  resets every time (4,000 of 4,000). A scope that calls a `string` API folds every time it opens,
+  whether the regex is constructed or source-generated (`[GeneratedRegex]`): `Match(string)` on a
+  cached instance and on a generated one, `IsMatch(string)` on a generated one, and static
+  `Regex.IsMatch` and `Regex.Replace` all fold 12 of 12 (escapes found at close, counter 42); the
+  wrong-hint rule then makes the thread's next enters inert, so only 12 of 4,000 opened. A scope that
+  calls a span API of a generated regex resets every time: `IsMatch(ReadOnlySpan<char>)`,
+  `EnumerateMatches(ReadOnlySpan<char>)` and `Count(ReadOnlySpan<char>)`, 4,000 of 4,000 each. So the
+  allocation-free span APIs work with scopes as they are; the `string` and `Match` APIs lose the
+  gain, with the cost bounded by the wrong-hint rule.
 - On an earlier build (`6b2c339f089`, the framework body of `ArenaWork`, 4,000 closes) the Regex
   stores caused at least 98.95 % of that body's folds; without its two Regex parts the fold share
   fell from 1.000 to 0.011. The rest: about one fold per gen0 GC per weakly held cache rebuilt inside
@@ -1081,9 +1087,11 @@ all fixed.
 
 ## Known limitations and open items
 
-- **Code that uses `Regex` inside a scope gets no gain.** Every such scope folds, because `Regex`
-  parks the input in its cached runner and an escape record is never withdrawn; the wrong-hint rule
-  then turns scopes off on that thread. See "Library code that parks the caller's objects".
+- **Code that calls `Regex`'s `string` APIs inside a scope gets no gain.** Every such scope folds,
+  constructed or source-generated, because those APIs park the input in the cached runner and an
+  escape record is never withdrawn; the wrong-hint rule then turns scopes off on that thread. The
+  span APIs (`IsMatch`, `EnumerateMatches`, `Count` over `ReadOnlySpan<char>`) reset normally. See
+  "Library code that parks the caller's objects".
 - **Small requests do not gain against hand-tuned gen0, and the smallest measured one loses** (earlier
   build `c2a2b8e3693`; the hand-tuned comparison was not re-run on the merged build). Against
   the hand-tuned budget the ingest request (21 KB) is a tie (−0.5 % to +2.2 %) and the fortunes

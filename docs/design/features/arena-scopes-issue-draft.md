@@ -91,17 +91,19 @@ app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
   is built by the same code but untested. Windows is not implemented: scopes never open there.
 - Fewer gen0 collections, so finalizers run later (backstop: 1 GB of resets).
 - Library code that briefly parks the caller's objects in long-lived state makes every scope fold,
-  because an escape record is never withdrawn. `Regex` does this: on this build every scope that
-  runs a `Regex` match folds, and the wrong-hint rule then turns scopes off on that thread, so the
-  cost is bounded but the gain is lost. A prototype `Regex` change fixed it on an earlier branch and
-  is not in this one.
+  because an escape record is never withdrawn. `Regex`'s `string` APIs do this (the input goes into
+  the cached runner), constructed or source-generated: on this build every scope calling
+  `Match(string)` or `IsMatch(string)` folds, and the wrong-hint rule then turns scopes off on that
+  thread, so the cost is bounded but the gain is lost. The span APIs (`IsMatch`, `EnumerateMatches`,
+  `Count` over `ReadOnlySpan<char>`) reset normally.
 
 ### Open questions
 
 1. Would the GC take a reset-or-fold hint in principle?
 2. Is folding open scopes at every collection the permanent rule?
-3. Are library changes acceptable where library code parks the caller's objects (`Regex` first), so
-   that scopes keep their gain?
+3. Are library changes acceptable where library code parks the caller's objects (`Regex`'s `string`
+   APIs first), so that scopes keep their gain, or is "use the span APIs inside a scope" guidance
+   enough?
 
 More in the
 [design document](https://github.com/scoizzle/runtime/blob/arena-scopes-merged/docs/design/features/arena-scopes.md).
