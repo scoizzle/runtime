@@ -130,11 +130,10 @@ the arena body and an R2R CoreLib faulted about 2 runs in 100.
 
 Tests: the 43 `.csproj` in `src/tests/GC/Arena`, each with its own environment
 and arguments, Release, IL CoreLib: 42 pass; R2R CoreLib (crossgen2'd with the
-same JIT): 42 pass. The failure in both is `ArenaSiteBackoff`: the per-site
-back-off (`comutilnative.cpp`, opt-in through `GCArenaSiteBackoffBytes`) stays
-x64-only, because its frame cache reads the return address at caller SP - 8,
-where an x64 call leaves it; arm64 saves LR in the frame record at a
-layout-dependent offset, so it needs a different cache.
+same JIT): 42 pass. The 43rd, `ArenaSiteBackoff`, is marked
+`CLRTestTargetUnsupported` outside x64 Linux, the only target the per-site
+back-off (`comutilnative.cpp`, opt-in through `GCArenaSiteBackoffBytes`) is
+built for. It is not ported: see "The per-site back-off" below.
 
 ### Zero cost with no scope
 
@@ -199,9 +198,51 @@ medians, every close reset in every run:
 | 512 | 388,337 | 474,704 | +22.2 % |
 | 2,048 | 109,822 | 134,876 | +22.8 % |
 
-Tests: the IL suite on the NEON build is unchanged (42 pass,
-`ArenaSiteBackoff` fails as above; `ArenaCloseCheck` `PASS tests=14`,
+Tests: the IL suite on the NEON build is unchanged (42 pass; `ArenaCloseCheck` `PASS tests=14`,
 misses=0). Red run (scratch, never committed): the same loop stepping 16 words
 (half the lanes never read) fails `ArenaCloseCheck`, the full run and
 `--only scan-lanes` both dying with SIGBUS (exit 138); the real build passes
 `--only scan-lanes` (exit 100).
+
+### The per-site back-off
+
+Not ported, by decision. Per STRIP-NOTES (w.3), with the back-off on, the
+shapes whose site went inert (fortunes 11 KB, ingest 21 KB) ran 2-6 % below
+stock, while with it off the same shapes beat stock; it has been off by default
+since then, and the (w.4) fixes for the multi-threaded cost are unmeasured. An
+arm64 port would carry a feature with no measured win.
+
+Two designs were costed:
+- Frame-pointer chain. The arm64 JIT gives every method a frame pointer
+  (`jit/regalloc.cpp`, `rpMustCreateEBPFrame`), and `fp` always points at the
+  saved `{fp, lr}` pair (`jit/codegenarm64.cpp`), so the site is
+  `[fp + 8]` one or two links up from the `InlinedCallFrame`'s frame pointer.
+  That is about 15-20 instructions.
+- The x64 design with a saved-LR offset: about 40-45 instructions.
+
+x64 cannot use the chain, because "on amd64 there is no requirement to chain
+frame pointers" (`jit/codegencommon.cpp`).
+
+Neither design makes the back-off cheap. Measured on arm64 with
+`ArenaEnterCostBench` (1 KB, `TieredCompilation=0`; instructions per call from
+two run lengths, so startup cancels):
+
+| Per call | instructions | ns |
+|---|--:|--:|
+| no `Open` | 361 | 20.7 |
+| `Open`, scopes off | 726 | 35 |
+| scope opens | 4,691 | 160 |
+
+`Open` calls `GC._EnterArenaScopeFromOpen` even with the switch off
+(`ArenaScope.CoreCLR.cs`): about 365 instructions and 14 ns, the floor of an
+inert enter. The site lookup is at most about 10 % of an inert enter's
+overhead. A back-off that could stay on would have to decide in managed code,
+before that call, and that needs a per-site handle: a JIT intrinsic or an API
+change. Both are design decisions, not port work.
+
+Suggestions for the x64 design (not changed here):
+- Measure (w.4). If the back-off still loses, remove it with its test and its
+  knob rather than keeping it off by default.
+- A cached managed check of `GCArenaScopes` before the QCall would make `Open`
+  free with the switch off. A process that never calls `Open` already pays
+  nothing; this would extend that to code that is written against scopes.
