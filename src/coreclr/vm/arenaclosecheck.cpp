@@ -69,9 +69,20 @@
 #include "frames.h"
 #include "stackwalk.h"
 #include "eetwain.h"
+// The check is built on x64 Linux and on arm64 Unix. Its one target-specific
+// premise is the same on both: a method with an inlined P/Invoke saves every
+// integer callee-saved register in its own prolog and has a frame pointer
+// (jit/codegencommon.cpp, compMethodRequiresPInvokeFrame: x19-x28 on arm64),
+// so the scan may start at the exit call's call-site SP.
+#if (defined(TARGET_AMD64) && defined(TARGET_LINUX)) || (defined(TARGET_ARM64) && defined(TARGET_UNIX))
+#define FEATURE_ARENA_CLOSE_CHECK
+#endif
+
 #if defined(TARGET_AMD64) && defined(TARGET_LINUX)
 #include <minipal/cpufeatures.h>
 #include <immintrin.h>
+#elif defined(TARGET_ARM64)
+#include <arm_neon.h>
 #endif
 
 int ArenaCloseCheck::s_enabled = -1;
@@ -81,7 +92,7 @@ int ArenaCloseCheck::QueryEnabled(gc_alloc_context* acontext)
     LIMITED_METHOD_CONTRACT;
 
     int state = 0;
-#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+#if defined(FEATURE_ARENA_CLOSE_CHECK)
     if (GCHeapUtilities::GetGCHeap()->GetArenaCounter(acontext, GC_ARENA_SCOPES_ENABLED) != 0)
     {
         state = 1;
@@ -91,7 +102,7 @@ int ArenaCloseCheck::QueryEnabled(gc_alloc_context* acontext)
     return state;
 }
 
-#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+#if defined(FEATURE_ARENA_CLOSE_CHECK)
 
 namespace
 {
@@ -184,12 +195,25 @@ namespace
         if ((check->nextHit == check->hitCount) && pCF->IsFrameless())
         {
             PT_CONTEXT caller = pCF->GetCallerContext();
+#if defined(TARGET_AMD64)
             if (!check->InScope((uint8_t*)caller->Rbx) && !check->InScope((uint8_t*)caller->Rbp) &&
                 !check->InScope((uint8_t*)caller->R12) && !check->InScope((uint8_t*)caller->R13) &&
                 !check->InScope((uint8_t*)caller->R14) && !check->InScope((uint8_t*)caller->R15))
             {
                 return SWA_ABORT;
             }
+#else
+            // Every callee-saved integer register of this target, from the
+            // list the stack walker itself uses: X19-X28, Fp and Lr on arm64.
+            bool callerHolds = false;
+#define CALLEE_SAVED_REGISTER(regname) callerHolds |= check->InScope((uint8_t*)caller->regname);
+            ENUM_CALLEE_SAVED_REGISTERS()
+#undef CALLEE_SAVED_REGISTER
+            if (!callerHolds)
+            {
+                return SWA_ABORT;
+            }
+#endif // TARGET_AMD64
         }
         return SWA_CONTINUE;
     }
@@ -217,6 +241,7 @@ namespace
         return hitCount;
     }
 
+#if !defined(TARGET_ARM64)
     // Four words per step with one branch: most words are far outside
     // [lo, lo + span], and the scan is most of a check without hits.
     // Measured: with a plain loop over ScanWords a resetting 1 KB scope closes 37 to 45 % slower (STRIP-NOTES (v)).
@@ -241,7 +266,9 @@ namespace
         }
         return ScanWords(check, p, end, hits, hitCount);
     }
+#endif // !TARGET_ARM64
 
+#if defined(TARGET_AMD64)
     // -1 unknown, 0 no AVX2, 1 AVX2 (the CPU has it and the OS saves its
     // state). Asked once: the query runs CPUID, which is slow and traps to
     // the hypervisor in a virtual machine.
@@ -293,6 +320,41 @@ namespace
         }
         return ScanWords(check, p, end, hits, hitCount);
     }
+#elif defined(TARGET_ARM64)
+    // The same scan, eight words per step, with NEON (part of every arm64
+    // CPU, so no feature test). Each lane is word - lo, compared unsigned
+    // against span; a lane is all ones when its word is outside the range.
+    // A step with a word inside goes through ScanWords, as in ScanStack, so
+    // the hits and their order are the same. Without it clang vectorizes
+    // ScanStack's four-word step and reduces the min across lanes on every
+    // step.
+    size_t ScanStackNeon(const ArenaCheck* check, TADDR* p, TADDR* end, TADDR* hits)
+    {
+        LIMITED_METHOD_CONTRACT;
+        const uint64x2_t lo = vdupq_n_u64((uint64_t)(TADDR)check->lo);
+        const uint64x2_t span = vdupq_n_u64((uint64_t)check->span);
+        size_t hitCount = 0;
+        while (end - p >= 8)
+        {
+            const uint64_t* q = (const uint64_t*)p;
+            uint64x2_t a = vcgtq_u64(vsubq_u64(vld1q_u64(q + 0), lo), span);
+            uint64x2_t b = vcgtq_u64(vsubq_u64(vld1q_u64(q + 2), lo), span);
+            uint64x2_t c = vcgtq_u64(vsubq_u64(vld1q_u64(q + 4), lo), span);
+            uint64x2_t d = vcgtq_u64(vsubq_u64(vld1q_u64(q + 6), lo), span);
+            uint64x2_t outside = vandq_u64(vandq_u64(a, b), vandq_u64(c, d));
+            if (vminvq_u32(vreinterpretq_u32_u64(outside)) != 0xFFFFFFFFu)
+            {
+                hitCount = ScanWords(check, p, p + 8, hits, hitCount);
+                if (hitCount > ARENA_MAX_HITS)
+                {
+                    return hitCount;
+                }
+            }
+            p += 8;
+        }
+        return ScanWords(check, p, end, hits, hitCount);
+    }
+#endif // TARGET_AMD64
 
     // Returns GC_ARENA_CLOSE_* flags.
     uint32_t RunCheck(Thread* pThread, ArenaCheck* check, TADDR scanStart, TADDR stackBase)
@@ -318,9 +380,15 @@ namespace
         // 2. Conservative scan of [scanStart, stackBase).
         TADDR hits[ARENA_MAX_HITS];
         TADDR* scanFrom = (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR));
+#if defined(TARGET_AMD64)
         size_t hitCount = UseAvx2()
             ? ScanStackAvx2(check, scanFrom, (TADDR*)stackBase, hits)
             : ScanStack(check, scanFrom, (TADDR*)stackBase, hits);
+#elif defined(TARGET_ARM64)
+        size_t hitCount = ScanStackNeon(check, scanFrom, (TADDR*)stackBase, hits);
+#else
+        size_t hitCount = ScanStack(check, scanFrom, (TADDR*)stackBase, hits);
+#endif // TARGET_AMD64
         if (hitCount == 0)
         {
             return 0;
@@ -471,7 +539,7 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
     return true;
 }
 
-#else // TARGET_AMD64 && TARGET_LINUX
+#else // FEATURE_ARENA_CLOSE_CHECK
 
 bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
 {
@@ -479,4 +547,4 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
     return false;
 }
 
-#endif // TARGET_AMD64 && TARGET_LINUX
+#endif // FEATURE_ARENA_CLOSE_CHECK

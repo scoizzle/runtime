@@ -781,7 +781,22 @@ internal static class Program
         ThreadStaticOpener(51);
         var d = Snapshot.Take().Since(before);
         Console.WriteLine($"  threadstatic: {d}");
-        CheckFold(d.Folds == 1 && d.Reset == 0 && d.Roots == 1, d.Reset == 0, $"the first thread static store in a scope did not fold by a root; {d}");
+        // On x64 the new thread's thread statics array is small when this scope
+        // opens, so the first access to TSLast grows it inside the scope: the
+        // new array is in the scope and the close check folds by that root.
+        // On arm64 the runtime's first thread-static access on a new thread
+        // asks for an index whose allocation (index + 8) already covers TSLast,
+        // so no growth happens in the scope: the array stays in gen0 and the
+        // store of a scope object into it is a genuine escape, recorded by the
+        // write barrier (fold by escape, Escaped == 1, object intact). Both are
+        // correct folds; the expectation is gated per target. The safety
+        // checks (no reset, the chain intact after churn and a GC) are shared.
+        bool arm64 = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture == System.Runtime.InteropServices.Architecture.Arm64;
+        bool folded = arm64
+            ? (d.Escaped == 1 && d.Folds == 0 && d.Roots == 0)
+            : (d.Folds == 1 && d.Roots == 1);
+        CheckFold(folded && d.Reset == 0, d.Reset == 0,
+            arm64 ? $"the thread static store did not fold by an escape; {d}" : $"the first thread static store in a scope did not fold by a root; {d}");
         Churn(5100);
         Check(ChainIntact(TSLast.Value, 51, 3), "the thread static object was corrupted after later scopes and a GC");
         TSLast.Value = null;
@@ -1168,7 +1183,11 @@ internal static class Program
     private static long SmearClean(long seed)
     {
         bool entered = Enter();
-        long sum = Smear(MakeChain(seed, 2)) + Graph(seed, 50);
+        // The smear goes last, right before the exit: on arm64 the graph's
+        // allocations reuse and overwrite the window the smear left behind,
+        // and the exit then sees no stack hit at all.
+        long sum = Graph(seed, 50);
+        sum += Smear(MakeChain(seed, 2));
         if (entered)
         {
             s_exit(); Closed();
@@ -1460,7 +1479,11 @@ internal static class Program
     private static readonly string[] s_kindNames = { "keep-local", "keep-out", "keep-noopt", "clean", "tail-clean", "first-clean" };
 
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "gettid")]
-    private static extern int GetTid();
+    private static extern int LinuxGetTid();
+
+    // A label for the trace lines only: the OS thread id where libc has
+    // gettid (Linux), the managed thread id elsewhere (macOS has no gettid).
+    private static int GetTid() => OperatingSystem.IsLinux() ? LinuxGetTid() : Environment.CurrentManagedThreadId;
 
     private struct CloseRecord
     {

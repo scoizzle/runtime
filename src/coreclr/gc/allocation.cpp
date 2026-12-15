@@ -6464,13 +6464,13 @@ void gc_heap::arena_rehome (int new_n_heaps)
 
 // Escape tracking (see arena_state in gcpriv.h). Zero-cost gating: the table
 // is allocated at the first Open (arena_prepare_arm), not at GC startup, and
-// null means no arena region exists. x64 Unix only; elsewhere there is no
+// null means no arena region exists. x64 and arm64 Unix only; elsewhere there is no
 // table and no scope ever opens. When the table cannot be allocated the
 // feature is switched off for the process, and the GC runs as it does with
 // GCArenaScopes=0.
 bool gc_heap::arena_allocate_escape_table()
 {
-#if defined(TARGET_AMD64) && defined(TARGET_UNIX)
+#if (defined(TARGET_AMD64) || defined(TARGET_ARM64)) && defined(TARGET_UNIX)
     if (!arena_enabled_p)
     {
         return false;
@@ -6517,7 +6517,7 @@ bool gc_heap::arena_allocate_escape_table()
     return true;
 #else
     return false;
-#endif //TARGET_AMD64 && TARGET_UNIX
+#endif //(TARGET_AMD64 || TARGET_ARM64) && TARGET_UNIX
 }
 
 // First Open (preemptive mode, called by the EE through ArenaPrepareArm):

@@ -6,6 +6,9 @@
     <RequiresProcessIsolation>true</RequiresProcessIsolation>
     <!-- Custom Main: command-line options (case selection) for local runs -->
     <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+    <!-- The back-off is built only for x64 Linux (vm/comutilnative.cpp). It is experimental and off by default,
+         and on the measured shapes it cost throughput (STRIP-NOTES (w.3)), so it is not ported elsewhere. -->
+    <CLRTestTargetUnsupported Condition="'$(TargetOS)' != 'linux' or '$(TargetArchitecture)' != 'x64'">true</CLRTestTargetUnsupported>
   </PropertyGroup>
   <PropertyGroup>
     <DebugType>PdbOnly</DebugType>

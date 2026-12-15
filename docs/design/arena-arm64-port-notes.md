@@ -111,3 +111,138 @@ stand today:
 
 Changes to the barrier or allocation-helper design will be noted in
 `src/tests/GC/Arena/STRIP-NOTES.md` as they land.
+
+## Status on osx-arm64 (branch `arena-arm64`)
+
+Ported on top of the zero-cost gating base (`ab6c0f9caba`):
+
+| Commit | Change |
+|---|---|
+| `7f8479df9b2` | arm64 arena barrier bodies, byte and bitwise cards (`JIT_WriteBarrier_Arena_Byte_Region64`, `JIT_WriteBarrier_Arena_Region64`), escape-table literal slot; `ldarb`/`stlrb` on the arena path only |
+| `5db06ed0e9d` | gate on for arm64 Unix; `ArmArenaBarrier` picks the arena flavour of the installed card granularity; the escape-table literal is written only while an arena flavour is installed |
+| `04725f87739` | the close check builds on arm64 Unix (`ENUM_CALLEE_SAVED_REGISTERS`); x64 unchanged |
+| `c857be4c7fd`, `13f9d5c6f06` | test portability (ArenaCloseCheck, ArenaRegionDemand) |
+
+The instruction-cache flush the arm64 swap needs is the one
+`ArenaArmOnFirstEnter` already issues on `SWB_ICACHE_FLUSH`. Without it
+(`arena-arm64-pregating`) stale lines of the stock barrier ran interleaved with
+the arena body and an R2R CoreLib faulted about 2 runs in 100.
+
+Tests: the 43 `.csproj` in `src/tests/GC/Arena`, each with its own environment
+and arguments, Release, IL CoreLib: 42 pass; R2R CoreLib (crossgen2'd with the
+same JIT): 42 pass. The 43rd, `ArenaSiteBackoff`, is marked
+`CLRTestTargetUnsupported` outside x64 Linux, the only target the per-site
+back-off (`comutilnative.cpp`, opt-in through `GCArenaSiteBackoffBytes`) is
+built for. It is not ported: see "The per-site back-off" below.
+
+### Zero cost with no scope
+
+Upstream stock is `6d574553e55` built with the same command. All runs exit 100.
+
+| | port, GCArenaScopes=0 | port, =1, no scope | stock |
+|---|---|---|---|
+| ArenaStoreBench ns/store (median of 5) | 4.956 | 4.953 | 4.960 |
+| ArenaBulkCopyBench ns/copy (median of 5) | 76.31 | 75.66 | 76.14 |
+| ArenaOffSame | collection counts identical to stock (script PASS) | | |
+
+Instructions retired (`/usr/bin/time -l`, interleaved runs) show a small
+excess for the port: ArenaOffSame +0.16 % (median of 50, Mann-Whitney
+p = 0.0002 against the base), an empty program +0.5 to +0.8 M of 316 M. The
+same measurement puts the unported base at stock (ArenaOffSame +0.03 %,
+p = 0.43). What it is:
+
+- It is a fixed startup amount, not per operation: the empty program shows
+  the same excess as ArenaOffSame.
+- The C++ store hooks are not it: the port with `ArenaNoteStore` and the bulk
+  copy hook compiled out measures the same (+0.27 %, p = 0.07 against the
+  port).
+- It is binary layout, not executed code: the asm-only commit `7f8479df9b2`,
+  whose new code never runs without a scope, already measures +0.44 M over a
+  build of the base from the same worktree, and two builds of identical source
+  (`04725f87739` twice) differ by 0.23 to 0.4 M. The count correlates only
+  weakly with page reclaims (r = 0.23), so the layout effect is not only page
+  faults.
+
+So with no scope the port adds no executed path this measurement can resolve;
+the residual is inside the build-to-build layout variance of about 0.4 M
+instructions (0.1 %) per process. Time per store and per bulk copy is at stock.
+
+### Throughput before the gating base (`arena-arm64-pregating`)
+
+`run-bench.sh`, 14 configurations x 3 shapes x 5 repetitions, no checksum
+mismatch and no violating close. Port off-plain against stock: S1 +6.5 %,
+S2 -0.6 %, S3 +1.4 %; switch on, no scope: +5.7 %, +2.4 %, +0.3 %. Reset at
+close: S1 +33 % (gen0 GCs 9654 to 75), S2 +903 %, S3 +15 %. Folding every
+scope to gen0 under 256 threads (S3 on-scope) is -56 % with a 205 ms p99
+pause: a policy point, not a port issue.
+
+### Close-check scan with NEON
+
+`ScanStackNeon` (`arenaclosecheck.cpp`) reads eight words a step: four
+`vcgtq_u64(word - lo, span)` lane masks, ANDed, and one `uminv` to test that
+every lane is outside. A step with a word inside goes through `ScanWords`, so
+the hits and their order are the scalar path's. NEON is part of every arm64
+CPU, so there is no feature test. Before it, clang auto-vectorized the
+four-word `ScanStack` with a horizontal min on every step; `ScanStack` is now
+compiled only off arm64.
+
+`ArenaCloseScanBench` (1 KB resetting scope, 256 bytes of locals per frame
+below it), the previous build against the NEON build (only
+`arenaclosecheck.cpp` differs), five interleaved rounds of 2 s per depth,
+medians, every close reset in every run:
+
+| Frames below the scope | four-word loop | NEON | |
+|---|--:|--:|--:|
+| 0 | 4,872,558 | 5,563,692 | +14.2 % |
+| 64 | 2,023,717 | 2,436,648 | +20.4 % |
+| 512 | 388,337 | 474,704 | +22.2 % |
+| 2,048 | 109,822 | 134,876 | +22.8 % |
+
+Tests: the IL suite on the NEON build is unchanged (42 pass; `ArenaCloseCheck` `PASS tests=14`,
+misses=0). Red run (scratch, never committed): the same loop stepping 16 words
+(half the lanes never read) fails `ArenaCloseCheck`, the full run and
+`--only scan-lanes` both dying with SIGBUS (exit 138); the real build passes
+`--only scan-lanes` (exit 100).
+
+### The per-site back-off
+
+Not ported, by decision. Per STRIP-NOTES (w.3), with the back-off on, the
+shapes whose site went inert (fortunes 11 KB, ingest 21 KB) ran 2-6 % below
+stock, while with it off the same shapes beat stock; it has been off by default
+since then, and the (w.4) fixes for the multi-threaded cost are unmeasured. An
+arm64 port would carry a feature with no measured win.
+
+Two designs were costed:
+- Frame-pointer chain. The arm64 JIT gives every method a frame pointer
+  (`jit/regalloc.cpp`, `rpMustCreateEBPFrame`), and `fp` always points at the
+  saved `{fp, lr}` pair (`jit/codegenarm64.cpp`), so the site is
+  `[fp + 8]` one or two links up from the `InlinedCallFrame`'s frame pointer.
+  That is about 15-20 instructions.
+- The x64 design with a saved-LR offset: about 40-45 instructions.
+
+x64 cannot use the chain, because "on amd64 there is no requirement to chain
+frame pointers" (`jit/codegencommon.cpp`).
+
+Neither design makes the back-off cheap. Measured on arm64 with
+`ArenaEnterCostBench` (1 KB, `TieredCompilation=0`; instructions per call from
+two run lengths, so startup cancels):
+
+| Per call | instructions | ns |
+|---|--:|--:|
+| no `Open` | 361 | 20.7 |
+| `Open`, scopes off | 726 | 35 |
+| scope opens | 4,691 | 160 |
+
+`Open` calls `GC._EnterArenaScopeFromOpen` even with the switch off
+(`ArenaScope.CoreCLR.cs`): about 365 instructions and 14 ns, the floor of an
+inert enter. The site lookup is at most about 10 % of an inert enter's
+overhead. A back-off that could stay on would have to decide in managed code,
+before that call, and that needs a per-site handle: a JIT intrinsic or an API
+change. Both are design decisions, not port work.
+
+Suggestions for the x64 design (not changed here):
+- Measure (w.4). If the back-off still loses, remove it with its test and its
+  knob rather than keeping it off by default.
+- A cached managed check of `GCArenaScopes` before the QCall would make `Open`
+  free with the switch off. A process that never calls `Open` already pays
+  nothing; this would extend that to code that is written against scopes.

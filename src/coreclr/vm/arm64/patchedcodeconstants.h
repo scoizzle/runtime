@@ -32,4 +32,13 @@
 #define JIT_WriteBarrier_Offset_GCShadow           (0x48 + JIT_WriteBarrier_Table_Offset)
 #define JIT_WriteBarrier_Offset_GCShadowEnd        (0x50 + JIT_WriteBarrier_Table_Offset)
 
+// Arena scope prototype (GCArenaSafeReset): the escape table pointer. Sits
+// after the two shadow entries when they are present (WRITE_BARRIER_CHECK), so
+// the offset matches whichever table layout was assembled.
+#ifdef WRITE_BARRIER_CHECK
+#define JIT_WriteBarrier_Offset_ArenaEscapeTable   (0x58 + JIT_WriteBarrier_Table_Offset)
+#else
+#define JIT_WriteBarrier_Offset_ArenaEscapeTable   (0x48 + JIT_WriteBarrier_Table_Offset)
+#endif
+
 #endif // PATCHEDCODECONSTANTS_H
