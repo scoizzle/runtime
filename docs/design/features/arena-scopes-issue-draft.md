@@ -90,11 +90,18 @@ app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
 - Platforms: x64 Linux and arm64 Unix, with regions. arm64 is tested on macOS only; Linux arm64
   is built by the same code but untested. Windows is not implemented: scopes never open there.
 - Fewer gen0 collections, so finalizers run later (backstop: 1 GB of resets).
+- Library code that briefly parks the caller's objects in long-lived state makes every scope fold,
+  because an escape record is never withdrawn. `Regex` does this: on this build every scope that
+  runs a `Regex` match folds, and the wrong-hint rule then turns scopes off on that thread, so the
+  cost is bounded but the gain is lost. A prototype `Regex` change fixed it on an earlier branch and
+  is not in this one.
 
 ### Open questions
 
 1. Would the GC take a reset-or-fold hint in principle?
 2. Is folding open scopes at every collection the permanent rule?
+3. Are library changes acceptable where library code parks the caller's objects (`Regex` first), so
+   that scopes keep their gain?
 
 More in the
 [design document](https://github.com/scoizzle/runtime/blob/arena-scopes-merged/docs/design/features/arena-scopes.md).

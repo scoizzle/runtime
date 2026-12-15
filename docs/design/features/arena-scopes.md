@@ -559,6 +559,32 @@ enter), and the cast cache, which grows by allocating a larger table and storing
 Checked runtime starts that table at 8 entries and shows it; a Release runtime starts at 128. Both are
 safe and are bounded by the wrong-hint rule. No product change was made for the cast cache.
 
+### Library code that parks the caller's objects
+
+An escape record is never withdrawn: a store of a scope object into another region marks the scope,
+even if the slot is cleared again before the scope closes. Library code that briefly parks a
+caller's object in a long-lived object therefore folds every scope it runs in, although at close
+nothing refers into the scope. `Regex` is the case found: it stores the input string into its
+cached runner and a `Match`, and clears them before returning (`Regex.cs`, `RegexRunner.cs`).
+
+- On the merged build (`3d91900425e`, Release, workstation and server GC, a probe of 4,000 warm
+  iterations per body): a scope that builds and upper-cases a string resets every time (4,000 of
+  4,000); a scope that runs a cached `Regex` instance's `Match`, static `Regex.IsMatch` or
+  `Regex.Replace` folds every time it opens (12 of 12 each, all escapes found at close, counter 42),
+  and the wrong-hint rule then makes the thread's next enters inert, so only 12 of 4,000 opened. The
+  cost is bounded; the gain is lost.
+- On an earlier build (`6b2c339f089`, the framework body of `ArenaWork`, 4,000 closes) the Regex
+  stores caused at least 98.95 % of that body's folds; without its two Regex parts the fold share
+  fell from 1.000 to 0.011. The rest: about one fold per gen0 GC per weakly held cache rebuilt inside
+  a scope after a collection cleared it (`RuntimeTypeCache`, `RegexReplacement`), which is a genuine
+  reference at close, and a thrown exception's transient strong handle
+  (`Thread::SafeSetLastThrownObject`, released after the catch), 1 %.
+- A prototype change in which `Regex` creates its runner inside the scope removed these folds on an
+  earlier branch; it is not in this branch (`src/tests/GC/Arena/STRIP-NOTES.md`). The same pattern is
+  likely in other pooled or cached library state (`ArrayPool<T>.Shared` users, `StringBuilderCache`,
+  `Utf8JsonWriterCache`); those were not measured. Whether library changes of this kind are
+  acceptable is an open question.
+
 ## Measurements
 
 ### Merged build
@@ -1055,6 +1081,9 @@ all fixed.
 
 ## Known limitations and open items
 
+- **Code that uses `Regex` inside a scope gets no gain.** Every such scope folds, because `Regex`
+  parks the input in its cached runner and an escape record is never withdrawn; the wrong-hint rule
+  then turns scopes off on that thread. See "Library code that parks the caller's objects".
 - **Small requests do not gain against hand-tuned gen0, and the smallest measured one loses** (earlier
   build `c2a2b8e3693`; the hand-tuned comparison was not re-run on the merged build). Against
   the hand-tuned budget the ingest request (21 KB) is a tie (−0.5 % to +2.2 %) and the fortunes
