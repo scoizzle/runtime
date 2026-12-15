@@ -26,40 +26,43 @@ using (ArenaScope.Open())
 
 ## What it buys
 
-Four ASP.NET Core endpoints, 11–145 KB per request, against stock .NET (`6d574553e55`); scopes are
-`c2a2b8e3693`, back-off off. This table and "The losses" are from that earlier build (bench3, 13 and
-14 December 2026). The merged build `3d91900425e` was measured again on 15 December 2026, with fresh
-stock runs: scopes are ahead of stock in every closed-loop and heap-limit row, and fixed-load p99 is
-noisy and worse on three rows; see
+Four ASP.NET Core endpoints, 11–145 KB per request, against stock .NET (`6d574553e55`, out of the
+box, fresh runs in the same session); scopes are the merged build `3d91900425e` with
+`DOTNET_GCArenaScopes=1` (15 December 2026, Linux x64). Two repetition sets of the same
+configuration were run (the second also sets `DOTNET_GCArenaSiteBackoffBytes=0`, already the
+default); the cells below are the first set, the second is in
 [bench3-merged.md](../../../src/tests/GC/Arena/aspnet/results/bench3-merged.md). arm64 (macOS,
 micro-benchmark): [arm64-merged.md](../../../src/tests/GC/Arena/aspnet/results/arm64-merged.md).
+The earlier build `c2a2b8e3693` (13 and 14 December) is in
+[bench3.md](../../../src/tests/GC/Arena/aspnet/results/bench3.md).
 
-| Shape, GC | Closed loop, req/s vs stock (64 / 256) | Heap limit, req/s vs stock (64 / 256) | Fixed-load p99 |
+| Shape, GC | Closed loop, req/s vs stock (64 / 256) | Heap limit, req/s vs stock (64 / 256) | Fixed-load p99 (50 % / 75 %) |
 |---|--:|--:|---|
-| Heavy, workstation | +149.5 / +163.4 % | +157.7 / +177.4 % | loses at 50 % (4.9 vs 2.2 ms) |
-| Heavy, server | +49.1 / +60.2 % | +70.9 / +83.0 % | better |
-| JSON API, workstation | +26.6 / +31.2 % | +28.1 / +32.1 % | better |
-| JSON API, server | +7.5 / +7.2 % | +18.2 / +15.3 % | loses at 50 % (27.4 vs 5.6 ms) |
-| Ingest, workstation | +9.0 / +19.2 % | +20.8 / +39.5 % | better |
-| Ingest, server | +3.1 / −0.0 % | +12.5 / +9.8 % | loses at 75 % (325 vs 155 ms) |
-| Fortunes, workstation | +6.9 / −2.5 % | +34.5 / +18.4 % | loses at 50 % and 75 % (8.0 vs 7.2; 1,366 vs 841 ms) |
-| Fortunes, server | +16.0 / +8.7 % | +19.3 / −0.5 % | better |
+| Heavy, workstation | +146.4 / +163.0 % | +148.3 / +163.8 % | better |
+| Heavy, server | +49.9 / +58.0 % | +66.4 / +74.6 % | better |
+| JSON API, workstation | +27.3 / +34.7 % | +27.4 / +31.9 % | better |
+| JSON API, server | +8.5 / +13.3 % | +16.6 / +17.7 % | better |
+| Ingest, workstation | +14.8 / +26.3 % | +23.5 / +38.8 % | worse at 50 % in one set (25.6 vs 8.97 ms; other set 5.19) |
+| Ingest, server | +2.7 / +4.9 % | +12.6 / +14.9 % | worse at 75 % (880 vs 122 ms) |
+| Fortunes, workstation | +12.2 / +9.4 % | +52.1 / +32.7 % | worse at 75 % (1,414 vs 684 ms) |
+| Fortunes, server | +28.8 / +2.4 % | +31.1 / +10.4 % | better |
 
 Heap limit: 16–96 MB from stock at a 16 GB non-binding limit (small catalogues); fixed load:
-about 50 %/75 % of stock's best (46–51 % and 69–76 % by row).
+about 50 %/75 % of stock's best.
 
 ## The losses
 
-Closed loop: ahead in 14 of 16, +3.1 % to +163.4 %; server ingest at 256 is level (−0.0 %) and
-workstation fortunes at 256 is 2.5 % slower. Heap limit: ahead in 15 of 16, +9.8 % to +177.4 %;
-server fortunes at 256 under 48 MB is 0.5 % below stock. Fixed load: p99 worse on five rows
-(workstation heavy 50 %, workstation fortunes 50 %/75 %, server JSON API 50 %, server ingest 75 %).
-Part of the small-shape gain is memory: 22–41 MB more peak RSS on workstation ingest and fortunes.
+Closed loop and heap limit: ahead of stock in all 16 rows of each, in both repetition sets; the
+smallest gains are server fortunes at 256 (+2.4 % / +1.7 %) and server ingest at 64 (+2.7 % /
++3.6 %). Fixed load: p99 worse on workstation ingest at 50 % (one set only), workstation fortunes
+at 75 % and server ingest at 75 % (both sets). Fixed-load p99 is noisy: the two identical sets
+give 294 and 9.10 ms for server JSON API at 75 %, and stock server ingest at 75 % ranges 115 to
+778 ms over its three runs.
 
 ## What is in the branch
 
 - Scopes: per-thread regions, reset-or-fold, a wrong-hint rule, background-GC stand-aside.
-- A close check scanning the closing thread's roots (AVX2 stack scan), an oracle in Checked builds,
+- A close check scanning the closing thread's roots (AVX2 stack scan on x64, NEON on arm64), an oracle in Checked builds,
   fatal checks in every build.
 - An opt-in per-call-site back-off, `GCArenaSiteBackoffBytes` (default 0, off): a site averaging
   under 32 KB goes inert. It is off because the inert path broke the no-worse-than-none rule; the

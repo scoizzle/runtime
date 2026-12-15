@@ -104,10 +104,12 @@ Heavy is a synthetic endpoint. The full rows for every load and every configurat
   Peak committed memory is lower in 9 of the 16 rows: all four heavy rows, three of the four JSON
   API rows, and both server ingest rows. It is higher on workstation ingest and fortunes (4 rows),
   server fortunes (2) and the server JSON API page at 256.
-- **The benefit scales with allocation per request.** At 145 KB per request scopes add 149.5 % and
-  163.4 % under workstation GC and 49.1 % and 60.2 % under server GC; at 52 KB, 26.6 %, 31.2 %,
-  7.5 % and 7.2 %; at 21 KB, 9.0 %, 19.2 %, 3.1 % and −0.0 %; at 11 KB, 6.9 %, −2.5 %, 16.0 % and
-  8.7 %.
+- **The benefit scales with allocation per request.** On the merged build `3d91900425e` (closed
+  loop, 64 / 256 in flight, workstation then server GC; `bench3-merged.md`): at 145 KB per request
+  +146.4 %, +163.0 %, +49.9 % and +58.0 %; at 52 KB, +27.3 %, +34.7 %, +8.5 % and +13.3 %; at
+  21 KB, +14.8 %, +26.3 %, +2.7 % and +4.9 %; at 11 KB, +12.2 %, +9.4 %, +28.8 % and +2.4 %. On the
+  earlier build `c2a2b8e3693` the same rows were 149.5 %, 163.4 %, 49.1 %, 60.2 %; 26.6 %, 31.2 %,
+  7.5 %, 7.2 %; 9.0 %, 19.2 %, 3.1 %, −0.0 %; 6.9 %, −2.5 %, 16.0 %, 8.7 %.
 - **Time paused is lower with scopes than out of the box in every row.** On the heavy request under
   server GC at 256 in flight: 0.94 % paused with scopes, 21.01 % out of the box; p99 15.1 against
   26.2 ms; peak resident memory 225 against 232 MB.
@@ -1053,12 +1055,13 @@ all fixed.
 
 ## Known limitations and open items
 
-- **Small requests do not gain against hand-tuned gen0, and the smallest measured one loses.** Against
+- **Small requests do not gain against hand-tuned gen0, and the smallest measured one loses** (earlier
+  build `c2a2b8e3693`; the hand-tuned comparison was not re-run on the merged build). Against
   the hand-tuned budget the ingest request (21 KB) is a tie (−0.5 % to +2.2 %) and the fortunes
   request (11 KB) is 2.1 to 5.8 % slower, with a worse p99.
 - **The heavy request is synthetic.** The largest realistic shape measured, a JSON API page of
-  52 KB, gains 26.6 % and 31.2 % under workstation GC and 7.5 % and 7.2 % under server GC against out
-  of the box.
+  52 KB, gains 27.3 % and 34.7 % under workstation GC and 8.5 % and 13.3 % under server GC against out
+  of the box on the merged build (26.6 %, 31.2 %, 7.5 % and 7.2 % on the earlier build).
 - **A scope has a fixed cost,** about 0.3 microseconds on one thread, so it is for request-sized
   work. The enter-path microbenchmarks give the 1 KB and 100 KB figures.
 - **Collection-forced folds are not bounded by the wrong-hint rule.** A thread whose scopes always
@@ -1135,8 +1138,9 @@ all fixed.
    marking (a combined barrier; the concurrent mark skips scope regions). Is that acceptable?
 8. Which other platforms and configurations would be required first?
 9. Is the gain for allocation-heavy request work worth the mechanism's cost? The gain is large at
-   145 KB per request, 26.6 % and 31.2 % for a JSON API page under workstation GC, and nothing at
-   about 21 KB and below.
+   145 KB per request and 27.3 % and 34.7 % for a JSON API page under workstation GC on the merged
+   build; at about 21 KB and below it is 2.4 % to 28.8 % in closed loop on the merged build, where
+   the earlier build showed nothing, and fixed-load p99 there is noisy and worse on some rows.
 
 ## Future work
 

@@ -19,6 +19,14 @@
   workstation ingest at 50 % has p99 25.6 ms in one set and 5.19 ms in the other, server JSON API at
   75 % 294 ms and 9.10 ms, and stock server ingest at 75 % ranges from 115 to 778 ms over its three
   runs.
+- **Resets and folds, from the scoped records' runtime counters** (all 292 scoped records, summed per GC
+  mode and shape; about 208 million scopes). Every row resets 99.80 % to 99.94 % of its scopes:
+  workstation heavy 99.86 %, JSON API 99.80 %, ingest 99.87 %, fortunes 99.94 %; server heavy 99.89 %,
+  JSON API 99.82 %, ingest 99.87 %, fortunes 99.84 %. The folds are almost all scopes open when a
+  collection started (counter 8); 12 were escapes found at close (counter 42, workstation heavy). The
+  close check folded none (counter 47 is 0 everywhere): every stack hit of its conservative scan
+  (counter 48) was cleared by the precise walk (counter 49, equal to 48 in every row). So on these
+  shapes neither framework code nor the close check makes scopes fold.
 - **Not run:** the hand-tuned gen0 side comparison. The table generator still printed its section
   with the stock rows only; that section is dropped here.
 
