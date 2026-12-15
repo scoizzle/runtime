@@ -81,6 +81,8 @@
 #if defined(TARGET_AMD64) && defined(TARGET_LINUX)
 #include <minipal/cpufeatures.h>
 #include <immintrin.h>
+#elif defined(TARGET_ARM64)
+#include <arm_neon.h>
 #endif
 
 int ArenaCloseCheck::s_enabled = -1;
@@ -239,6 +241,7 @@ namespace
         return hitCount;
     }
 
+#if !defined(TARGET_ARM64)
     // Four words per step with one branch: most words are far outside
     // [lo, lo + span], and the scan is most of a check without hits.
     // Measured: with a plain loop over ScanWords a resetting 1 KB scope closes 37 to 45 % slower (STRIP-NOTES (v)).
@@ -263,6 +266,7 @@ namespace
         }
         return ScanWords(check, p, end, hits, hitCount);
     }
+#endif // !TARGET_ARM64
 
 #if defined(TARGET_AMD64)
     // -1 unknown, 0 no AVX2, 1 AVX2 (the CPU has it and the OS saves its
@@ -316,6 +320,40 @@ namespace
         }
         return ScanWords(check, p, end, hits, hitCount);
     }
+#elif defined(TARGET_ARM64)
+    // The same scan, eight words per step, with NEON (part of every arm64
+    // CPU, so no feature test). Each lane is word - lo, compared unsigned
+    // against span; a lane is all ones when its word is outside the range.
+    // A step with a word inside goes through ScanWords, as in ScanStack, so
+    // the hits and their order are the same. Without it clang vectorizes
+    // ScanStack's four-word step and reduces the min across lanes on every
+    // step.
+    size_t ScanStackNeon(const ArenaCheck* check, TADDR* p, TADDR* end, TADDR* hits)
+    {
+        LIMITED_METHOD_CONTRACT;
+        const uint64x2_t lo = vdupq_n_u64((uint64_t)(TADDR)check->lo);
+        const uint64x2_t span = vdupq_n_u64((uint64_t)check->span);
+        size_t hitCount = 0;
+        while (end - p >= 8)
+        {
+            const uint64_t* q = (const uint64_t*)p;
+            uint64x2_t a = vcgtq_u64(vsubq_u64(vld1q_u64(q + 0), lo), span);
+            uint64x2_t b = vcgtq_u64(vsubq_u64(vld1q_u64(q + 2), lo), span);
+            uint64x2_t c = vcgtq_u64(vsubq_u64(vld1q_u64(q + 4), lo), span);
+            uint64x2_t d = vcgtq_u64(vsubq_u64(vld1q_u64(q + 6), lo), span);
+            uint64x2_t outside = vandq_u64(vandq_u64(a, b), vandq_u64(c, d));
+            if (vminvq_u32(vreinterpretq_u32_u64(outside)) != 0xFFFFFFFFu)
+            {
+                hitCount = ScanWords(check, p, p + 8, hits, hitCount);
+                if (hitCount > ARENA_MAX_HITS)
+                {
+                    return hitCount;
+                }
+            }
+            p += 8;
+        }
+        return ScanWords(check, p, end, hits, hitCount);
+    }
 #endif // TARGET_AMD64
 
     // Returns GC_ARENA_CLOSE_* flags.
@@ -346,8 +384,9 @@ namespace
         size_t hitCount = UseAvx2()
             ? ScanStackAvx2(check, scanFrom, (TADDR*)stackBase, hits)
             : ScanStack(check, scanFrom, (TADDR*)stackBase, hits);
+#elif defined(TARGET_ARM64)
+        size_t hitCount = ScanStackNeon(check, scanFrom, (TADDR*)stackBase, hits);
 #else
-        // The four-word loop; a NEON scan is not built.
         size_t hitCount = ScanStack(check, scanFrom, (TADDR*)stackBase, hits);
 #endif // TARGET_AMD64
         if (hitCount == 0)

@@ -120,7 +120,7 @@ Ported on top of the zero-cost gating base (`ab6c0f9caba`):
 |---|---|
 | `7f8479df9b2` | arm64 arena barrier bodies, byte and bitwise cards (`JIT_WriteBarrier_Arena_Byte_Region64`, `JIT_WriteBarrier_Arena_Region64`), escape-table literal slot; `ldarb`/`stlrb` on the arena path only |
 | `5db06ed0e9d` | gate on for arm64 Unix; `ArmArenaBarrier` picks the arena flavour of the installed card granularity; the escape-table literal is written only while an arena flavour is installed |
-| `04725f87739` | the close check builds on arm64 Unix (`ENUM_CALLEE_SAVED_REGISTERS`, scalar scan); x64 unchanged |
+| `04725f87739` | the close check builds on arm64 Unix (`ENUM_CALLEE_SAVED_REGISTERS`); x64 unchanged |
 | `c857be4c7fd`, `13f9d5c6f06` | test portability (ArenaCloseCheck, ArenaRegionDemand) |
 
 The instruction-cache flush the arm64 swap needs is the one
@@ -176,3 +176,32 @@ S2 -0.6 %, S3 +1.4 %; switch on, no scope: +5.7 %, +2.4 %, +0.3 %. Reset at
 close: S1 +33 % (gen0 GCs 9654 to 75), S2 +903 %, S3 +15 %. Folding every
 scope to gen0 under 256 threads (S3 on-scope) is -56 % with a 205 ms p99
 pause: a policy point, not a port issue.
+
+### Close-check scan with NEON
+
+`ScanStackNeon` (`arenaclosecheck.cpp`) reads eight words a step: four
+`vcgtq_u64(word - lo, span)` lane masks, ANDed, and one `uminv` to test that
+every lane is outside. A step with a word inside goes through `ScanWords`, so
+the hits and their order are the scalar path's. NEON is part of every arm64
+CPU, so there is no feature test. Before it, clang auto-vectorized the
+four-word `ScanStack` with a horizontal min on every step; `ScanStack` is now
+compiled only off arm64.
+
+`ArenaCloseScanBench` (1 KB resetting scope, 256 bytes of locals per frame
+below it), the previous build against the NEON build (only
+`arenaclosecheck.cpp` differs), five interleaved rounds of 2 s per depth,
+medians, every close reset in every run:
+
+| Frames below the scope | four-word loop | NEON | |
+|---|--:|--:|--:|
+| 0 | 4,872,558 | 5,563,692 | +14.2 % |
+| 64 | 2,023,717 | 2,436,648 | +20.4 % |
+| 512 | 388,337 | 474,704 | +22.2 % |
+| 2,048 | 109,822 | 134,876 | +22.8 % |
+
+Tests: the IL suite on the NEON build is unchanged (42 pass,
+`ArenaSiteBackoff` fails as above; `ArenaCloseCheck` `PASS tests=14`,
+misses=0). Red run (scratch, never committed): the same loop stepping 16 words
+(half the lanes never read) fails `ArenaCloseCheck`, the full run and
+`--only scan-lanes` both dying with SIGBUS (exit 138); the real build passes
+`--only scan-lanes` (exit 100).

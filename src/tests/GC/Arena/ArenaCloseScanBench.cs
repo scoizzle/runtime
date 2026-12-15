@@ -2,7 +2,7 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 // Arena scopes prototype (experimental): microbenchmark of the close check's
-// conservative stack scan (vm/arenaclosecheck.cpp, ScanStack and ScanStackAvx2).
+// conservative stack scan (vm/arenaclosecheck.cpp, ScanStack, ScanStackAvx2 and ScanStackNeon).
 //
 // One thread opens a scope, allocates 1 KB in it and closes it, over and over,
 // with the stack some frames deep: each frame below the loop holds 256 bytes of
