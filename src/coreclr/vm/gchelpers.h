@@ -88,11 +88,12 @@ extern void ThrowOutOfMemoryDimensionsExceeded();
 
 void ErectWriteBarrier(OBJECTREF* dst, OBJECTREF ref);
 
-#if defined(TARGET_AMD64) && defined(TARGET_UNIX) && !defined(DACCESS_COMPILE)
+#if (defined(TARGET_AMD64) || defined(TARGET_ARM64)) && defined(TARGET_UNIX) && !defined(DACCESS_COMPILE)
 // Arena scope prototype (GCArenaScopes, see gcpriv.h): every store of a
 // reference to an object in an arena region into a location outside that
 // region is recorded in the GC's escape table. The JIT helpers do it in the
-// JIT_WriteBarrier_Arena_Region64 flavour; the C++ store paths
+// JIT_WriteBarrier_Arena_Region64 flavour (on arm64 also
+// JIT_WriteBarrier_Arena_Byte_Region64, vm/arm64/patchedcode.S); the C++ store paths
 // (ErectWriteBarrier, the bulk copy card setter) use ArenaNoteStore
 // (gchelpers.inl), sync table entries ArenaNoteSyncBlockEntry.
 #define FEATURE_ARENA_ESCAPE_BARRIER
@@ -113,7 +114,7 @@ void ArenaNoteBulkCopyEscapes(Object** start, const void* source, size_t len);
 // (writebarriermanager.cpp, gcenv.ee.cpp).
 bool IsArenaEscapeBarrierAvailable(const char** uncovered);
 bool ArenaArmOnFirstEnter();
-#endif // TARGET_AMD64 && TARGET_UNIX && !DACCESS_COMPILE
+#endif // (TARGET_AMD64 || TARGET_ARM64) && TARGET_UNIX && !DACCESS_COMPILE
 
 void PublishFrozenObject(Object*& orObject);
 

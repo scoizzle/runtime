@@ -36,6 +36,11 @@ public:
         // escape recording. Selected instead of the region barriers when the GC
         // passed an arena escape table.
         WRITE_BARRIER_ARENA_REGIONS64,
+#if defined(TARGET_ARM64)
+        // arm64: Byte_Region64 plus arena escape recording, for a process
+        // whose region barrier uses byte cards (no bitwise card barrier).
+        WRITE_BARRIER_ARENA_BYTE_REGIONS64,
+#endif // TARGET_ARM64
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
 #ifdef FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
         WRITE_BARRIER_WRITE_WATCH_PREGROW64,
@@ -61,7 +66,16 @@ public:
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
     size_t GetCurrentWriteBarrierSize();
 #ifdef FEATURE_ARENA_ESCAPE_BARRIER
-    bool IsArenaEscapeBarrierInstalled() { return m_currentWriteBarrier == WRITE_BARRIER_ARENA_REGIONS64; }
+    bool IsArenaEscapeBarrierInstalled()
+    {
+#if defined(TARGET_ARM64)
+        if (m_currentWriteBarrier == WRITE_BARRIER_ARENA_BYTE_REGIONS64)
+        {
+            return true;
+        }
+#endif // TARGET_ARM64
+        return m_currentWriteBarrier == WRITE_BARRIER_ARENA_REGIONS64;
+    }
     // Zero-cost gating: the current barrier is one of the region barriers the
     // arena flavour replaces, so the arena barrier can be armed at the first
     // Open (not the debug-only or a pre/post/SVR barrier).
@@ -87,6 +101,11 @@ public:
 #endif // FEATURE_ARENA_ESCAPE_BARRIER
 
 private:
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    // The arena flavour that replaces the stock region barrier of the same
+    // card granularity (x64 has only the bitwise one).
+    WriteBarrierType GetArenaFlavour(bool bUseBitwiseWriteBarrier);
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
     size_t GetSpecificWriteBarrierSize(WriteBarrierType writeBarrier);
     PCODE  GetCurrentWriteBarrierCode();
     int    ChangeWriteBarrierTo(WriteBarrierType newWriteBarrier, bool isRuntimeSuspended);
@@ -120,6 +139,9 @@ private:
 #if defined(TARGET_ARM64)
     PBYTE   m_lowestAddress;
     PBYTE   m_highestAddress;
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    PBYTE   m_pArenaEscapeTable;            // ARENA (literal table entry)
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
 #if defined(WRITE_BARRIER_CHECK)
     PBYTE   m_pGCShadow;
     PBYTE   m_pGCShadowEnd;
