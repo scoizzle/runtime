@@ -262,14 +262,17 @@ namespace System.Runtime.CompilerServices
                 StackState->LeafExecutionContext = curThread._executionContext;
                 StackState->LeafSynchronizationContext = curThread._synchronizationContext;
 
+#if !NATIVEAOT
                 // An arena scope opened in this activation does not outlive its suspension
                 // (System.Runtime.ArenaScope, rule O3). The suspension of another activation (a call that
                 // was not awaited) leaves the opener's scope alone. One load and a branch when the thread
-                // has no scope.
+                // has no scope. (NativeAOT compiles this shared file without the CoreCLR Thread fields
+                // and without the arena scope type.)
                 if (curThread._arenaScopeActive && (curThread._arenaScopeActivation == (nint)StackState))
                 {
                     System.Runtime.ArenaScope.SpillAtSuspension(curThread);
                 }
+#endif // !NATIVEAOT
             }
 
             // At the start of an async chain (task-returning thunk or DispatchContinuations) this function
