@@ -69,6 +69,15 @@
 #include "frames.h"
 #include "stackwalk.h"
 #include "eetwain.h"
+// The check is built on x64 Linux and on arm64 Unix. Its one target-specific
+// premise is the same on both: a method with an inlined P/Invoke saves every
+// integer callee-saved register in its own prolog and has a frame pointer
+// (jit/codegencommon.cpp, compMethodRequiresPInvokeFrame: x19-x28 on arm64),
+// so the scan may start at the exit call's call-site SP.
+#if (defined(TARGET_AMD64) && defined(TARGET_LINUX)) || (defined(TARGET_ARM64) && defined(TARGET_UNIX))
+#define FEATURE_ARENA_CLOSE_CHECK
+#endif
+
 #if defined(TARGET_AMD64) && defined(TARGET_LINUX)
 #include <minipal/cpufeatures.h>
 #include <immintrin.h>
@@ -81,7 +90,7 @@ int ArenaCloseCheck::QueryEnabled(gc_alloc_context* acontext)
     LIMITED_METHOD_CONTRACT;
 
     int state = 0;
-#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+#if defined(FEATURE_ARENA_CLOSE_CHECK)
     if (GCHeapUtilities::GetGCHeap()->GetArenaCounter(acontext, GC_ARENA_SCOPES_ENABLED) != 0)
     {
         state = 1;
@@ -91,7 +100,7 @@ int ArenaCloseCheck::QueryEnabled(gc_alloc_context* acontext)
     return state;
 }
 
-#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+#if defined(FEATURE_ARENA_CLOSE_CHECK)
 
 namespace
 {
@@ -184,12 +193,25 @@ namespace
         if ((check->nextHit == check->hitCount) && pCF->IsFrameless())
         {
             PT_CONTEXT caller = pCF->GetCallerContext();
+#if defined(TARGET_AMD64)
             if (!check->InScope((uint8_t*)caller->Rbx) && !check->InScope((uint8_t*)caller->Rbp) &&
                 !check->InScope((uint8_t*)caller->R12) && !check->InScope((uint8_t*)caller->R13) &&
                 !check->InScope((uint8_t*)caller->R14) && !check->InScope((uint8_t*)caller->R15))
             {
                 return SWA_ABORT;
             }
+#else
+            // Every callee-saved integer register of this target, from the
+            // list the stack walker itself uses: X19-X28, Fp and Lr on arm64.
+            bool callerHolds = false;
+#define CALLEE_SAVED_REGISTER(regname) callerHolds |= check->InScope((uint8_t*)caller->regname);
+            ENUM_CALLEE_SAVED_REGISTERS()
+#undef CALLEE_SAVED_REGISTER
+            if (!callerHolds)
+            {
+                return SWA_ABORT;
+            }
+#endif // TARGET_AMD64
         }
         return SWA_CONTINUE;
     }
@@ -242,6 +264,7 @@ namespace
         return ScanWords(check, p, end, hits, hitCount);
     }
 
+#if defined(TARGET_AMD64)
     // -1 unknown, 0 no AVX2, 1 AVX2 (the CPU has it and the OS saves its
     // state). Asked once: the query runs CPUID, which is slow and traps to
     // the hypervisor in a virtual machine.
@@ -293,6 +316,7 @@ namespace
         }
         return ScanWords(check, p, end, hits, hitCount);
     }
+#endif // TARGET_AMD64
 
     // Returns GC_ARENA_CLOSE_* flags.
     uint32_t RunCheck(Thread* pThread, ArenaCheck* check, TADDR scanStart, TADDR stackBase)
@@ -318,9 +342,14 @@ namespace
         // 2. Conservative scan of [scanStart, stackBase).
         TADDR hits[ARENA_MAX_HITS];
         TADDR* scanFrom = (TADDR*)ALIGN_UP(scanStart, sizeof(TADDR));
+#if defined(TARGET_AMD64)
         size_t hitCount = UseAvx2()
             ? ScanStackAvx2(check, scanFrom, (TADDR*)stackBase, hits)
             : ScanStack(check, scanFrom, (TADDR*)stackBase, hits);
+#else
+        // The four-word loop; a NEON scan is not built.
+        size_t hitCount = ScanStack(check, scanFrom, (TADDR*)stackBase, hits);
+#endif // TARGET_AMD64
         if (hitCount == 0)
         {
             return 0;
@@ -471,7 +500,7 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
     return true;
 }
 
-#else // TARGET_AMD64 && TARGET_LINUX
+#else // FEATURE_ARENA_CLOSE_CHECK
 
 bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
 {
@@ -479,4 +508,4 @@ bool ArenaCloseCheck::CheckAndExit(gc_alloc_context* acontext)
     return false;
 }
 
-#endif // TARGET_AMD64 && TARGET_LINUX
+#endif // FEATURE_ARENA_CLOSE_CHECK
