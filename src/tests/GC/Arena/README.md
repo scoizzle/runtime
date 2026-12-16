@@ -96,6 +96,7 @@ child processes in both GC modes.
 | `ArenaBgcHooks` | Each of the background GC hooks it drives (Checked builds) stops the process with its `ARENA BGC FATAL` line. |
 | `ArenaPmFullGc` | The arena pass at a provisional-mode full GC runs once, in a joined section, under server GC. |
 | `ArenaSparseGcStart` | A region folded sparse at a collection's start is not left in an older generation. |
+| `ArenaSparseFullGc` | The rule of folding does not compact a full collection for regions marked in gen0 (they wait in gen1 for the next gen1 collection), still compacts one that would sweep a marked region from gen1 into gen2, and leaves no sparse folded region in gen1 or gen2. |
 | `ArenaNoGcRegion` | Nothing a scope does starts a collection inside a no-GC region or ends it early. |
 | `ArenaFullGcNotify` (and `...Server`) | `GC.RegisterForFullGCNotification` reports the approach at the same point with scopes on as off, within a stated tolerance. Not applicable with background GC on (stock does not support it there). |
 | `ArenaHeapCount` | Server GC with dynamic heap-count changes: scopes keep opening, closing and escaping while the heap count grows and shrinks; arena states are re-homed. Server GC only. |

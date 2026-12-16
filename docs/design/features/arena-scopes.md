@@ -451,9 +451,17 @@ until it closes. Consequences:
   allocation.
 
 **The rule of folding** (notes (f)). A fold charges what it leaves committed. A region folded while
-sparse (allocated under half of its committed bytes) is marked, and its heap's next GC compacts where
-the stock decision would sweep. Without this rule, sparse folded regions were promoted in place and
-held until a gen2 GC.
+sparse (allocated under half of its committed bytes) is marked and may not be swept into gen2. Its
+heap's next ephemeral GC compacts where the stock decision would sweep. A full GC is not compacted for
+a marked region in gen0: its sweep promotes the region to gen1 only, where it keeps its mark, and the
+heap's next GC that condemns gen1 compacts it. A full GC still compacts when a marked region is
+already in gen1. A compaction never uses a marked region as a destination for other survivors, so
+the compaction that condemns it empties it and the region is freed. A region with pinned survivors is
+the exception: it stays a destination as before. Without this rule, sparse folded regions were promoted
+in place and held until a gen2 GC. Compacting full GCs as well made every full GC compact in a server
+that keeps scopes open, since every GC folds the scopes open at its start. A compaction deferred to a
+later GC runs after the scope's data has died, and then the first marked region of a generation took
+every survivor and stayed sparse in gen1 or gen2.
 
 **Open follow-up.** With one-quantum commits a 48 KB fold is still charged about 78 KB, because a
 committed tail under 64 KB is kept (notes (t)). Charging the bytes used, and leaving commit and
