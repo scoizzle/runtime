@@ -50,6 +50,11 @@ The earlier build `c2a2b8e3693` (13 and 14 December) is in
 Heap limit: 16–96 MB from stock at a 16 GB non-binding limit (small catalogues); fixed load:
 about 50 %/75 % of stock's best.
 
+On arm64 (Apple M4, macOS, the same matrix with the harness ported; scopes `20cf2422a2f`) scopes are
+ahead in every closed-loop and heap-limit row (+4.4 % to +194 %) and every fixed-load p99 row:
+[bench3-arm64.md](../../../src/tests/GC/Arena/aspnet/results/bench3-arm64.md). Peak RSS is higher
+on the small shapes on both platforms, by tens of MB.
+
 ## The losses
 
 Closed loop and heap limit: ahead of stock in all 16 rows of each, in both repetition sets; the
@@ -79,6 +84,11 @@ notification with background GC on). Numbers and back-off measurements are in no
 `src/tests/GC/Arena/STRIP-NOTES.md`.
 
 ## Open items
+
+- Fixed in this branch after the measurements: the bulk-copy escape scan read a non-reference word
+  as a reference into another thread's idle cached region, which stopped the process at that
+  thread's next enter (1 arm64 run in 384). It now marks only regions the copy's source covers;
+  `ArenaBulkForeignWord` fails before and passes after on x64 and arm64.
 
 - Rare Checked plan-phase assert (`size (xl) > 0`, under `find_next_marked`): 2 in 237 runs with
   scopes on, 0 in 81 off, 1 in 71 on unmodified upstream; all three dumps show one cleared

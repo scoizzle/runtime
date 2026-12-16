@@ -36,8 +36,32 @@ two identical sets give 25.6 and 5.19 ms for workstation ingest at 50 %, and 294
 server JSON API at 75 %; stock server ingest at 75 % ranges from 115 to 778 ms over its three runs.
 Read single fixed-load p99 cells as indicative, not as a measured difference.
 
-On arm64 (Apple M-series, macOS; a micro-benchmark, `ArenaBench`, iterations per second, median of 5)
-the merged branch gains as well:
+Memory: peak memory rises on the smaller shapes and stays flat or falls on the heavy one. Closed loop, peak RSS: workstation +28 to +42 MB on
+ingest and fortunes, −4 to +7 MB on heavy and JSON API; server −15 to +33 MB. Every heap-limited
+row stayed under its limit with no out-of-memory.
+
+The same endpoints on arm64 (Apple M4, macOS; same stock commit; scopes `20cf2422a2f`, the same
+runtime as `3d91900425e` plus a test fix; medians of 3; macOS has no CPU pinning, so server and
+client share all 10 cores and the figures are not comparable with the x64 ones):
+
+| Shape, GC | Closed loop, req/s vs stock, 64 / 256 | Heap limit, req/s vs stock, 64 / 256 | Fixed-load p99 (50 % / 75 %) | Closed loop peak RSS, 64 / 256 |
+|---|--:|--:|---|--:|
+| Heavy, workstation | +138.8 / +150.1 % | +182.6 / +194.1 % | better | 226 → 240 / 241 → 243 MB |
+| Heavy, server | +50.1 / +51.7 % | +65.5 / +63.7 % | better | 257 → 270 / 308 → 278 MB |
+| JSON API, workstation | +16.4 / +16.3 % | +19.9 / +18.2 % | better | 226 → 252 / 250 → 272 MB |
+| JSON API, server | +6.4 / +14.2 % | +13.8 / +15.1 % | better | 246 → 274 / 267 → 304 MB |
+| Ingest, workstation | +7.6 / +18.0 % | +24.6 / +18.9 % | better | 220 → 261 / 227 → 253 MB |
+| Ingest, server | +4.4 / +9.1 % | +8.0 / +12.3 % ¹ | better | 242 → 270 / 246 → 288 MB |
+| Fortunes, workstation | +12.2 / +10.6 % | +34.5 / +29.3 % | better | 210 → 271 / 216 → 271 MB |
+| Fortunes, server | +37.4 / +5.6 % | +37.9 / +11.7 % | better | 205 → 235 / 238 → 248 MB |
+
+Scopes are ahead of stock in every throughput row and every fixed-load p99 row; GC pause share (closed loop and
+heap limit) falls from 5.5–54 % to 0.7–6.5 %. Under the heap limit (16–112 MB) peak committed roughly doubles on the
+small shapes (workstation fortunes 64: 14 → 28 MB) but stays under the limit. ¹ One of the three
+scoped runs of this row stopped on the bulk-copy bug described under Risks (fixed since); the median
+is of the other two.
+
+The arm64 micro-benchmark (`ArenaBench`, iterations per second, median of 5):
 
 | Shape | Stock, workstation | Stock, server | Scopes, workstation (vs stock workstation) | Scopes, server (vs stock server) |
 |---|--:|--:|--:|--:|
@@ -85,6 +109,14 @@ app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
 ### Risks
 
 - Safety: an escape record and a stack scan before any reset, with fatal checks in every build.
+  One of those checks caught a bug in the arm64 campaign (1 of 384 runs): the escape scan after a
+  bulk copy (`Array.Copy`, `Dictionary` growth) read a non-reference field, here a hash code and
+  index, as a reference into another thread's idle region, and that thread's next scope stopped
+  the process. Bookkeeping only, no object freed early; it affects x64 too. Fixed: a copy now
+  marks only the regions its source lies in; a test fails before the fix and passes after it on
+  both platforms.
+- Memory: peak memory rises by tens of MB on the small shapes (see the tables). The likely cause is
+  the region each thread keeps cached between scopes; that is not yet measured.
 - About 0.3 microseconds of fixed cost per scope, so small shapes gain little.
 - The opt-in back-off declines scopes at small sites; off by default, unused here.
 - Platforms: x64 Linux and arm64 Unix, with regions. arm64 is tested on macOS only; Linux arm64

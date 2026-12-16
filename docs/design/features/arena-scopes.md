@@ -403,6 +403,13 @@ Every path that can make a scope object reachable from outside its region sets i
 - every non-null handle store, whatever the handle type;
 - sync block entry creation.
 
+The bulk-copy scan reads every word of the copied range, so it also sees the non-reference fields of
+value types. It marks only regions the copy's source lies in: a reference to a CLEAN region can
+exist only inside that region, so a word pointing into any other region is not a reference. Before
+this rule the scan could mark another thread's idle cached region, and that thread's next enter
+stopped the process (`ArenaBulkForeignWord`; see "Corrections to earlier statements"). A copy from a
+non-heap source (the interpreter's stack slots) still scans every region.
+
 A set byte means "fold", never "free". The barrier flavour is installed at startup when the switch is
 on and stays installed while no scope is open; its measured cost is under "Unused means free".
 
@@ -606,6 +613,15 @@ comparison was not run. Tables:
 [`bench3-merged.md`](../../../src/tests/GC/Arena/aspnet/results/bench3-merged.md). arm64 (Apple
 M-series, macOS, `ArenaBench` micro-benchmark):
 [`arm64-merged.md`](../../../src/tests/GC/Arena/aspnet/results/arm64-merged.md).
+
+The bench3 matrix was also run on arm64 (Apple M4, macOS, 15 and 16 December 2026): the same
+endpoints, stock `6d574553e55` against `20cf2422a2f` (the merged runtime plus a test fix), with the
+harness ported to macOS (no CPU pinning, no `perf`; limits derived from stock-base runs under the
+`limits` path). Scopes are ahead of stock in every closed-loop and heap-limit row (+4.4 % to
++194 %) and in every fixed-load p99 row; peak RSS rises by up to about 60 MB on the small shapes.
+One scoped run of 384 stopped on the bulk-copy bug described under "The escape barrier", since
+fixed. Tables:
+[`bench3-arm64.md`](../../../src/tests/GC/Arena/aspnet/results/bench3-arm64.md).
 
 The rest of this section is the earlier bench3 campaign against `c2a2b8e3693` (13 and 14 December
 2026), kept as history; the number map at the end refers to it.
@@ -1044,6 +1060,14 @@ all fixed.
 
 ## Corrections to earlier statements
 
+- **"Reading a non-reference word as a reference can only record a spurious escape (a fold instead
+  of a reset)"** (the bulk-copy scan's comment) was wrong. When the word points into another
+  thread's idle cached region, that thread's next enter fails the cached-region check and stops the
+  process. It happened once in the arm64 bench3 campaign (`svr-bgc-ingest-c256-on-merged-lim64-r1`:
+  a `Dictionary` entry's hash code and next index read as an address inside the failing region).
+  `ArenaBulkForeignWord` reproduces it on x64 and arm64 (24 of 24 rows fail before the fix, 67 of
+  67 rows of it, `ArenaStores` and `ArenaEscape` pass after it on x64). No object was freed early.
+
 - **The earlier headline is withdrawn.** The first published version of this work (fork branch
   `arena-scopes`) compared scopes on workstation GC with stock on server GC at its default gen0
   budget. That is not a like-for-like comparison, and its figures are not repeated here. Every figure
@@ -1123,6 +1147,11 @@ all fixed.
 - **Unexplained variation.** The number of scopes that collections catch open in one server test
   varies by a factor of 2.5 between runs of the same build (notes (g)); the rule does not depend on
   the count.
+- **Bulk copies from the interpreter** still scan every region, so a non-reference stack word could
+  still mark another thread's idle cached region and stop the process at that thread's next enter.
+  Heap-source copies no longer can. The interpreter is not used in any measured configuration.
+- **Peak memory** rises by tens of MB on the small shapes on both platforms (bench3 tables). The
+  cause is not measured; the region each thread keeps cached between scopes is the likely one.
 - **Platforms.** x64 Linux and arm64 Unix, with regions. arm64 is tested on macOS only (42 of 43
   Arena tests pass; `ArenaSiteBackoff` is x64 Linux only); Linux arm64 is built by the same code
   paths but untested. Windows is not implemented: scopes never open there. See
