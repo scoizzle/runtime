@@ -51,10 +51,12 @@ These were done by a second worker, independently of the one that ran the campai
 
 - **Cause:** the bulk-copy escape scan read a `Dictionary` entry's hash code and next index (the
   word `0x16fa9135e`) as a reference into another thread's idle cached region.
-- **Fix:** the scan now marks only regions the copy's source covers. `ArenaBulkForeignWord`
-  reproduces the failure before the fix and passes after it, on arm64 and x64.
-- **Fixed build on this row:** 30 runs with no fatal. Two further runs gave 99,002 req/s, the same
-  median as the unfixed build's two check runs.
+- **Fix:** the scan now marks only regions of the copying thread's own open scope, for every copy
+  source. A first version (`759d9ebc573` here, `ddce7ce3b83` on the branch) covered only heap
+  sources. `ArenaBulkForeignWord` reproduces the failure before the fix and passes after it.
+- **First version on this row:** 30 runs with no fatal. Two further runs gave 99,002 req/s, the same
+  median as the unfixed build's two check runs. The final version adds a check only for candidate
+  words that point into an unescaped region; it was not re-benchmarked.
 - **Effect on this table:** the row's scoped median is of the 2 remaining runs.
 
 ## Tables

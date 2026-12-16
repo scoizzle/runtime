@@ -112,11 +112,14 @@ app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
   One of those checks caught a bug in the arm64 campaign (1 of 144 runs with scopes): the escape scan after a
   bulk copy (`Array.Copy`, `Dictionary` growth) read a non-reference field, here a hash code and
   index, as a reference into another thread's idle region, and that thread's next scope stopped
-  the process. Bookkeeping only, no object freed early; it affects x64 too. Fixed: a copy now
-  marks only the regions its source lies in; a test fails before the fix and passes after it on
-  both platforms.
-- Memory: peak memory rises by tens of MB on the small shapes (see the tables). The likely cause is
-  the region each thread keeps cached between scopes; that is not yet measured.
+  the process. Bookkeeping only, no object freed early; it affects x64 too. Fixed: the scan now
+  marks only regions of the copying thread's own open scope, the only place a real reference to an
+  unescaped region can point, whatever the copy's source (heap array, stack local or interpreter).
+  A test covering heap and stack sources fails before the fix and passes after it.
+- Memory: peak memory rises by tens of MB on the small shapes (see the tables). The cause is not
+  yet measured. The region each thread keeps cached between scopes is probably not it: dropping
+  the cache in an earlier design saved no memory, and a cached region commits only what recent
+  scopes used.
 - About 0.3 microseconds of fixed cost per scope, so small shapes gain little.
 - The opt-in back-off declines scopes at small sites; off by default, unused here.
 - Platforms: x64 Linux and arm64 Unix, with regions. arm64 is tested on macOS only; Linux arm64

@@ -404,11 +404,15 @@ Every path that can make a scope object reachable from outside its region sets i
 - sync block entry creation.
 
 The bulk-copy scan reads every word of the copied range, so it also sees the non-reference fields of
-value types. It marks only regions the copy's source lies in: a reference to a CLEAN region can
-exist only inside that region, so a word pointing into any other region is not a reference. Before
-this rule the scan could mark another thread's idle cached region, and that thread's next enter
-stopped the process (`ArenaBulkForeignWord`; see "Corrections to earlier statements"). A copy from a
-non-heap source (the interpreter's stack slots) still scans every region.
+value types. It marks a region only if that region belongs to the copying thread's own open scope
+(the GC answers through `IGCHeap::ArenaRegionInOpenScope`). Any real reference a thread can copy
+into a CLEAN region points into its own scope: another thread's idle cached region holds no live
+objects, and another thread's scope objects are reachable only after a recording store has marked
+their region. The rule holds for every source: a heap array, a stack local (the JIT lowers a
+struct-local store to the bulk-copy helper) and the interpreter's stack slots. A heap source also
+keeps its cheaper pre-check: no CLEAN region under the source range, no scan. Before this rule the
+scan could mark another thread's idle cached region, and that thread's next enter stopped the
+process (`ArenaBulkForeignWord`; see "Corrections to earlier statements").
 
 A set byte means "fold", never "free". The barrier flavour is installed at startup when the switch is
 on and stays installed while no scope is open; its measured cost is under "Unused means free".
@@ -1065,8 +1069,13 @@ all fixed.
   thread's idle cached region, that thread's next enter fails the cached-region check and stops the
   process. It happened once in the arm64 bench3 campaign (`svr-bgc-ingest-c256-on-merged-lim64-r1`:
   a `Dictionary` entry's hash code and next index read as an address inside the failing region).
-  `ArenaBulkForeignWord` reproduces it on x64 and arm64 (24 of 24 rows fail before the fix, 67 of
-  67 rows of it, `ArenaStores` and `ArenaEscape` pass after it on x64). No object was freed early.
+  `ArenaBulkForeignWord` reproduces it on x64 and arm64. A first fix limited marking to the regions
+  a heap source covers; a review then found that a struct local copied into the heap (a stack
+  source) still reached the fatal, and a probe confirmed it on x64. The fix now limits marking to
+  the copying thread's open scope for every source. On x64 the test's three cases (struct array,
+  `Dictionary` growth, stack struct) fail in all 24 rows before it and pass after it, with
+  `ArenaStores`, `ArenaEscape`, `ArenaCloseCheck` and the focused arena set at 196 of 196 rows.
+  No object was freed early.
 
 - **The earlier headline is withdrawn.** The first published version of this work (fork branch
   `arena-scopes`) compared scopes on workstation GC with stock on server GC at its default gen0
@@ -1147,11 +1156,11 @@ all fixed.
 - **Unexplained variation.** The number of scopes that collections catch open in one server test
   varies by a factor of 2.5 between runs of the same build (notes (g)); the rule does not depend on
   the count.
-- **Bulk copies from the interpreter** still scan every region, so a non-reference stack word could
-  still mark another thread's idle cached region and stop the process at that thread's next enter.
-  Heap-source copies no longer can. The interpreter is not used in any measured configuration.
 - **Peak memory** rises by tens of MB on the small shapes on both platforms (bench3 tables). The
-  cause is not measured; the region each thread keeps cached between scopes is the likely one.
+  cause is not measured. The cached region is probably not it: dropping the cache saved no memory
+  (see "The cached region"), and a cached region commits only what recent scopes used. Candidates
+  are the free regions server GC keeps committed for scopes, less frequent GC trimming, and the
+  gen0 budget settling larger.
 - **Platforms.** x64 Linux and arm64 Unix, with regions. arm64 is tested on macOS only (42 of 43
   Arena tests pass; `ArenaSiteBackoff` is x64 Linux only); Linux arm64 is built by the same code
   paths but untested. Windows is not implemented: scopes never open there. See

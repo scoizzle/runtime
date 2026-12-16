@@ -87,8 +87,9 @@ notification with background GC on). Numbers and back-off measurements are in no
 
 - Fixed in this branch after the measurements: the bulk-copy escape scan read a non-reference word
   as a reference into another thread's idle cached region, which stopped the process at that
-  thread's next enter (1 of 144 arm64 runs with scopes). It now marks only regions the copy's source covers;
-  `ArenaBulkForeignWord` fails before and passes after on x64 and arm64.
+  thread's next enter (1 of 144 arm64 runs with scopes). It now marks only regions of the copying
+  thread's own open scope, for heap, stack and interpreter sources alike; `ArenaBulkForeignWord`
+  (heap and stack sources) fails before and passes after.
 
 - Rare Checked plan-phase assert (`size (xl) > 0`, under `find_next_marked`): 2 in 237 runs with
   scopes on, 0 in 81 off, 1 in 71 on unmodified upstream; all three dumps show one cleared
