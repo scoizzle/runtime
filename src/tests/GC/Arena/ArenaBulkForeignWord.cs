@@ -7,19 +7,26 @@
 // The escape scan of a bulk copy (ArenaNoteBulkCopyEscapes) reads every word
 // of the copied range as a possible reference, non-reference fields of value
 // types included. A word whose bits happen to fall inside an arena region is
-// not a reference, and a reference to a CLEAN region can only be inside that
-// region (any other store of it records the escape first). So the scan may
-// only mark a region the copy's source lies in. If it marks a region that
-// another thread holds as its idle cached region, that thread's next enter
-// stops the process with
+// not necessarily a reference, and a reference to a CLEAN region that the
+// copying thread can hold points into its own open scope (an idle cached
+// region holds no objects, and another thread's scope is reachable only after
+// a recording store marked its region). So the scan may only mark a region of
+// the copying thread's open scope, whatever the source (a heap array, a stack
+// local, or none). If it marks a region that another thread holds as its idle
+// cached region, that thread's next enter stops the process with
 //   ARENA FATAL: cached region ... at enter: its escape byte is not clean
 //
 // Thread A opens a scope, notes the address of one of its objects as a long
 // (no reference leaves the scope), and closes it: the scope resets and its
 // region becomes A's cached region. The main thread then copies, inside its
 // own scope, value types whose non-reference field holds that address
-// (Array.Copy of a struct array, and the entry copy of Dictionary<long, string>
-// growth, whose key is the address). Thread A then enters again.
+// (Array.Copy of a struct array, the entry copy of Dictionary<long, string>
+// growth, whose key is the address, and a store of a struct local with 16
+// object fields to a heap array element, which the JIT lowers to the bulk
+// write barrier helper with a stack source). Thread A then enters again. No
+// collection may run between A's exit and its next enter: a collection can
+// release the cached region, and the case would then prove nothing, so the
+// test fails instead of passing silently.
 //
 // Without DOTNET_GCArenaScopes=1 the test prints SKIP and passes.
 
@@ -40,8 +47,15 @@ internal struct Pair
     public long Word;
 }
 
+internal struct Big
+{
+    public object R0, R1, R2, R3, R4, R5, R6, R7, R8, R9, R10, R11, R12, R13, R14, R15;
+    public long Word;
+}
+
 internal static class Program
 {
+    private static readonly Big[] s_bigs = new Big[4];
     private const BindingFlags Flags = BindingFlags.NonPublic | BindingFlags.Static;
 
     private static readonly Func<bool> s_enter =
@@ -105,6 +119,27 @@ internal static class Program
         return map.Count;
     }
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Big MakeBig(long word)
+    {
+        Big big = default;
+        big.R0 = s_bigs;
+        big.R15 = s_bigs;
+        big.Word = word;
+        return big;
+    }
+
+    // The struct local is copied to the heap element by the bulk write
+    // barrier helper, with the stack as its source.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long CopyStackStruct(long word)
+    {
+        Big local = MakeBig(word);
+        Big[] heap = new Big[2];
+        heap[1] = local;
+        return heap[1].Word;
+    }
+
     private static void ThreadA(int rounds)
     {
         AllocateSome(0);
@@ -120,12 +155,18 @@ internal static class Program
             }
             s_address = NoteAddress(round);
             s_exit();
+            int collections = GC.CollectionCount(0);
             if (s_getCounter(RegionsResetAtClose) == before)
             {
                 Fail($"round {round}: thread A's scope did not reset, so it has no cached region");
             }
             s_cached.Release();
             s_copied.Wait();
+            if (GC.CollectionCount(0) != collections)
+            {
+                Fail($"round {round}: a collection ran between thread A's exit and its next enter, " +
+                     "so its cached region may have been released before the copy");
+            }
 
             // The cached region's check runs here.
             if (!s_enter())
@@ -150,8 +191,9 @@ internal static class Program
 
         CopyStructs(0);
         GrowDictionary(0);
-        Func<long, long>[] copies = { CopyStructs, GrowDictionary };
-        string[] names = { "struct array copy", "dictionary growth" };
+        CopyStackStruct(0);
+        Func<long, long>[] copies = { CopyStructs, GrowDictionary, CopyStackStruct };
+        string[] names = { "struct array copy", "dictionary growth", "stack struct copy" };
 
         var a = new Thread(() => ThreadA(copies.Length));
         a.Start();

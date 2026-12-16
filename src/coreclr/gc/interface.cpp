@@ -2954,4 +2954,15 @@ void GCHeap::ArenaNoteArmed()
 #endif //ARENA_SCOPES
 }
 
+bool GCHeap::ArenaRegionInOpenScope(gc_alloc_context* acontext, void* address)
+{
+#ifdef ARENA_SCOPES
+    return gc_heap::arena_region_in_open_scope_p (acontext, (uint8_t*)address);
+#else
+    (void)acontext;
+    (void)address;
+    return false;
+#endif //ARENA_SCOPES
+}
+
 } // namespace SVR/WKS

@@ -2967,6 +2967,8 @@ private:
     PER_HEAP_ISOLATED_METHOD void arena_count_escape (heap_segment* region);
     // The arena state of a context (see arena_state::alloc_heap), or null.
     PER_HEAP_ISOLATED_METHOD arena_state* arena_of (gc_alloc_context* acontext);
+    // Whether o lies in a region of the scope open on acontext (IGCHeap::ArenaRegionInOpenScope).
+    PER_HEAP_ISOLATED_METHOD bool arena_region_in_open_scope_p (gc_alloc_context* acontext, uint8_t* o);
     // The heap that owns the state's regions.
     PER_HEAP_ISOLATED_METHOD gc_heap* arena_heap (arena_state* arena);
     // Takes more_space_lock_soh of the state's heap and returns that heap.

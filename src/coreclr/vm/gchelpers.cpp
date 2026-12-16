@@ -1367,22 +1367,38 @@ void ArenaNoteSyncBlockEntry(Object* obj)
 // The escape scan of a bulk copy, out of line behind the armed branch in
 // InlinedSetCardsAfterBulkCopyHelper (gchelpers.inl).
 //
-// After a bulk copy of references, only a reference that points into a CLEAN
-// arena region can need a first escape recorded. A reference to a CLEAN region
-// cannot exist outside that same region: storing one anywhere else goes
-// through a recording store path, which sets the region's byte above CLEAN
-// first. So the escaped region can be recognised from where the copied values
-// came from: if no region covering the source range is CLEAN, the per-word
-// scan cannot find a first escape and is skipped with a handful of checks for
-// the whole copy. For the same reason a scan of a heap source marks only
-// regions the source range covers: a word that points into any other CLEAN
-// region cannot be a reference. It is a non-reference field of a value type
-// (a Dictionary entry's hash code and next index, a long), and that region
-// may be another thread's idle cached region, which must stay CLEAN until its
-// owner's next enter (gc_heap::arena_check_cached). A source that is not a
-// heap array (the interpreter copies stack slots) may hold a reference to a
-// CLEAN region without any store path having seen it, so it always scans,
-// every region.
+// The copied range is read word by word, and a word is not known to be a
+// reference: the range may hold the non-reference fields of value types (a
+// Dictionary entry's hash code and next index, a long). So the scan marks a
+// region only where a real reference could need a first escape recorded, and
+// that is a region of the copying thread's own open scope (the region list,
+// head to tail, of the arena state on the thread's allocation context):
+//   - a CLEAN region of no open scope is another thread's idle cached region
+//     (or a just-closed one), which holds no live objects, so no reference
+//     can point into it. It must stay CLEAN until its owner's next enter
+//     (gc_heap::arena_check_cached), so a non-reference word that happens to
+//     point into it must not mark it;
+//   - a CLEAN region of another thread's open scope cannot be reached by this
+//     thread: a reference to it leaves that thread only through a recording
+//     store, which sets the region's byte above CLEAN first. Any reference this
+//     thread holds to a CLEAN region therefore points into its own scope.
+// This holds for every source kind: a heap array, a stack local (the JIT
+// lowers a struct-local store to CORINFO_HELP_BULK_WRITEBARRIER) and no
+// source at all (the interpreter passes null). With no scope open on the
+// thread, nothing is marked.
+//
+// A heap source keeps the skip: a reference to a CLEAN region cannot exist
+// outside that region without a recording store having marked it, so if no
+// region covering the source range is CLEAN, no word copied from it can be a
+// reference to a CLEAN region, and the scan is skipped with a handful of
+// checks for the whole copy. That stays sound under the rule above, which
+// only narrows what may be marked. Heap sources also keep marking only the
+// regions the source covers, for the same reason. A stack or null source has
+// no such bound and always scans, limited by the open-scope rule alone.
+//
+// Per word: one load, the heap range check, the region and slot compares and,
+// only for a CLEAN candidate outside the slot's own region, the GC's walk of
+// the scope's region list (usually one region) before the byte write.
 void ArenaNoteBulkCopyEscapes(Object** start, const void* source, size_t len)
 {
     STATIC_CONTRACT_NOTHROW;
@@ -1392,7 +1408,8 @@ void ArenaNoteBulkCopyEscapes(Object** start, const void* source, size_t len)
     bool heapSource = (source != nullptr) &&
                       ((const uint8_t*)source >= g_lowest_address) &&
                       ((const uint8_t*)source < g_highest_address);
-    // The regions a word may mark: those the source covers, or every region.
+    // The regions a word may mark: those the source covers, or every region
+    // (both further limited to the thread's open scope).
     size_t first = 0;
     size_t last = SIZE_MAX;
     bool scan = !heapSource;
@@ -1413,10 +1430,8 @@ void ArenaNoteBulkCopyEscapes(Object** start, const void* source, size_t len)
     {
         return;
     }
-    // The range may hold the non-reference fields of value types; reading one
-    // as a reference can only record a spurious escape of a source region (a
-    // fold instead of a reset). The per-word work is one reference load, four
-    // region compares and, only for a CLEAN region, one byte write.
+    gc_alloc_context* acontext = &GetThreadEEAllocContext()->m_GCAllocContext;
+    IGCHeap* heap = GCHeapUtilities::GetGCHeap();
     for (size_t i = 0; i < len / sizeof(Object*); i++)
     {
         Object* ref = VolatileLoadWithoutBarrier(&start[i]);
@@ -1428,7 +1443,8 @@ void ArenaNoteBulkCopyEscapes(Object** start, const void* source, size_t len)
         size_t region = address >> g_region_shr;
         size_t slotRegion = ((size_t)&start[i] >> g_region_shr);
         if ((region != slotRegion) && (region >= first) && (region <= last) &&
-            (table[region] == GC_ARENA_ESC_CLEAN))
+            (table[region] == GC_ARENA_ESC_CLEAN) &&
+            heap->ArenaRegionInOpenScope(acontext, ref))
         {
             VolatileStore(&table[region], (uint8_t)GC_ARENA_ESC_STORE);
         }

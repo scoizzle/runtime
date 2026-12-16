@@ -6333,6 +6333,34 @@ arena_state* gc_heap::arena_of (gc_alloc_context* acontext)
 #endif //MULTIPLE_HEAPS
 }
 
+// Called by the EE's bulk-copy escape scan for a candidate word, on the
+// copying thread's own context in cooperative mode: only that thread changes
+// its state's region list outside a GC, and no GC runs during the call, so
+// the list is stable. A closed or spilled scope has no regions (head is null)
+// and its cached region is not part of the open scope, so neither matches.
+// The list usually holds one region.
+bool gc_heap::arena_region_in_open_scope_p (gc_alloc_context* acontext, uint8_t* o)
+{
+    arena_state* arena = arena_of (acontext);
+    if ((arena == nullptr) || (arena->state != arena_active))
+    {
+        return false;
+    }
+    if ((o < g_gc_lowest_address) || (o >= g_gc_highest_address))
+    {
+        return false;
+    }
+    heap_segment* region = region_of (o);
+    for (heap_segment* r = arena->head; r != nullptr; r = heap_segment_next (r))
+    {
+        if (r == region)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 gc_heap* gc_heap::arena_heap (arena_state* arena)
 {
 #ifdef MULTIPLE_HEAPS

@@ -12,7 +12,8 @@
 // to bump the minor version number. GCs and EEs with minor version number
 // mismatches can still interoperate correctly, with some care.
 // 10 -> 14: the arena scope methods at the end of IGCHeap, one bump per prototype stage (4); the EE calls them only on a GC that reports 14 or more.
-#define GC_INTERFACE_MINOR_VERSION 15
+// 15: ArenaPrepareArm, ArenaNoteArmed. 16: ArenaRegionInOpenScope.
+#define GC_INTERFACE_MINOR_VERSION 16
 
 // The major version of the IGCToCLR interface. Breaking changes to this interface
 // require bumps in the major version number.
@@ -1156,6 +1157,11 @@ public:
     // marks the GC's arena checks armed. Only called with the runtime in preemptive mode.
     virtual bool ArenaPrepareArm(uint8_t** table) PURE_VIRTUAL
     virtual void ArenaNoteArmed() PURE_VIRTUAL
+    // True if address lies in a region of the scope open on acontext (the regions of
+    // its arena state, head to tail); false when no scope is open there. Called by the
+    // EE's bulk-copy escape scan on the copying thread's own context, in cooperative
+    // mode, so the state cannot change under it. Walks the scope's region list.
+    virtual bool ArenaRegionInOpenScope(gc_alloc_context* acontext, void* address) PURE_VIRTUAL
 };
 
 // GetArenaCounter id -3 is retired (it was the unused bytes of a parked quantum;
