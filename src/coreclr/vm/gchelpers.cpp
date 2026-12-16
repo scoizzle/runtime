@@ -1374,22 +1374,32 @@ void ArenaNoteSyncBlockEntry(Object* obj)
 // first. So the escaped region can be recognised from where the copied values
 // came from: if no region covering the source range is CLEAN, the per-word
 // scan cannot find a first escape and is skipped with a handful of checks for
-// the whole copy. A source that is not a heap array (the interpreter copies
-// stack slots) may hold a reference to a CLEAN region without any store path
-// having seen it, so it always scans.
+// the whole copy. For the same reason a scan of a heap source marks only
+// regions the source range covers: a word that points into any other CLEAN
+// region cannot be a reference. It is a non-reference field of a value type
+// (a Dictionary entry's hash code and next index, a long), and that region
+// may be another thread's idle cached region, which must stay CLEAN until its
+// owner's next enter (gc_heap::arena_check_cached). A source that is not a
+// heap array (the interpreter copies stack slots) may hold a reference to a
+// CLEAN region without any store path having seen it, so it always scans,
+// every region.
 void ArenaNoteBulkCopyEscapes(Object** start, const void* source, size_t len)
 {
     STATIC_CONTRACT_NOTHROW;
     STATIC_CONTRACT_GC_NOTRIGGER;
 
     uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
-    bool scan = (source == nullptr) ||
-                ((const uint8_t*)source < g_lowest_address) ||
-                ((const uint8_t*)source >= g_highest_address);
-    if (!scan)
+    bool heapSource = (source != nullptr) &&
+                      ((const uint8_t*)source >= g_lowest_address) &&
+                      ((const uint8_t*)source < g_highest_address);
+    // The regions a word may mark: those the source covers, or every region.
+    size_t first = 0;
+    size_t last = SIZE_MAX;
+    bool scan = !heapSource;
+    if (heapSource)
     {
-        size_t first = (size_t)source >> g_region_shr;
-        size_t last = ((size_t)source + len - 1) >> g_region_shr;
+        first = (size_t)source >> g_region_shr;
+        last = ((size_t)source + len - 1) >> g_region_shr;
         for (size_t index = first; index <= last; index++)
         {
             if (table[index] == GC_ARENA_ESC_CLEAN)
@@ -1404,9 +1414,9 @@ void ArenaNoteBulkCopyEscapes(Object** start, const void* source, size_t len)
         return;
     }
     // The range may hold the non-reference fields of value types; reading one
-    // as a reference can only record a spurious escape (a fold instead of a
-    // reset). The per-word work is one reference load, two region compares and,
-    // only for a CLEAN region, one byte write.
+    // as a reference can only record a spurious escape of a source region (a
+    // fold instead of a reset). The per-word work is one reference load, four
+    // region compares and, only for a CLEAN region, one byte write.
     for (size_t i = 0; i < len / sizeof(Object*); i++)
     {
         Object* ref = VolatileLoadWithoutBarrier(&start[i]);
@@ -1417,7 +1427,8 @@ void ArenaNoteBulkCopyEscapes(Object** start, const void* source, size_t len)
         }
         size_t region = address >> g_region_shr;
         size_t slotRegion = ((size_t)&start[i] >> g_region_shr);
-        if ((region != slotRegion) && (table[region] == GC_ARENA_ESC_CLEAN))
+        if ((region != slotRegion) && (region >= first) && (region <= last) &&
+            (table[region] == GC_ARENA_ESC_CLEAN))
         {
             VolatileStore(&table[region], (uint8_t)GC_ARENA_ESC_STORE);
         }
