@@ -8206,17 +8206,29 @@ bool gc_heap::arena_try_allocate (arena_state* arena, alloc_context* acontext, s
 // object fold a region each, thousands per budget, until no free region was
 // left and no GC had come to give them back.
 //
-// Rule of folding: a fold may not leave a region in an older generation that
-// holds less than it keeps committed. A region folded sparse (allocated under
-// half of its committed bytes) is marked (heap_segment_flags_arena_sparse) and
-// sets arena_sparse_fold_p, so this heap's next GC compacts
-// (decide_on_compacting) and the region's few survivors move out of it. The
-// stock decision would sweep: under server GC folds spread over the heaps
-// leave each heap's condemned fragmentation under its limit, and every folded
-// region was promoted in place to gen1 and then gen2 with its committed
-// quantum, held until a gen2 GC (measured: sixteen thousand such regions, 594
-// MB committed holding under 9 MB). A dense folded region is left to the
-// stock decision: compacting it would cost pause where stock sweeps.
+// Rule of folding: a fold may not leave a region in gen2 that holds less than
+// it keeps committed. A region folded sparse (allocated under half of its
+// committed bytes) is marked (heap_segment_flags_arena_sparse) and sets
+// arena_sparse_fold_p, so this heap's next ephemeral GC compacts
+// (decide_on_compacting, arena_sparse_rule_compacts_p) and the region's few
+// survivors move out of it. The stock decision would sweep: under server GC
+// folds spread over the heaps leave each heap's condemned fragmentation under
+// its limit, and every folded region was promoted in place to gen1 and then
+// gen2 with its committed quantum, held until a gen2 GC (measured: sixteen
+// thousand such regions, 594 MB committed holding under 9 MB). A dense folded
+// region is left to the stock decision: compacting it would cost pause where
+// stock sweeps.
+//
+// A full GC is not compacted for a region marked in gen0: a sweep promotes it
+// in place to gen1 only, where it keeps its mark (and gets
+// heap_segment_flags_arena_sparse_gen1, arena_sparse_gen1_p), and the heap's
+// next GC that condemns gen1 compacts it out. Every GC folds the scopes open
+// at its start, so a server that keeps scopes open had a sparse fold before
+// every full GC, and the rule compacted all of them: 14 of 14 gen2 GCs in the
+// worldsim game server, 106 ms against 81 ms with 3 of 12 compacting with
+// scopes off. A full GC still compacts when a marked region is in gen1 (no
+// gen1 GC ran since the full GC that swept it there): its sweep would promote
+// it to gen2.
 size_t gc_heap::arena_fold (arena_state* arena, bool during_gc_p, arena_decommit_list* deferred)
 {
     generation* gen0 = generation_of (0);
@@ -8366,22 +8378,43 @@ void gc_heap::arena_decommit_deferred (arena_decommit_list* deferred)
     deferred->count = 0;
 }
 
+// The rule of folding's part of decide_on_compacting (see arena_fold): a GC
+// that would sweep a sparse folded region into gen2, or that condemns a
+// region marked in gen0 and is not a full GC, compacts this heap. A full GC
+// sweeps a region marked in gen0 into gen1 only, and arena_check_sparse_left
+// keeps its mark there.
+bool gc_heap::arena_sparse_rule_compacts_p (int condemned_gen_number)
+{
+    if (arena_sparse_gen1_p && (condemned_gen_number >= 1))
+    {
+        return true;
+    }
+    return (arena_sparse_fold_p && (condemned_gen_number < max_generation));
+}
+
 // After this heap's plan phase (its generations are final for this GC, the EE
-// is suspended): a region folded sparse that this GC left in gen1 or gen2 and
-// that is still sparse breaks the rule of folding (see arena_fold), unless it
-// is the last region a compaction filled with survivors. Counted (80, and the
-// most in one heap in one GC, 81); the mark is cleared once a region has left
-// gen0. A marked region still in gen0 (a GC without promotion) keeps its mark
-// and keeps arena_sparse_fold_p set for the next GC. Walks this heap's SOH
-// regions only after a GC that followed a sparse fold.
+// is suspended). A marked region (folded sparse, see arena_fold):
+//   - in gen0 keeps its mark and sets arena_sparse_fold_p;
+//   - in gen1 keeps its mark and sets arena_sparse_gen1_p if this GC swept
+//     (a full GC's sweep promoted it from gen0; a special sweep left it in
+//     gen1) or did not condemn gen1 (a gen0 GC, and the region was marked in
+//     gen1 before it);
+//   - otherwise has left gen0 or gen1 through a compaction (or is in gen2) and
+//     loses its mark. Still sparse, it breaks the rule of folding unless it is
+//     the last region a compaction filled with survivors: counted (80, and the
+//     most in one heap in one GC, 81).
+// Walks this heap's SOH regions only after a GC that found a flag set.
 void gc_heap::arena_check_sparse_left ()
 {
-    if (!arena_sparse_fold_p)
+    if (!arena_sparse_fold_p && !arena_sparse_gen1_p)
     {
         return;
     }
 
     arena_sparse_fold_p = false;
+    arena_sparse_gen1_p = false;
+    const bool swept_p = !settings.compaction;
+    const bool gen1_condemned_p = (settings.condemned_generation >= 1);
     int64_t left = 0;
     for (int gen_number = 0; gen_number <= max_generation; gen_number++)
     {
@@ -8390,14 +8423,25 @@ void gc_heap::arena_check_sparse_left ()
         {
             if ((region->flags & heap_segment_flags_arena_sparse) == 0)
             {
+                assert ((region->flags & heap_segment_flags_arena_sparse_gen1) == 0);
                 continue;
             }
             if (gen_number == 0)
             {
+                // A GC that swept gen0 without promotion (or a special sweep),
+                // or a compaction that demoted the region.
+                region->flags &= ~heap_segment_flags_arena_sparse_gen1;
                 arena_sparse_fold_p = true;
                 continue;
             }
-            region->flags &= ~heap_segment_flags_arena_sparse;
+            if ((gen_number == 1) &&
+                (swept_p || (!gen1_condemned_p && ((region->flags & heap_segment_flags_arena_sparse_gen1) != 0))))
+            {
+                region->flags |= heap_segment_flags_arena_sparse_gen1;
+                arena_sparse_gen1_p = true;
+                continue;
+            }
+            region->flags &= ~(heap_segment_flags_arena_sparse | heap_segment_flags_arena_sparse_gen1);
             if ((size_t)(heap_segment_allocated (region) - heap_segment_mem (region)) <
                 (size_t)(heap_segment_committed (region) - heap_segment_mem (region)) / 2)
             {

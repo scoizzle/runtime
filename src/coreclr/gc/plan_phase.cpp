@@ -8103,12 +8103,11 @@ BOOL gc_heap::decide_on_compacting (int condemned_gen_number,
     // that we actually are able to commit the memory to allocate generation
     // starts.
 #ifdef ARENA_SCOPES
-    // The rule of folding (see arena_fold): a region folded sparse since this
-    // heap's last GC is not swept in place. Only where the stock decision
-    // sweeps, so counter 79 counts the GCs this rule changed. No
-    // gc_heap_compact_reason of its own: that enum's size is part of the DAC
-    // contract (MAX_COMPACT_REASONS_COUNT).
-    if (!should_compact && arena_sparse_fold_p)
+    // The rule of folding (see arena_fold): a sparse folded region is not
+    // swept into gen2. Only where the stock decision sweeps, so counter 79
+    // counts the GCs this rule changed. No gc_heap_compact_reason of its own:
+    // that enum's size is part of the DAC contract (MAX_COMPACT_REASONS_COUNT).
+    if (!should_compact && arena_sparse_rule_compacts_p (condemned_gen_number))
     {
         should_compact = TRUE;
         arena_count (arena_cnt_sparse_fold_compactions, 1);

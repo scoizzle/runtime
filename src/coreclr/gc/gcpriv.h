@@ -2900,8 +2900,12 @@ private:
     // arena_decommit_list): after the caller has released more_space_lock_soh.
     PER_HEAP_METHOD void arena_decommit_deferred (arena_decommit_list* deferred);
     // After this heap's plan phase: counts sparse folded regions left in an
-    // older generation and clears arena_sparse_fold_p (see arena_fold).
+    // older generation and recomputes arena_sparse_fold_p and
+    // arena_sparse_gen1_p (see arena_fold).
     PER_HEAP_METHOD void arena_check_sparse_left ();
+    // The rule of folding's part of decide_on_compacting: whether a GC that
+    // condemns condemned_gen_number must compact this heap (see arena_fold).
+    PER_HEAP_METHOD bool arena_sparse_rule_compacts_p (int condemned_gen_number);
     PER_HEAP_ISOLATED_METHOD arena_state* arena_begin_divert (alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_end_divert (alloc_context* acontext, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_retire_gen0_quantum (arena_state* arena, alloc_context* acontext);
@@ -3115,10 +3119,15 @@ private:
     // Open (active or spilled) scopes. See arena_state for the locking rules.
     PER_HEAP_ISOLATED_FIELD_MAINTAINED arena_state* arena_open_list;
     PER_HEAP_ISOLATED_FIELD_MAINTAINED int64_t arena_counters[arena_cnt_count];
-    // This heap folded a sparse region (heap_segment_flags_arena_sparse) since
-    // its last GC: decide_on_compacting compacts (the rule of folding, see
-    // arena_fold). Set under the heap's more_space_lock_soh or during a GC.
+    // This heap has a sparse folded region (heap_segment_flags_arena_sparse)
+    // in gen0: its next ephemeral GC compacts (the rule of folding, see
+    // arena_fold). Set by a fold under the heap's more_space_lock_soh or
+    // during a GC, and by arena_check_sparse_left.
     PER_HEAP_FIELD_MAINTAINED bool arena_sparse_fold_p;
+    // This heap has a sparse folded region in gen1 (a full GC swept it there,
+    // heap_segment_flags_arena_sparse_gen1): its next GC that condemns gen1
+    // compacts. Set and cleared by arena_check_sparse_left only.
+    PER_HEAP_FIELD_MAINTAINED bool arena_sparse_gen1_p;
 #ifdef MULTIPLE_HEAPS
     // Server GC: basic regions arena scopes took from this heap since the last
     // GC (arena_get_new_region, under the heap's more_space_lock_soh), and the
@@ -6919,10 +6928,16 @@ struct loh_padding_obj
 // The region belongs to an open arena scope: it is on no generation's region
 // list and is encoded as gen2/plan gen2 in the region table (see ARENA_SCOPES).
 #define heap_segment_flags_arena         4096
-// The region was folded sparse (see arena_fold): the GC after the fold must
-// compact it. Cleared by arena_check_sparse_left once the region has left
-// gen0; init_heap_segment clears it when a freed region is reused.
+// The region was folded sparse (see arena_fold): a GC that condemns it may not
+// sweep it into gen2. Cleared by arena_check_sparse_left once a compaction has
+// moved the region out of gen0 or gen1; init_heap_segment clears it (and the
+// next flag) when a freed region is reused.
 #define heap_segment_flags_arena_sparse  8192
+// With heap_segment_flags_arena_sparse: the region is in gen1, where a full
+// GC's sweep promoted it in place (the rule of folding does not compact full
+// GCs for gen0, see arena_fold). Its heap's next GC that condemns gen1
+// compacts.
+#define heap_segment_flags_arena_sparse_gen1  16384
 
 struct generation_region_info
 {

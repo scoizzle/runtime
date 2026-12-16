@@ -1483,6 +1483,7 @@ bool gc_heap::special_sweep_p = false;
 
 #ifdef ARENA_SCOPES
 bool gc_heap::arena_sparse_fold_p = false;
+bool gc_heap::arena_sparse_gen1_p = false;
 #endif //ARENA_SCOPES
 
 int gc_heap::loh_pinned_queue_decay = LOH_PIN_DECAY;
@@ -3460,6 +3461,7 @@ gc_heap::init_gc_heap (int h_number)
 
 #ifdef ARENA_SCOPES
     arena_sparse_fold_p = false;
+    arena_sparse_gen1_p = false;
 #ifdef MULTIPLE_HEAPS
     arena_regions_taken = 0;
     arena_region_demand = 0;
