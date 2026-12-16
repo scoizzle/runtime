@@ -57,6 +57,11 @@ These were done by a second worker, independently of the one that ran the campai
 - **First version on this row:** 30 runs with no fatal. Two further runs gave 99,002 req/s, the same
   median as the unfixed build's two check runs. The final version adds a check only for candidate
   words that point into an unescaped region; it was not re-benchmarked.
+- **Final version on arm64:** built at `3ffa2fd6545` (the same patch as `c2ec6de3908` on the
+  branch). `ArenaBulkForeignWord` hits the fatal on the first version's build and passes on this one.
+  `ArenaBulkForeignWord`, `ArenaStores`, `ArenaEscape` and `ArenaCloseCheck` pass, and
+  `ArenaBulkForeignWord` passed 20 of 20 repeat runs, 10 under server GC and 10 under workstation GC.
+  A second worker re-ran these independently with the same results.
 - **Effect on this table:** the row's scoped median is of the 2 remaining runs.
 
 ## Tables
