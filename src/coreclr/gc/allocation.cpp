@@ -5602,6 +5602,17 @@ uint8_t* gc_heap::allocate_in_condemned_generations (generation* gen,
 retry:
     {
         heap_segment* seg = get_next_alloc_seg (gen);
+#ifdef ARENA_SCOPES
+        // The rule of folding (arena_plan_leave_sparse_dest). The flags are
+        // false unless a sparse fold marked a region on this heap.
+        if ((arena_sparse_fold_p || arena_sparse_gen1_p) &&
+            ((seg->flags & heap_segment_flags_arena_sparse) != 0) &&
+            (generation_allocation_pointer (gen) == heap_segment_mem (seg)) &&
+            arena_plan_leave_sparse_dest (gen, seg, old_loc))
+        {
+            goto retry;
+        }
+#endif //ARENA_SCOPES
         if (! (size_fit_p (size REQD_ALIGN_AND_OFFSET_ARG, generation_allocation_pointer (gen),
                            generation_allocation_limit (gen), old_loc,
                            ((generation_allocation_limit (gen) != heap_segment_plan_allocated (seg))?USE_PADDING_TAIL:0)|pad_in_front)))
@@ -8390,6 +8401,100 @@ bool gc_heap::arena_sparse_rule_compacts_p (int condemned_gen_number)
         return true;
     }
     return (arena_sparse_fold_p && (condemned_gen_number < max_generation));
+}
+
+// The rule of folding's part of the plan phase (see arena_fold): a compaction
+// does not use a sparse folded region as a destination, so the region empties
+// and is freed instead of holding other survivors in gen1 or gen2 (a deferred
+// compaction runs once the scope's data has died, and the first region of a
+// generation was the destination of all its survivors). Called by
+// allocate_in_condemned_generations when gen's allocation region is the
+// marked region and nothing is planned in it yet; old_loc is the plug being
+// planned. A compaction slides survivors toward the front of the walk, so a
+// destination must not be ahead of the region being planned:
+//   - the planned plug is past the region (old_loc outside it): the region's
+//     own survivors are all planned, elsewhere. Without pinned survivors it
+//     is planned empty, like process_remaining_regions's empty regions, and
+//     the allocation region moves to the next region.
+//   - the plug is in the region: an empty free region is linked in front of
+//     it and becomes the allocation region; nothing of it is ahead of any
+//     plug. When that one fills, the region is reached again.
+// A region with pinned survivors stays the destination (stock): its pins stay
+// in place and the pinned plug queue walks it. So does one where no free
+// region is left.
+bool gc_heap::arena_plan_leave_sparse_dest (generation* gen, heap_segment* region, uint8_t* old_loc)
+{
+    assert ((region->flags & heap_segment_flags_arena_sparse) != 0);
+    assert (!heap_segment_swept_in_plan (region));
+    assert (generation_allocation_pointer (gen) == heap_segment_mem (region));
+    const int gen_num = heap_segment_gen_num (region);
+    assert (gen_num < max_generation);
+
+    if (in_range_for_segment (old_loc, region))
+    {
+        // Pins the plan phase has reached so far; its pinned_survived is
+        // only set once the region has been planned.
+        if (!pinned_plug_que_empty_p () && in_range_for_segment (pinned_plug (oldest_pin ()), region))
+        {
+            return false;
+        }
+
+        heap_segment* fresh = get_free_region (gen_num);
+        if (fresh == nullptr)
+        {
+            return false;
+        }
+
+        generation* owner = generation_of (gen_num);
+        assert (generation_tail_ro_region (owner) == nullptr);
+        heap_segment* prev = nullptr;
+        for (heap_segment* r = generation_start_segment (owner); r != region; r = heap_segment_next (r))
+        {
+            assert (r != nullptr);
+            prev = r;
+        }
+        if (prev != nullptr)
+        {
+            heap_segment_next (prev) = fresh;
+        }
+        else
+        {
+            generation_start_segment (owner) = fresh;
+        }
+        heap_segment_next (fresh) = region;
+        // Read by process_remaining_regions if it is the last destination.
+        heap_segment_pinned_survived (fresh) = 0;
+        regions_per_gen[gen_num]++;
+        arena_count (arena_cnt_sparse_dest_fresh, 1);
+        dprintf (REGIONS_LOG, ("h%d arena: fresh dest %p in front of sparse %p (gen%d)",
+            heap_number, heap_segment_mem (fresh), heap_segment_mem (region), gen_num));
+        init_alloc_info (gen, fresh);
+        set_allocator_next_pin (gen);
+        return true;
+    }
+
+    if (heap_segment_pinned_survived (region) != 0)
+    {
+        return false;
+    }
+
+    heap_segment_plan_allocated (region) = heap_segment_mem (region);
+    set_region_plan_gen_num (region, 0);
+    arena_plan_skipped_regions++;
+    arena_count (arena_cnt_sparse_dest_skips, 1);
+
+    heap_segment* next_region = heap_segment_next (region);
+    if (next_region == nullptr)
+    {
+        // The planned plug is past the region: there is a younger generation.
+        assert (gen_num > 0);
+        next_region = generation_start_segment (generation_of (gen_num - 1));
+    }
+    dprintf (REGIONS_LOG, ("h%d arena: sparse %p planned empty, dest -> %p",
+        heap_number, heap_segment_mem (region), heap_segment_mem (next_region)));
+    init_alloc_info (gen, next_region);
+    set_allocator_next_pin (gen);
+    return true;
 }
 
 // After this heap's plan phase (its generations are final for this GC, the EE

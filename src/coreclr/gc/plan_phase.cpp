@@ -2833,6 +2833,10 @@ void gc_heap::process_remaining_regions (int current_plan_gen_num, generation* c
         (dd_survived_size (dynamic_data_of (2)) ? ((double)dd_pinned_survived_size (dynamic_data_of (0)) * 100.0 / (double)dd_survived_size (dynamic_data_of (0))) : 0)));
 
     int to_be_empty_regions = 0;
+#ifdef ARENA_SCOPES
+    // Planned empty in gen0 like the regions counted below.
+    to_be_empty_regions += arena_plan_skipped_regions;
+#endif //ARENA_SCOPES
 
     // If decide_promote_gen1_pins_p is true, We need to see if we should promote what's left in gen1 pins. We either promote
     // or demote all that's left. As a future performance improvement, we could sort these regions by the amount of
@@ -3609,6 +3613,10 @@ void gc_heap::plan_phase (int condemned_gen_number)
             }
         }
     }
+
+#ifdef ARENA_SCOPES
+    arena_plan_skipped_regions = 0;
+#endif //ARENA_SCOPES
 
     //reset all of the segment's plan_allocated
     {

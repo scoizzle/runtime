@@ -1929,7 +1929,13 @@ enum arena_counter_id
     arena_cnt_bgc_inert_enters = 85,
     arena_cnt_bgc_barrier_switches = 86,
     arena_cnt_bgc_folded_scopes = 87,
-    arena_cnt_count = 88
+    // The rule of folding in the plan phase (arena_plan_leave_sparse_dest):
+    // sparse folded regions a compaction did not use as a destination, and
+    // empty regions it took as a destination in front of a sparse folded
+    // region whose own survivors were being planned.
+    arena_cnt_sparse_dest_skips = 88,
+    arena_cnt_sparse_dest_fresh = 89,
+    arena_cnt_count = 90
 };
 
 // Outcome of gc_heap::arena_exit.
@@ -2906,6 +2912,10 @@ private:
     // The rule of folding's part of decide_on_compacting: whether a GC that
     // condemns condemned_gen_number must compact this heap (see arena_fold).
     PER_HEAP_METHOD bool arena_sparse_rule_compacts_p (int condemned_gen_number);
+    // The plan phase's part of the rule of folding: moves gen's allocation
+    // region off a sparse folded region it has not allocated in yet (see
+    // arena_fold). Returns false where the region stays the destination.
+    PER_HEAP_METHOD bool arena_plan_leave_sparse_dest (generation* gen, heap_segment* region, uint8_t* old_loc);
     PER_HEAP_ISOLATED_METHOD arena_state* arena_begin_divert (alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_end_divert (alloc_context* acontext, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_retire_gen0_quantum (arena_state* arena, alloc_context* acontext);
@@ -3128,6 +3138,11 @@ private:
     // heap_segment_flags_arena_sparse_gen1): its next GC that condemns gen1
     // compacts. Set and cleared by arena_check_sparse_left only.
     PER_HEAP_FIELD_MAINTAINED bool arena_sparse_gen1_p;
+    // Sparse folded regions this GC's plan phase planned empty without using
+    // them as a destination (arena_plan_leave_sparse_dest): with the stock
+    // empty regions, process_remaining_regions may give them to a generation
+    // that has none.
+    PER_HEAP_FIELD_SINGLE_GC int arena_plan_skipped_regions;
 #ifdef MULTIPLE_HEAPS
     // Server GC: basic regions arena scopes took from this heap since the last
     // GC (arena_get_new_region, under the heap's more_space_lock_soh), and the

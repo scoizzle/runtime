@@ -1484,6 +1484,7 @@ bool gc_heap::special_sweep_p = false;
 #ifdef ARENA_SCOPES
 bool gc_heap::arena_sparse_fold_p = false;
 bool gc_heap::arena_sparse_gen1_p = false;
+int gc_heap::arena_plan_skipped_regions = 0;
 #endif //ARENA_SCOPES
 
 int gc_heap::loh_pinned_queue_decay = LOH_PIN_DECAY;
