@@ -8450,54 +8450,6 @@ void gc_heap::arena_check_sparse_left ()
         }
     }
 
-    // A full GC's sweep promoted the marked regions to gen1 in their gen0
-    // order, at the front of gen1 (folds thread at gen0's front). The next GC
-    // that condemns gen1 compacts them, but by then the scopes' data is
-    // mostly dead, and a compaction fills the regions of a generation in list
-    // order: the first marked region would be the destination of every gen1
-    // survivor and stay in gen2 sparse. So the marked regions move to the end
-    // of gen1, behind the regions with ordinary survivors, and empty out
-    // into those. Only after a blocking full GC: no background GC runs, and
-    // nothing else holds a position in gen1's list.
-    if (arena_sparse_gen1_p && swept_p && (settings.condemned_generation == max_generation))
-    {
-        generation* gen1 = generation_of (1);
-        assert (generation_tail_ro_region (gen1) == nullptr);
-        heap_segment* kept_head = nullptr;
-        heap_segment* kept_tail = nullptr;
-        heap_segment* marked_head = nullptr;
-        heap_segment* marked_tail = nullptr;
-        for (heap_segment* region = generation_start_segment (gen1); region != nullptr; )
-        {
-            heap_segment* next_region = heap_segment_next (region);
-            heap_segment_next (region) = nullptr;
-            if ((region->flags & heap_segment_flags_arena_sparse_gen1) != 0)
-            {
-                if (marked_tail != nullptr) { heap_segment_next (marked_tail) = region; } else { marked_head = region; }
-                marked_tail = region;
-            }
-            else
-            {
-                if (kept_tail != nullptr) { heap_segment_next (kept_tail) = region; } else { kept_head = region; }
-                kept_tail = region;
-            }
-            region = next_region;
-        }
-        assert (marked_head != nullptr);
-        if (kept_head != nullptr)
-        {
-            heap_segment_next (kept_tail) = marked_head;
-            generation_start_segment (gen1) = kept_head;
-        }
-        else
-        {
-            generation_start_segment (gen1) = marked_head;
-        }
-        generation_tail_region (gen1) = marked_tail;
-        // As a sweep leaves it (the next plan phase sets it again).
-        generation_allocation_segment (gen1) = generation_start_segment (gen1);
-    }
-
     if (left != 0)
     {
         arena_count (arena_cnt_sparse_left_older, left);
