@@ -87,7 +87,7 @@ notification with background GC on). Numbers and back-off measurements are in no
 
 - Fixed in this branch after the measurements: the bulk-copy escape scan read a non-reference word
   as a reference into another thread's idle cached region, which stopped the process at that
-  thread's next enter (1 arm64 run in 384). It now marks only regions the copy's source covers;
+  thread's next enter (1 of 144 arm64 runs with scopes). It now marks only regions the copy's source covers;
   `ArenaBulkForeignWord` fails before and passes after on x64 and arm64.
 
 - Rare Checked plan-phase assert (`size (xl) > 0`, under `find_next_marked`): 2 in 237 runs with

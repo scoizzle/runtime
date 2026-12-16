@@ -109,7 +109,7 @@ app.MapGet("/orders/{id}", async (int id, OrderStore store, HttpContext ctx) =>
 ### Risks
 
 - Safety: an escape record and a stack scan before any reset, with fatal checks in every build.
-  One of those checks caught a bug in the arm64 campaign (1 of 384 runs): the escape scan after a
+  One of those checks caught a bug in the arm64 campaign (1 of 144 runs with scopes): the escape scan after a
   bulk copy (`Array.Copy`, `Dictionary` growth) read a non-reference field, here a hash code and
   index, as a reference into another thread's idle region, and that thread's next scope stopped
   the process. Bookkeeping only, no object freed early; it affects x64 too. Fixed: a copy now
@@ -148,7 +148,9 @@ runs. Stock `6d574553e55` out of the box; scopes `3d91900425e` in two independen
 of the same configuration, A and B (see above). The hand-tuned gen0 side comparison was not run on
 this build and is not shown. Full tables:
 [bench3-merged.md](https://github.com/scoizzle/runtime/blob/arena-scopes-merged/src/tests/GC/Arena/aspnet/results/bench3-merged.md);
-arm64:
+arm64 ASP.NET:
+[bench3-arm64.md](https://github.com/scoizzle/runtime/blob/arena-scopes-merged/src/tests/GC/Arena/aspnet/results/bench3-arm64.md);
+arm64 micro-benchmark:
 [arm64-merged.md](https://github.com/scoizzle/runtime/blob/arena-scopes-merged/src/tests/GC/Arena/aspnet/results/arm64-merged.md).
 
 **Closed loop, workstation GC**

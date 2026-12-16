@@ -619,7 +619,7 @@ endpoints, stock `6d574553e55` against `20cf2422a2f` (the merged runtime plus a 
 harness ported to macOS (no CPU pinning, no `perf`; limits derived from stock-base runs under the
 `limits` path). Scopes are ahead of stock in every closed-loop and heap-limit row (+4.4 % to
 +194 %) and in every fixed-load p99 row; peak RSS rises by up to about 60 MB on the small shapes.
-One scoped run of 384 stopped on the bulk-copy bug described under "The escape barrier", since
+One of 144 scoped runs stopped on the bulk-copy bug described under "The escape barrier", since
 fixed. Tables:
 [`bench3-arm64.md`](../../../src/tests/GC/Arena/aspnet/results/bench3-arm64.md).
 
