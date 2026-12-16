@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): the free regions server GC keeps committed for scopes
+       decay after a burst of folds. The test runs its own server GC child processes (DATAS on and
+       off, scopes on and off), so the parent sets none of the GC or arena switches. -->
+  <PropertyGroup>
+    <!-- Needed for the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+    <!-- Timed, multi-threaded load test that compares memory across child processes -->
+    <GCStressIncompatible>true</GCStressIncompatible>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaRegionDemand.cs" />
+  </ItemGroup>
+</Project>

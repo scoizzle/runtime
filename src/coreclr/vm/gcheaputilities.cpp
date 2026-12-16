@@ -90,6 +90,15 @@ PTR_VOID GCHeapUtilities::GetGCModuleBase()
     return g_gc_module_base;
 }
 
+bool GCHeapUtilities::IsArenaScopeSupported()
+{
+    LIMITED_METHOD_CONTRACT;
+
+    return (g_gc_version_info.MajorVersion > GC_INTERFACE_MAJOR_VERSION) ||
+        ((g_gc_version_info.MajorVersion == GC_INTERFACE_MAJOR_VERSION) &&
+         (g_gc_version_info.MinorVersion >= GC_INTERFACE_MINOR_VERSION));
+}
+
 namespace
 {
 // This block of code contains all of the state necessary to handle incoming

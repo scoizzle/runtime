@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): a scope that resets charges nothing to the gen0 budget.
+       The arena switches are process-wide runtime configuration, so the test sets them here. -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options (case selection) for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaResetCharge.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaScopes" Value="1" />
+    <!-- A fixed 16 MB gen0 budget: the test counts the collections of a control with no scope and of the same bytes in resetting scopes. -->
+    <CLRTestEnvironmentVariable Include="DOTNET_GCgen0size" Value="0x1000000" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCGen0MaxBudget" Value="0x1000000" />
+  </ItemGroup>
+</Project>

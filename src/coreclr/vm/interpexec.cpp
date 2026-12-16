@@ -4928,7 +4928,11 @@ do                                                                      \
                             pContinuationData += pCopyEntry->countBytes;
                             pCopyEntry++;
                         }
-                        InlinedSetCardsAfterBulkCopyHelper((Object**)pContinuationDataStart, bytesTotal);
+                        // The copied slots are interpreter stack frames, which
+                        // are not a heap array: they can hold a reference into
+                        // a CLEAN arena region without a recorded store, so the
+                        // source is not used to skip the scan (nullptr scans).
+                        InlinedSetCardsAfterBulkCopyHelper((Object**)pContinuationDataStart, nullptr, bytesTotal);
                     }
 
                     int32_t returnValueSize = pAsyncSuspendData->asyncMethodReturnTypePrimitiveSize;

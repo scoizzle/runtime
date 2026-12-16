@@ -1181,6 +1181,10 @@ private:
     // m_InternalThread is always valid -- unless the thread has finalized and been
     // resurrected.  (The thread stopped running before it was finalized).
     Thread       *m_InternalThread;
+    // Arena scopes: only used by managed code, see comment there.
+    UINT64        m_ArenaScope;
+    UINT64        m_ArenaScopeNext;
+    void*         m_ArenaScopeActivation;
     INT32         m_Priority;
 
     // We need to cache the thread id in managed code for perf reasons.
@@ -1193,6 +1197,7 @@ private:
     bool          m_IsDead;
 
     bool          m_IsThreadPool;
+    bool          m_ArenaScopeActive;
 
 #ifndef FEATURE_MULTITHREADING
     bool          m_IsBackground;

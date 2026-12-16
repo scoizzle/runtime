@@ -42,6 +42,14 @@ namespace System.Threading
 #endif
 
         private IntPtr _DONT_USE_InternalThread;
+        // Arena scopes (System.Runtime.ArenaScope): the token of the scope this thread has open, 0 if none.
+        internal ulong _arenaScope;
+        // Arena scopes: the token this thread's next scope gets, from the thread's block of tokens; a
+        // multiple of the block size (0 at first) when it needs a new block (ArenaScope.Open).
+        internal ulong _arenaScopeNext;
+        // Arena scopes: the runtime-async activation (RuntimeAsyncStackState*) current when the open scope
+        // was entered, 0 outside any. Only that activation's suspension spills the scope.
+        internal nint _arenaScopeActivation;
         private int _priority;
         private int _managedThreadId; // Debugger depends on the exact name of this field.
 
@@ -56,6 +64,8 @@ namespace System.Threading
         // This is only read in managed code.
         private bool _isDead;
         private bool _isThreadPool;
+        // Arena scopes: the open scope still allocates in its own regions (not spilled).
+        internal bool _arenaScopeActive;
 
         private Thread() { }
 

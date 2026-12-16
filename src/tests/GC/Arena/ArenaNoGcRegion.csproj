@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): nothing an arena does starts a collection inside a no-GC region or ends it early; an empty scope is never folded (workstation GC; the table also runs it under server GC).
+       The arena switches are process-wide runtime configuration, so the test sets them here. -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaNoGcRegion.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaScopes" Value="1" />
+  </ItemGroup>
+</Project>

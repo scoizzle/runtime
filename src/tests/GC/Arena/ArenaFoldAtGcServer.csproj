@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): every open scope folds at the start of every collection, and nothing of it is reset afterwards (server GC).
+       The arena switches are process-wide runtime configuration, so the test sets them here. -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options (case selection) for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaFoldAtGc.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaScopes" Value="1" />
+  </ItemGroup>
+</Project>

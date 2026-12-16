@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): ArenaBgc.cs tests 1 to 5 under server GC with background GC on (4 heaps). -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: tests, hooks and heap size are command-line options -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+    <CLRTestExecutionArguments>--tests 1,2,3,4,5</CLRTestExecutionArguments>
+    <!-- Timed, multi-threaded background GC test with a large gen2 heap -->
+    <GCStressIncompatible>true</GCStressIncompatible>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaBgc.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCHeapCount" Value="4" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaScopes" Value="1" />
+  </ItemGroup>
+</Project>

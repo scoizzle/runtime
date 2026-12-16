@@ -11,7 +11,9 @@
 // The minor version of the IGCHeap interface. Non-breaking changes are required
 // to bump the minor version number. GCs and EEs with minor version number
 // mismatches can still interoperate correctly, with some care.
-#define GC_INTERFACE_MINOR_VERSION 10
+// 10 -> 14: the arena scope methods at the end of IGCHeap, one bump per prototype stage (4); the EE calls them only on a GC that reports 14 or more.
+// 15: ArenaPrepareArm, ArenaNoteArmed. 16: ArenaRegionInOpenScope.
+#define GC_INTERFACE_MINOR_VERSION 16
 
 // The major version of the IGCToCLR interface. Breaking changes to this interface
 // require bumps in the major version number.
@@ -113,7 +115,44 @@ struct WriteBarrierParameters
 
     // whether to use the more precise but slower write barrier
     bool region_use_bitwise_write_barrier;
+
+    // Arena scope prototype (GCArenaScopes). Used for WriteBarrierOp::Initialize only.
+    // The escape table: one byte per basic region, indexed by (address >> region_shr)
+    // (already skewed, like region_to_generation_table), holding a GC_ARENA_ESC_* value.
+    // Null unless the GC wants arena escapes recorded; the EE then installs a write
+    // barrier that records them and the C++ store paths record them too.
+    uint8_t* arena_escape_table;
+
+    // Set by the EE (out): every JIT and runtime store path of an object reference
+    // records arena escapes. False when one of them cannot (no scope then ever
+    // opens); arena_escape_uncovered names the first such path.
+    bool arena_escape_barrier_installed;
+    const char* arena_escape_uncovered;
+
+    // Arena scope prototype (GCArenaPoisonReset). Used for WriteBarrierOp::Initialize only.
+    // Null unless poison mode is on. Otherwise the EE calls it from its SIGSEGV handler with
+    // the fault address: it returns true after printing ARENA USE AFTER RESET when the
+    // address is in memory of a reset scope that is still quarantined (the EE then aborts).
+    bool (*arena_poison_fault)(void* address);
+
+    // Arena scope prototype (zero-cost gating). Used for WriteBarrierOp::Initialize only.
+    // GCArenaScopes is on: the EE checks that the platform has the escape-recording write
+    // barrier and reports it in arena_escape_barrier_installed (meaning "can arm"); the
+    // arena barrier and the escape table are installed at the first successful enter
+    // (IGCHeap::ArenaPrepareArm / ArenaNoteArmed). No arena barrier is installed and no
+    // escape table exists before that.
+    bool arena_scopes_enabled;
 };
+
+// Values of the arena escape table (see WriteBarrierParameters::arena_escape_table).
+// 0: not an arena region. 1: a region of an open (or idle cached) arena scope with
+// no escape recorded. Any larger value: an arena region that has escaped; the value
+// says which path recorded the first escape.
+#define GC_ARENA_ESC_NONE       0
+#define GC_ARENA_ESC_CLEAN      1
+#define GC_ARENA_ESC_STORE      3
+#define GC_ARENA_ESC_HANDLE     5
+#define GC_ARENA_ESC_SYNCBLOCK  9
 
 struct FinalizerWorkItem
 {
@@ -1076,7 +1115,112 @@ public:
     virtual void NullBridgeObjectsWeakRefs(size_t length, void* unreachableObjectHandles) PURE_VIRTUAL;
 
     virtual uintptr_t* GetPendingBridgeHandles(size_t* count) PURE_VIRTUAL;
+
+    // Arena scope prototype. These are appended at the end of the interface so
+    // that existing vtable slots do not move.
+    virtual bool EnterArenaScope(gc_alloc_context* acontext) PURE_VIRTUAL
+    virtual void ExitArenaScope(gc_alloc_context* acontext) PURE_VIRTUAL
+    virtual int64_t GetArenaCounter(gc_alloc_context* acontext, int id) PURE_VIRTUAL
+
+    // Reset at close. The EE checks the closing
+    // thread's own roots before the close and passes the outcome to
+    // ExitArenaScopeChecked. Both are called on the owning thread in
+    // cooperative mode, with no GC-safe point in between.
+    //
+    // GetArenaScopeRanges writes the address ranges [ranges[2i], ranges[2i+1])
+    // that hold every object of the context's open scope and returns their
+    // number. It returns 0 when this close cannot reset the scope (no scope
+    // open, the scope spilled or holds no region), so no check
+    // is needed, and a number larger than maxRanges when they do not fit (the
+    // caller then folds).
+    virtual size_t GetArenaScopeRanges(gc_alloc_context* acontext, uint8_t** ranges, size_t maxRanges) PURE_VIRTUAL
+    // Closes the scope like ExitArenaScope. flags are GC_ARENA_CLOSE_* bits:
+    // with GC_ARENA_CLOSE_FOLD the scope is folded into gen0 instead of being
+    // reset; the others only record what the check saw.
+    virtual void ExitArenaScopeChecked(gc_alloc_context* acontext, uint32_t flags) PURE_VIRTUAL
+    // Spills the context's open scope where the code that opened it suspends:
+    // its objects fold into gen0 (or its empty region is given back) and the
+    // thread allocates from gen0 until the scope is closed or recycled. Called
+    // on the owning thread in cooperative mode. Starts no GC.
+    virtual void SpillArenaScope(gc_alloc_context* acontext) PURE_VIRTUAL
+
+    // Background GC (stage 2a): the EE tells the GC, on every change of the
+    // JIT write barrier (always with the runtime suspended), whether the arena
+    // escape-recording flavour is now the installed barrier. The GC checks it
+    // fatally on every successful enter and at both ends of a background GC
+    // (GetArenaCounter GC_ARENA_BARRIER_INSTALLED).
+    virtual void ArenaNoteBarrierFlavour(bool arenaFlavour) PURE_VIRTUAL
+    // Arena arming at the first enter (zero-cost gating). ArenaPrepareArm allocates the
+    // escape table (once) and returns it in *table, or false when the feature cannot arm
+    // (it then turns the feature off for the process, as before); ArenaNoteArmed is called
+    // after the EE has installed the arena write barrier and published the table, and
+    // marks the GC's arena checks armed. Only called with the runtime in preemptive mode.
+    virtual bool ArenaPrepareArm(uint8_t** table) PURE_VIRTUAL
+    virtual void ArenaNoteArmed() PURE_VIRTUAL
+    // True if address lies in a region of the scope open on acontext (the regions of
+    // its arena state, head to tail); false when no scope is open there. Called by the
+    // EE's bulk-copy escape scan on the copying thread's own context, in cooperative
+    // mode, so the state cannot change under it. Walks the scope's region list.
+    virtual bool ArenaRegionInOpenScope(gc_alloc_context* acontext, void* address) PURE_VIRTUAL
 };
+
+// GetArenaCounter id -3 is retired (it was the unused bytes of a parked quantum;
+// nothing is parked since the gen0 quantum is retired at enter).
+// GetArenaCounter id (not a counter): 1 if scopes can open (GCArenaScopes is on,
+// every store path records escapes, and the escape table can be allocated), 0
+// otherwise. It is 1 before the first Open (armed is 0 until then); read by the
+// EE's close check and by the tests that skip when scopes cannot open.
+#define GC_ARENA_SCOPES_ENABLED (-2)
+// GetArenaCounter id (not a counter): 1 once the first successful enter has
+// armed the feature (escape table allocated and published, arena write barrier
+// patched in), 0 before. Read by the tests.
+#define GC_ARENA_ARMED (-14)
+// GetArenaCounter id (not a counter), per context: 1 if the last scope closed
+// on the context was reset, 0 if it was folded (at close, at a GC or by a
+// spill). Read by the tests right after an exit.
+#define GC_ARENA_LAST_CLOSE_RESET (-5)
+// GetArenaCounter id (not a counter): 1 when the oracle (GCArenaVerifyClose) and
+// poison mode (GCArenaPoisonReset) are compiled in (Checked and Debug builds).
+// Read by the tests, which expect their effects only then.
+#define GC_ARENA_CHECKER_BUILT (-6)
+// GetArenaCounter id (not a counter): 1 if the EE reports the arena
+// escape-recording write barrier flavour as the installed JIT barrier
+// (ArenaNoteBarrierFlavour). Background GC stage 2a: 1 before a background GC,
+// 0 while its write-watch barrier is on, 1 again after its final mark.
+#define GC_ARENA_BARRIER_INSTALLED (-7)
+// GetArenaCounter id (not a counter): the background GC test hook in effect
+// (GCArenaBgcTest, Checked builds only), 0 for none.
+#define GC_ARENA_BGC_TEST_HOOK (-8)
+
+// GetArenaCounter ids (not counters), per context, read by the tests that keep
+// their own copy of the wrong-hint rule. GC_ARENA_LAST_ENTER: how the
+// context's last enter ended, one of the GC_ARENA_ENTER_* values below, 0 when
+// the context has no arena state yet (it never opened a scope; an enter that
+// a background GC made inert before that leaves none). GC_ARENA_NOTED_FOLDS
+// and GC_ARENA_NOTED_RESETS: the folds and resets recorded so far in the
+// context's wrong-hint history (gc_heap::arena_note_close).
+// GC_ARENA_COLLECTION_FOLDS: the context's scopes that a collection took
+// (folded at a collection's start, or spilled empty at a background GC's
+// gate); those are not in the history, and their closes record nothing.
+#define GC_ARENA_LAST_ENTER (-9)
+#define GC_ARENA_NOTED_FOLDS (-10)
+#define GC_ARENA_NOTED_RESETS (-11)
+#define GC_ARENA_COLLECTION_FOLDS (-12)
+// GetArenaCounter id (not a counter), per context, for ArenaHeapCount: 1 when
+// the context's arena state is on a heap in service (or it has none), 0 when a
+// heap count change left it on a heap it took out of service. Always 1 under
+// workstation GC.
+#define GC_ARENA_STATE_HEAP_IN_SERVICE (-13)
+#define GC_ARENA_ENTER_OPENED 1   // a scope opened
+#define GC_ARENA_ENTER_BOUND  2   // inert: the wrong-hint bound's pause
+#define GC_ARENA_ENTER_BGC    3   // inert: a background GC is in progress
+#define GC_ARENA_ENTER_OTHER  4   // inert: a scope is already open, or a no-GC region
+
+// Flags of IGCHeap::ExitArenaScopeChecked.
+#define GC_ARENA_CLOSE_FOLD           0x1   // fold instead of resetting
+#define GC_ARENA_CLOSE_STACK_HIT      0x2   // the conservative stack scan found a word in the scope
+#define GC_ARENA_CLOSE_STACK_CLEARED  0x4   // ... and the precise walk cleared every hit
+#define GC_ARENA_CLOSE_ROOT_HIT       0x8   // a root outside the stack frames refers into the scope
 
 #ifdef WRITE_BARRIER_CHECK
 void updateGCShadow(Object** ptr, Object* val);

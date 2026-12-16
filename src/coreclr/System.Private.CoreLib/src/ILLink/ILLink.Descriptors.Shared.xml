@@ -5,7 +5,13 @@
       <method name="_RegisterFrozenSegment" />
       <method name="_UnregisterFrozenSegment" />
       <method name="_RefreshMemoryLimit" />
+      <!-- Arena scope prototype methods are invoked by reflection from the experimental GC tests. -->
+      <method name="_EnterArenaScope" />
+      <method name="_ExitArenaScope" />
+      <method name="_GetArenaCounter" />
     </type>
+    <!-- Arena scope prototype API: nothing in the libraries uses it yet; the experimental GC tests open scopes through it by reflection. -->
+    <type fullname="System.Runtime.ArenaScope" />
     <!-- Accessed via native code. -->
     <type fullname="System.Runtime.InteropServices.CustomMarshalers.*" />
 

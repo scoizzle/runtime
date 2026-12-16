@@ -1334,6 +1334,124 @@ FCIMPLEND
 
 #endif // FEATURE_USE_ASM_GC_WRITE_BARRIERS
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+uint8_t* g_arena_escape_table = nullptr;
+uint8_t g_arenaArmed = 0;
+
+void ArenaNoteSyncBlockEntry(Object* obj)
+{
+    STATIC_CONTRACT_NOTHROW;
+    STATIC_CONTRACT_GC_NOTRIGGER;
+
+    // Zero-cost gating: one load and branch on the armed flag.
+    if (VolatileLoadWithoutBarrier(&g_arenaArmed) == 0)
+    {
+        return;
+    }
+    uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
+    BYTE* o = (BYTE*)obj;
+    if ((o < g_lowest_address) || (o >= g_highest_address))
+    {
+        return;
+    }
+
+    uint8_t* escapeByte = table + ((size_t)o >> g_region_shr);
+    uint8_t value = *escapeByte;
+    if (value == GC_ARENA_ESC_CLEAN)
+    {
+        // Release ordering (STRIP-NOTES (x)).
+        VolatileStore(escapeByte, (uint8_t)GC_ARENA_ESC_SYNCBLOCK);
+    }
+}
+
+// The escape scan of a bulk copy, out of line behind the armed branch in
+// InlinedSetCardsAfterBulkCopyHelper (gchelpers.inl).
+//
+// The copied range is read word by word, and a word is not known to be a
+// reference: the range may hold the non-reference fields of value types (a
+// Dictionary entry's hash code and next index, a long). So the scan marks a
+// region only where a real reference could need a first escape recorded, and
+// that is a region of the copying thread's own open scope (the region list,
+// head to tail, of the arena state on the thread's allocation context):
+//   - a CLEAN region of no open scope is another thread's idle cached region
+//     (or a just-closed one), which holds no live objects, so no reference
+//     can point into it. It must stay CLEAN until its owner's next enter
+//     (gc_heap::arena_check_cached), so a non-reference word that happens to
+//     point into it must not mark it;
+//   - a CLEAN region of another thread's open scope cannot be reached by this
+//     thread: a reference to it leaves that thread only through a recording
+//     store, which sets the region's byte above CLEAN first. Any reference this
+//     thread holds to a CLEAN region therefore points into its own scope.
+// This holds for every source kind: a heap array, a stack local (the JIT
+// lowers a struct-local store to CORINFO_HELP_BULK_WRITEBARRIER) and no
+// source at all (the interpreter passes null). With no scope open on the
+// thread, nothing is marked.
+//
+// A heap source keeps the skip: a reference to a CLEAN region cannot exist
+// outside that region without a recording store having marked it, so if no
+// region covering the source range is CLEAN, no word copied from it can be a
+// reference to a CLEAN region, and the scan is skipped with a handful of
+// checks for the whole copy. That stays sound under the rule above, which
+// only narrows what may be marked. Heap sources also keep marking only the
+// regions the source covers, for the same reason. A stack or null source has
+// no such bound and always scans, limited by the open-scope rule alone.
+//
+// Per word: one load, the heap range check, the region and slot compares and,
+// only for a CLEAN candidate outside the slot's own region, the GC's walk of
+// the scope's region list (usually one region) before the byte write.
+void ArenaNoteBulkCopyEscapes(Object** start, const void* source, size_t len)
+{
+    STATIC_CONTRACT_NOTHROW;
+    STATIC_CONTRACT_GC_NOTRIGGER;
+
+    uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
+    bool heapSource = (source != nullptr) &&
+                      ((const uint8_t*)source >= g_lowest_address) &&
+                      ((const uint8_t*)source < g_highest_address);
+    // The regions a word may mark: those the source covers, or every region
+    // (both further limited to the thread's open scope).
+    size_t first = 0;
+    size_t last = SIZE_MAX;
+    bool scan = !heapSource;
+    if (heapSource)
+    {
+        first = (size_t)source >> g_region_shr;
+        last = ((size_t)source + len - 1) >> g_region_shr;
+        for (size_t index = first; index <= last; index++)
+        {
+            if (table[index] == GC_ARENA_ESC_CLEAN)
+            {
+                scan = true;
+                break;
+            }
+        }
+    }
+    if (!scan)
+    {
+        return;
+    }
+    gc_alloc_context* acontext = &GetThreadEEAllocContext()->m_GCAllocContext;
+    IGCHeap* heap = GCHeapUtilities::GetGCHeap();
+    for (size_t i = 0; i < len / sizeof(Object*); i++)
+    {
+        Object* ref = VolatileLoadWithoutBarrier(&start[i]);
+        size_t address = (size_t)ref;
+        if ((address < (size_t)g_lowest_address) || (address >= (size_t)g_highest_address))
+        {
+            continue;
+        }
+        size_t region = address >> g_region_shr;
+        size_t slotRegion = ((size_t)&start[i] >> g_region_shr);
+        if ((region != slotRegion) && (region >= first) && (region <= last) &&
+            (table[region] == GC_ARENA_ESC_CLEAN) &&
+            heap->ArenaRegionInOpenScope(acontext, ref))
+        {
+            VolatileStore(&table[region], (uint8_t)GC_ARENA_ESC_STORE);
+        }
+    }
+}
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
 // This function sets the card table with the granularity of 1 byte, to avoid ghost updates
 //    that could occur if multiple threads were trying to set different bits in the same card.
 
@@ -1360,7 +1478,15 @@ void ErectWriteBarrier(OBJECTREF *dst, OBJECTREF ref)
     }
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 
-    if ((BYTE*) OBJECTREFToObject(ref) >= g_ephemeral_low && (BYTE*) OBJECTREFToObject(ref) < g_ephemeral_high)
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    // Before the ephemeral check, which may cover arena regions and must not
+    // skip recording the escape.
+    bool arenaEscape = ArenaNoteStore(dst, OBJECTREFToObject(ref), GC_ARENA_ESC_STORE);
+#else
+    const bool arenaEscape = false;
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+    if (arenaEscape ||
+        ((BYTE*) OBJECTREFToObject(ref) >= g_ephemeral_low && (BYTE*) OBJECTREFToObject(ref) < g_ephemeral_high))
     {
         // VolatileLoadWithoutBarrier() is used here to prevent fetch of g_card_table from being reordered
         // with g_lowest/highest_address check above. See comment in StompWriteBarrier.

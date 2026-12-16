@@ -287,6 +287,10 @@ WRITE_BARRIER_ENTRY JIT_WriteBarrier
         REPRET
 #endif
 
+        // Room for JIT_WriteBarrier_Arena_Region64 (arena scope prototype,
+        // GCArenaScopes), the largest flavour. Never executed.
+        .skip 192, 0xCC
+
     // make sure this is bigger than any of the others
     .balign 16
         nop

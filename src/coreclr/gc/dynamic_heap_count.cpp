@@ -1168,6 +1168,26 @@ bool gc_heap::change_heap_count (int new_n_heaps)
             }
         }
 
+#ifdef ARENA_SCOPES
+        // Arena regions are on no generation list: move the arena states of
+        // the heaps going idle (and their regions) to the heaps receiving
+        // those heaps' generations. The contexts were fixed above (nothing is
+        // parked). A heap going idle drops its region demand for scopes
+        // (compute_basic_region_budgets): its scopes now take regions from
+        // the receiving heap, and a demand kept while idle would be counted
+        // once more when the heap returns (independent review of
+        // 488a315573c, part 4).
+        if (!init_only_p)
+        {
+            arena_rehome (new_n_heaps);
+            for (int i = new_n_heaps; i < old_n_heaps; i++)
+            {
+                g_heaps[i]->arena_regions_taken = 0;
+                g_heaps[i]->arena_region_demand = 0;
+            }
+        }
+#endif //ARENA_SCOPES
+
         // transfer the free regions from the heaps going idle
         for (int i = new_n_heaps; i < old_n_heaps; i++)
         {
@@ -1219,6 +1239,12 @@ bool gc_heap::change_heap_count (int new_n_heaps)
                 generation_free_obj_space (gen) = 0;
             }
         }
+
+#ifdef ARENA_SCOPES
+        // The rule of folding's flags are per heap and the regions they stand
+        // for moved with the generations above.
+        arena_sparse_flags_rehome (old_n_heaps, new_n_heaps);
+#endif //ARENA_SCOPES
     }
 
     dprintf (3, ("individual heap%d changing %d->%d", heap_number, n_heaps, new_n_heaps));

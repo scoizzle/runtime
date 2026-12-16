@@ -34,9 +34,34 @@ FORCEINLINE uint32_t HandleFetchType(OBJECTHANDLE handle)
     return segment[HANDLE_SEGMENT_BLOCK_TYPE_OFFSET + uBlock];
 }
 
+// Arena scope prototype (GCArenaScopes): a handle that refers to an object in
+// an arena region is an escape of that region, whatever the handle's type.
+FORCEINLINE void HndNoteArenaEscape(_UNCHECKED_OBJECTREF value)
+{
+    uint8_t* escapeTable = g_gc_arena_escape_table;
+    if (escapeTable != nullptr)
+    {
+        uint8_t* o = (uint8_t*)value;
+        if ((o >= g_gc_lowest_address) && (o < g_gc_highest_address))
+        {
+            uint8_t* escapeByte = escapeTable + ((size_t)o >> g_gc_arena_region_shr);
+            if (*escapeByte == GC_ARENA_ESC_CLEAN)
+            {
+                // Release: on weakly ordered CPUs the store that handed the
+                // reference out must be visible before the escape byte
+                // (STRIP-NOTES (x); the arm64 barrier uses stlrb).
+                VolatileStore(escapeByte, (uint8_t)GC_ARENA_ESC_HANDLE);
+            }
+        }
+    }
+}
+
 FORCEINLINE void HndWriteBarrierWorker(OBJECTHANDLE handle, _UNCHECKED_OBJECTREF value)
 {
     _ASSERTE(value != NULL);
+
+    // Before the clump age early return below.
+    HndNoteArenaEscape(value);
 
     uint8_t* barrier = (uint8_t*)((uintptr_t)handle & HANDLE_SEGMENT_ALIGN_MASK);
     _ASSERTE(barrier);

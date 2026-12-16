@@ -739,6 +739,13 @@ DWORD SyncBlockCache::NewSyncBlockSlot(Object *obj)
     SyncTableEntry::GetSyncTableEntry() [indexNewEntry].m_SyncBlock = NULL;
     SyncTableEntry::GetSyncTableEntry() [indexNewEntry].m_Object = obj;
 
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    // The sync table refers to obj from now on: an escape if it is in an arena
+    // scope (ArenaNoteSyncBlockEntry returns at once when there is no escape
+    // table, that is with the feature off).
+    ArenaNoteSyncBlockEntry(obj);
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
     _ASSERTE(indexNewEntry != 0);
 
     return indexNewEntry;

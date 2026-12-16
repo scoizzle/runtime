@@ -2550,6 +2550,13 @@ size_t gc_heap::compute_committed_bytes_per_heap(int oh, size_t& committed_bookk
         accumulate_committed_bytes (freeable_uoh_segment, total_committed_per_heap, committed_bookkeeping, (gc_oh_num)oh);
     }
 
+#ifdef ARENA_SCOPES
+    if ((oh == soh) && arena_any_busy_p())
+    {
+        arena_accumulate_committed_bytes (total_committed_per_heap, committed_bookkeeping);
+    }
+#endif //ARENA_SCOPES
+
     return total_committed_per_heap;
 }
 

@@ -2833,6 +2833,10 @@ void gc_heap::process_remaining_regions (int current_plan_gen_num, generation* c
         (dd_survived_size (dynamic_data_of (2)) ? ((double)dd_pinned_survived_size (dynamic_data_of (0)) * 100.0 / (double)dd_survived_size (dynamic_data_of (0))) : 0)));
 
     int to_be_empty_regions = 0;
+#ifdef ARENA_SCOPES
+    // Planned empty in gen0 like the regions counted below.
+    to_be_empty_regions += arena_plan_skipped_regions;
+#endif //ARENA_SCOPES
 
     // If decide_promote_gen1_pins_p is true, We need to see if we should promote what's left in gen1 pins. We either promote
     // or demote all that's left. As a future performance improvement, we could sort these regions by the amount of
@@ -3609,6 +3613,10 @@ void gc_heap::plan_phase (int condemned_gen_number)
             }
         }
     }
+
+#ifdef ARENA_SCOPES
+    arena_plan_skipped_regions = 0;
+#endif //ARENA_SCOPES
 
     //reset all of the segment's plan_allocated
     {
@@ -8102,6 +8110,18 @@ BOOL gc_heap::decide_on_compacting (int condemned_gen_number,
     // The purpose of calling ensure_gap_allocation here is to make sure
     // that we actually are able to commit the memory to allocate generation
     // starts.
+#ifdef ARENA_SCOPES
+    // The rule of folding (see arena_fold): a sparse folded region is not
+    // swept into gen2. Only where the stock decision sweeps, so counter 79
+    // counts the GCs this rule changed. No gc_heap_compact_reason of its own:
+    // that enum's size is part of the DAC contract (MAX_COMPACT_REASONS_COUNT).
+    if (!should_compact && arena_sparse_rule_compacts_p (condemned_gen_number))
+    {
+        should_compact = TRUE;
+        arena_count (arena_cnt_sparse_fold_compactions, 1);
+    }
+#endif //ARENA_SCOPES
+
     if ((should_compact == FALSE) &&
         (ensure_gap_allocation (condemned_gen_number) == FALSE))
     {

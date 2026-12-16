@@ -13,6 +13,7 @@
 #include "excep.h"
 #include "vars.hpp"
 #include "comutilnative.h"
+#include "arenaclosecheck.h"
 #include "callhelpers.h"
 
 #include "utilcode.h"
@@ -709,6 +710,524 @@ extern "C" int QCALLTYPE GCInterface_EndNoGCRegion(QCallExceptionStatus* qcallEr
     BEGIN_QCALL;
 
     retVal = GCHeapUtilities::GetGCHeap()->EndNoGCRegion();
+
+    END_QCALL;
+
+    return retVal;
+}
+
+// Per-call-site size back-off (STRIP-NOTES (w)). A scope costs a fixed amount
+// (the enter, the close check's stack scan, the exit and the reset: about 2
+// microseconds a request on the fortunes shape) and saves the gen0 work of
+// what it allocates, so a scope that allocates little costs more than it
+// saves. A call site of ArenaScope.Open whose scopes allocate on average less
+// than GCArenaSiteBackoffBytes stops opening them. The back-off is off by
+// default (opt-in through GCArenaSiteBackoffBytes), because the inert path
+// itself cost throughput on the measured shapes (STRIP-NOTES (w.3)): its
+// enters are inert without calling the GC (Open returns a scope that opened
+// nothing, exactly as when the GC refuses an enter), and every 1,024th inert
+// enter on a thread is a probe that opens a real scope. A probe that allocates
+// at least the threshold re-admits the site. An inert enter writes no shared
+// line: the probe countdown and the per-thread counter shard are thread-local
+// or private, and the site slot is only read (STRIP-NOTES (w.4)).
+//
+// The site is the return address into the method that called
+// ArenaScope.Open, found from the exit QCall's frame: Open (NoInlining) is the
+// only caller of GCInterface_EnterArenaScopeFromOpen, so the frames between
+// the InlinedCallFrame and Open's caller are Open and at most the generated
+// QCall wrapper. Their sizes are fixed per code address, so each code address
+// is unwound once (Thread::VirtualUnwindCallFrame) and the distance from its
+// stack pointer to its caller's is cached; an enter then reads the return
+// address with a few loads. The enters through GCInterface_EnterArenaScope
+// (the tests' direct calls) have no site and are never backed off.
+//
+// The table is per process, fixed size, indexed by a hash of the return
+// address; sites that collide share a slot (their averages mix). Its fields
+// are updated without locks: a lost update only delays a decision.
+#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+namespace
+{
+    const int ARENA_SITE_BITS = 10;
+    const uint32_t ARENA_SITE_WINDOW = 64;      // closes per decision
+    const uint32_t ARENA_SITE_PROBE = 1024;     // every Nth enter at an inert site opens
+
+    // Ids of the EE's counters, read through GCInterface_GetArenaCounter after
+    // the GC's (gc/gcpriv.h arena_counter_id ends below 100).
+    const int ARENA_CNT_SITE_INERT_ENTERS = 100;   // enters a backed-off site made inert
+    const int ARENA_CNT_SITE_PROBES = 101;         // probe enters at an inert site
+    const int ARENA_CNT_SITE_BACKOFFS = 102;       // sites that went inert
+    const int ARENA_CNT_SITE_READMITS = 103;       // sites a probe re-admitted
+    const int ARENA_CNT_SITE_UNKNOWN = 104;        // enters from Open whose site was not found
+    const int ARENA_CNT_SITE_FIRST = ARENA_CNT_SITE_INERT_ENTERS;
+    const int ARENA_CNT_SITE_COUNT = 5;
+
+    // The counters are process totals, sharded by thread so that the counter a
+    // hot inert enter bumps is a private cache line. bench3 measured the single
+    // shared line's cost under load ((w.3), (w.4)); reads sum the shards.
+    const int ARENA_SITE_COUNTER_SHARDS = 16;
+    struct alignas(64) ArenaSiteCounter
+    {
+        int64_t value;
+    };
+    ArenaSiteCounter s_arenaSiteCounters[ARENA_CNT_SITE_COUNT][ARENA_SITE_COUNTER_SHARDS];
+    LONG s_arenaSiteShardNext = 0;
+    // 0xFFFFFFFF: not assigned yet. Each thread takes a shard once.
+    PLATFORM_THREAD_LOCAL uint32_t t_arenaSiteShard = 0xFFFFFFFFu;
+
+    uint32_t ArenaSiteShard()
+    {
+        LIMITED_METHOD_CONTRACT;
+        uint32_t shard = t_arenaSiteShard;
+        if (shard == 0xFFFFFFFFu)
+        {
+            shard = (uint32_t)InterlockedIncrement(&s_arenaSiteShardNext) & (ARENA_SITE_COUNTER_SHARDS - 1);
+            t_arenaSiteShard = shard;
+        }
+        return shard;
+    }
+
+    void ArenaSiteCount(int id)
+    {
+        LIMITED_METHOD_CONTRACT;
+        InterlockedIncrement64((LONG64*)&s_arenaSiteCounters[id - ARENA_CNT_SITE_FIRST][ArenaSiteShard()].value);
+    }
+
+    int64_t ArenaSiteCountRead(int id)
+    {
+        LIMITED_METHOD_CONTRACT;
+        int64_t total = 0;
+        for (int i = 0; i < ARENA_SITE_COUNTER_SHARDS; i++)
+        {
+            total += VolatileLoad(&s_arenaSiteCounters[id - ARENA_CNT_SITE_FIRST][i].value);
+        }
+        return total;
+    }
+
+    struct alignas(64) ArenaSite
+    {
+        int32_t inert;
+        uint32_t closes;     // closes in the window
+        int64_t bytes;       // bytes those closes allocated
+    };
+    ArenaSite s_arenaSites[1 << ARENA_SITE_BITS];
+
+    // The thread's probe countdown for inert enters: 0 unarmed (the next inert
+    // enter arms it at 1,024), otherwise the inert enters left before this
+    // thread's next probe. One clock per thread across sites, advanced only on
+    // inert enters, so no inert enter writes a shared line (the site's `inert`
+    // read is the only shared access an inert enter makes).
+    PLATFORM_THREAD_LOCAL uint32_t t_arenaProbeCountdown;
+
+    // -1 not read, otherwise GCArenaSiteBackoffBytes (0: off, the default; a
+    // value in bytes opts in, 32,768 being the break-even threshold).
+    int64_t s_arenaSiteThreshold = -1;
+
+    int64_t ArenaSiteThreshold()
+    {
+        WRAPPER_NO_CONTRACT;
+        int64_t value = VolatileLoad(&s_arenaSiteThreshold);
+        if (value < 0)
+        {
+            static const CLRConfig::ConfigDWORDInfo info = { W("GCArenaSiteBackoffBytes"), 0, CLRConfig::LookupOptions::ParseIntegerAsBase10 };
+            value = (int64_t)CLRConfig::GetConfigValue(info);
+            VolatileStore(&s_arenaSiteThreshold, value);
+        }
+        return value;
+    }
+
+    // Per code address: the distance from the stack pointer of the frame at
+    // that address to its caller's, and whether the frame is ArenaScope.Open.
+    // check is a hash of ra, so a read torn between two writers is rejected.
+    struct ArenaSiteFrame
+    {
+        TADDR ra;
+        uint64_t info;       // offset | isOpen << 31 | check << 32
+    };
+    const int ARENA_FRAME_BITS = 5;
+    ArenaSiteFrame s_arenaFrames[1 << ARENA_FRAME_BITS];
+
+    uint32_t ArenaFrameCheck(TADDR ra)
+    {
+        LIMITED_METHOD_CONTRACT;
+        return (uint32_t)((ra * (TADDR)0xC2B2AE3D27D4EB4Full) >> 32) | 1;
+    }
+
+    ArenaSiteFrame* ArenaFrameSlot(TADDR ra)
+    {
+        LIMITED_METHOD_CONTRACT;
+        return &s_arenaFrames[(ra * (TADDR)0x9E3779B97F4A7C15ull) >> (64 - ARENA_FRAME_BITS)];
+    }
+
+    bool ArenaFrameLookup(TADDR ra, uint32_t* offset, bool* isOpen)
+    {
+        LIMITED_METHOD_CONTRACT;
+        ArenaSiteFrame* slot = ArenaFrameSlot(ra);
+        if (VolatileLoad(&slot->ra) != ra)
+        {
+            return false;
+        }
+        uint64_t info = VolatileLoad(&slot->info);
+        if ((uint32_t)(info >> 32) != ArenaFrameCheck(ra))
+        {
+            return false;
+        }
+        *offset = (uint32_t)(info & 0x7FFFFFFF);
+        *isOpen = ((info >> 31) & 1) != 0;
+        return true;
+    }
+
+    void ArenaFrameStore(TADDR ra, uint32_t offset, bool isOpen)
+    {
+        LIMITED_METHOD_CONTRACT;
+        ArenaSiteFrame* slot = ArenaFrameSlot(ra);
+        VolatileStore(&slot->ra, ra);
+        VolatileStore(&slot->info, (uint64_t)((uint64_t)offset | ((uint64_t)(isOpen ? 1 : 0) << 31) | ((uint64_t)ArenaFrameCheck(ra) << 32)));
+    }
+
+    const int ARENA_SITE_MAX_HOPS = 4;
+
+    // The return address into Open's caller, or 0 when it cannot be found.
+    // Owning thread, cooperative mode, inside the QCall called by Open.
+    TADDR ArenaFindSite(Thread* pThread)
+    {
+        CONTRACTL
+        {
+            NOTHROW;
+            GC_NOTRIGGER;
+            MODE_COOPERATIVE;
+        }
+        CONTRACTL_END;
+
+        Frame* pFrame = pThread->GetFrame();
+        if (!InlinedCallFrame::FrameHasActiveCall(pFrame))
+        {
+            return 0;
+        }
+        InlinedCallFrame* pICF = (InlinedCallFrame*)pFrame;
+        TADDR stackBase = (TADDR)pThread->GetCachedStackBase();
+        TADDR ra = pICF->m_pCallerReturnAddress;
+        TADDR sp = (TADDR)pICF->GetCallSiteSP();
+
+        // The cached path: no unwinding.
+        TADDR walkRa = ra, walkSp = sp;
+        for (int hop = 0; hop < ARENA_SITE_MAX_HOPS; hop++)
+        {
+            uint32_t offset;
+            bool isOpen;
+            if (!ArenaFrameLookup(walkRa, &offset, &isOpen))
+            {
+                break;
+            }
+            TADDR callerSp = walkSp + offset;
+            if ((offset < sizeof(TADDR)) || (callerSp > stackBase) || (callerSp <= walkSp))
+            {
+                break;
+            }
+            TADDR next = *(TADDR*)(callerSp - sizeof(TADDR));
+            if (isOpen)
+            {
+                return next;
+            }
+            walkRa = next;
+            walkSp = callerSp;
+        }
+
+        // A code address not seen yet: unwind from the InlinedCallFrame and
+        // record every frame up to Open's.
+        CONTEXT ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        ctx.Rip = ra;
+        ctx.Rsp = sp;
+        ctx.Rbp = pICF->GetCalleeSavedFP();
+        MethodDesc* pOpen = CoreLibBinder::GetMethod(METHOD__ARENA_SCOPE__OPEN);
+        for (int hop = 0; hop < ARENA_SITE_MAX_HOPS; hop++)
+        {
+            TADDR frameRa = (TADDR)ctx.Rip;
+            TADDR frameSp = (TADDR)ctx.Rsp;
+            EECodeInfo codeInfo(frameRa);
+            if (!codeInfo.IsValid())
+            {
+                return 0;
+            }
+            bool isOpen = (codeInfo.GetMethodDesc() == pOpen);
+            Thread::VirtualUnwindCallFrame(&ctx, NULL, &codeInfo);
+            TADDR callerSp = (TADDR)ctx.Rsp;
+            if ((callerSp <= frameSp) || (callerSp > stackBase) || ((callerSp - frameSp) > 0x7FFFFFFF))
+            {
+                return 0;
+            }
+            ArenaFrameStore(frameRa, (uint32_t)(callerSp - frameSp), isOpen);
+            if (isOpen)
+            {
+                return (TADDR)ctx.Rip;
+            }
+        }
+        return 0;
+    }
+
+    // The thread's scope opened by Open: its site slot (-1 for none), whether
+    // it is a probe, and the thread's allocated bytes at the enter.
+    struct ArenaSiteScope
+    {
+        int32_t slot;
+        bool probe;
+        int64_t start;
+    };
+    PLATFORM_THREAD_LOCAL ArenaSiteScope t_arenaSiteScope = { -1, false, 0 };
+
+    // The bytes the thread has allocated in gen0 and arenas so far, exact
+    // (what GC.GetAllocatedBytesForCurrentThread reports, without the large
+    // object heap): the enter retires and the close takes back the thread's
+    // gen0 span without changing it (arena_retire_gen0_quantum,
+    // arena_take_back_gen0).
+    int64_t ArenaThreadSohBytes(gc_alloc_context* ac)
+    {
+        LIMITED_METHOD_CONTRACT;
+        return ac->alloc_bytes - (int64_t)(ac->alloc_limit - ac->alloc_ptr);
+    }
+
+    // At the close of a scope Open opened: one sample for its site.
+    void ArenaSiteNoteClose(gc_alloc_context* ac)
+    {
+        WRAPPER_NO_CONTRACT;
+        ArenaSiteScope scope = t_arenaSiteScope;
+        t_arenaSiteScope.slot = -1;
+        if (scope.slot < 0)
+        {
+            return;
+        }
+        int64_t threshold = ArenaSiteThreshold();
+        int64_t bytes = ArenaThreadSohBytes(ac) - scope.start;
+        ArenaSite* site = &s_arenaSites[scope.slot];
+        if (scope.probe)
+        {
+            if ((bytes >= threshold) && VolatileLoad(&site->inert))
+            {
+                VolatileStore(&site->closes, 0u);
+                VolatileStore(&site->bytes, (int64_t)0);
+                VolatileStore(&site->inert, 0);
+                ArenaSiteCount(ARENA_CNT_SITE_READMITS);
+            }
+            return;
+        }
+        if (VolatileLoad(&site->inert))
+        {
+            // Opened before the site went inert.
+            return;
+        }
+        InterlockedExchangeAdd64((LONG64*)&site->bytes, bytes);
+        uint32_t closes = InterlockedIncrement((LONG*)&site->closes);
+        if (closes == ARENA_SITE_WINDOW)
+        {
+            int64_t total = InterlockedExchange64((LONG64*)&site->bytes, 0);
+            VolatileStore(&site->closes, 0u);
+            if (total < threshold * (int64_t)ARENA_SITE_WINDOW)
+            {
+                VolatileStore(&site->inert, 1);
+                ArenaSiteCount(ARENA_CNT_SITE_BACKOFFS);
+            }
+        }
+    }
+}
+#endif // TARGET_AMD64 && TARGET_LINUX
+
+// The enters are never refused here: the GC decides whether a scope opens,
+// including the wrong-hint bound (a thread whose scopes mostly fold stops
+// opening them for a while, gc_heap::arena_note_close).
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScope(QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    BOOL retVal = FALSE;
+
+    BEGIN_QCALL;
+
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    // Zero-cost gating: the first enter arms the arena (escape table, arena
+    // write barrier patched in place) before any region is handed out. One
+    // load and branch once armed.
+    ArenaArmOnFirstEnter();
+#endif
+    GCX_COOP();
+
+    ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        retVal = GCHeapUtilities::GetGCHeap()->EnterArenaScope(&pEEAllocContext->m_GCAllocContext) ? TRUE : FALSE;
+#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+        // A scope with no site replaced whatever this thread had open (an
+        // enter that opens nothing leaves that scope, and its sample, alone).
+        if (retVal)
+        {
+            t_arenaSiteScope.slot = -1;
+        }
+#endif
+    }
+    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+
+    END_QCALL;
+
+    return retVal;
+}
+
+// The enter of ArenaScope.Open, its only caller: the same, with the per-site
+// size back-off above.
+extern "C" BOOL QCALLTYPE GCInterface_EnterArenaScopeFromOpen(QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    BOOL retVal = FALSE;
+
+    BEGIN_QCALL;
+
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    ArenaArmOnFirstEnter();
+#endif
+    GCX_COOP();
+
+    ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        gc_alloc_context* ac = &pEEAllocContext->m_GCAllocContext;
+#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+        int32_t slot = -1;
+        bool probe = false;
+        bool inert = false;
+        if ((ArenaSiteThreshold() != 0) && ArenaCloseCheck::IsEnabled(ac))
+        {
+            TADDR site = ArenaFindSite(GetThread());
+            if (site == 0)
+            {
+                ArenaSiteCount(ARENA_CNT_SITE_UNKNOWN);
+            }
+            else
+            {
+                slot = (int32_t)((site * (TADDR)0x9E3779B97F4A7C15ull) >> (64 - ARENA_SITE_BITS));
+                ArenaSite* entry = &s_arenaSites[slot];
+                if (VolatileLoad(&entry->inert))
+                {
+                    // The probe countdown is thread-local: an inert enter writes
+                    // no shared line (benches (w.4)).
+                    uint32_t countdown = t_arenaProbeCountdown;
+                    if (countdown == 0)
+                    {
+                        countdown = ARENA_SITE_PROBE;
+                    }
+                    countdown--;
+                    if (countdown == 0)
+                    {
+                        probe = true;
+                        t_arenaProbeCountdown = ARENA_SITE_PROBE;
+                        ArenaSiteCount(ARENA_CNT_SITE_PROBES);
+                    }
+                    else
+                    {
+                        inert = true;
+                        t_arenaProbeCountdown = countdown;
+                        ArenaSiteCount(ARENA_CNT_SITE_INERT_ENTERS);
+                    }
+                }
+            }
+        }
+        if (!inert)
+        {
+            int64_t start = ArenaThreadSohBytes(ac);
+            retVal = GCHeapUtilities::GetGCHeap()->EnterArenaScope(ac) ? TRUE : FALSE;
+            // Only an enter that opened a scope replaces the thread's record: a
+            // nested enter (inert) leaves the open scope's sample alone.
+            if (retVal)
+            {
+                t_arenaSiteScope.slot = slot;
+                t_arenaSiteScope.probe = probe;
+                t_arenaSiteScope.start = start;
+            }
+        }
+#else
+        retVal = GCHeapUtilities::GetGCHeap()->EnterArenaScope(ac) ? TRUE : FALSE;
+#endif
+    }
+    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+
+    END_QCALL;
+
+    return retVal;
+}
+
+extern "C" void QCALLTYPE GCInterface_ExitArenaScope(QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+    ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        // Check this thread's roots and close (see arenaclosecheck.cpp).
+        gc_alloc_context* pGCAllocContext = &pEEAllocContext->m_GCAllocContext;
+#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+        // Before the close: the bytes the scope allocated, for its site.
+        ArenaSiteNoteClose(pGCAllocContext);
+#endif
+        if (!ArenaCloseCheck::IsEnabled(pGCAllocContext) ||
+            !ArenaCloseCheck::CheckAndExit(pGCAllocContext))
+        {
+            GCHeapUtilities::GetGCHeap()->ExitArenaScope(pGCAllocContext);
+        }
+    }
+    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+
+    END_QCALL;
+}
+
+// Ownership rule O3: the current thread's scope spills where the code that
+// opened it suspends (ArenaScope.SpillAtSuspension).
+extern "C" void QCALLTYPE GCInterface_SpillArenaScope(QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+    ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+    // The scope's close will not run on this thread: no sample.
+    t_arenaSiteScope.slot = -1;
+#endif
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        GCHeapUtilities::GetGCHeap()->SpillArenaScope(&pEEAllocContext->m_GCAllocContext);
+    }
+    pEEAllocContext->UpdateCombinedLimit(ee_alloc_context::IsRandomizedSamplingEnabled());
+
+    END_QCALL;
+}
+
+extern "C" INT64 QCALLTYPE GCInterface_GetArenaCounter(int id, QCallExceptionStatus* qcallError)
+{
+    QCALL_CONTRACT;
+
+    INT64 retVal = 0;
+
+    BEGIN_QCALL;
+
+    GCX_COOP();
+
+#if defined(TARGET_AMD64) && defined(TARGET_LINUX)
+    if ((id >= ARENA_CNT_SITE_FIRST) && (id < ARENA_CNT_SITE_FIRST + ARENA_CNT_SITE_COUNT))
+    {
+        retVal = ArenaSiteCountRead(id);
+    }
+    else
+#endif
+    if (GCHeapUtilities::IsArenaScopeSupported())
+    {
+        ee_alloc_context* pEEAllocContext = &t_runtime_thread_locals.alloc_context;
+        retVal = GCHeapUtilities::GetGCHeap()->GetArenaCounter(&pEEAllocContext->m_GCAllocContext, id);
+    }
 
     END_QCALL;
 

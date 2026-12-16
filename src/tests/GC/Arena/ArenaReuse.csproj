@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): Size hint and reset at close.
+       The arena switches are process-wide runtime configuration, so the test sets them
+       here (workstation non-concurrent GC; scopes are inert under concurrent GC and also run under server GC with background GC off, see ArenaHeapCount.csproj). -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <!-- Custom Main: command-line options (sub-test selection, deliberate violations) for local runs -->
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaReuse.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaScopes" Value="1" />
+    <!-- This test is about reusing one region across many clean scopes, not
+         about the reset budget (ArenaRouting and ArenaResetBudget cover it).
+         A 256 MB gen0 budget makes the reset budget 1 GB, so the long reset
+         loops here keep the collection rate they were written for. -->
+    <CLRTestEnvironmentVariable Include="DOTNET_GCgen0size" Value="0x10000000" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCGen0MaxBudget" Value="0x10000000" />
+  </ItemGroup>
+</Project>

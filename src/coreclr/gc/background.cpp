@@ -2113,6 +2113,16 @@ void gc_heap::background_mark_phase ()
         SoftwareWriteWatch::DisableForGCHeap();
 #endif // FEATURE_USE_SOFTWARE_WRITE_WATCH_FOR_GC_HEAP
 
+#ifdef ARENA_SCOPES
+        if (ARENA_BGC_HOOK (4))
+        {
+            // Hook 4: the gate cleared at the final mark instead of the end.
+            // An enter during the concurrent sweep must be caught by
+            // arena_check_enter_ok (background_running_p is still TRUE).
+            arena_bgc_p = false;
+        }
+#endif //ARENA_SCOPES
+
         GCToEEInterface::AfterGcScanRoots (max_generation, max_generation, &sc);
 
 #ifdef MULTIPLE_HEAPS
@@ -3225,6 +3235,15 @@ void gc_heap::bgc_thread_function()
 
             c_write (settings.concurrent, FALSE);
             gc_background_running = FALSE;
+#ifdef ARENA_SCOPES
+            // After gc_background_running (arena_bgc_end's flag ordering): an
+            // enter that reads the gate clear also reads the background GC
+            // finished. Under gc_lock, as the design requires.
+            if (arena_safe_p)
+            {
+                arena_bgc_end();
+            }
+#endif //ARENA_SCOPES
             keep_bgc_threads_p = FALSE;
             background_gc_done_event.Set();
 

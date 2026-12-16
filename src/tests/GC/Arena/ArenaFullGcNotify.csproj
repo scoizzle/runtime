@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Arena scope prototype (experimental): an allocation the arena serves still
+       checks for an approaching full GC (workstation GC). A 16 MB gen0 budget
+       keeps the stock check's 2 MB gen0 gate opening between fold-paced GCs,
+       and a 64 KB gen1 cap lets that check take its allocation-threshold path. -->
+  <PropertyGroup>
+    <!-- Needed for CLRTestEnvironmentVariable and the custom Main -->
+    <RequiresProcessIsolation>true</RequiresProcessIsolation>
+    <ReferenceXUnitWrapperGenerator>false</ReferenceXUnitWrapperGenerator>
+  </PropertyGroup>
+  <PropertyGroup>
+    <DebugType>PdbOnly</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="ArenaFullGcNotify.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <CLRTestEnvironmentVariable Include="DOTNET_gcServer" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_gcConcurrent" Value="0" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCArenaScopes" Value="1" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCgen0size" Value="0x1000000" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCGen0MaxBudget" Value="0x1000000" />
+    <CLRTestEnvironmentVariable Include="DOTNET_GCGen1MaxBudget" Value="0x10000" />
+  </ItemGroup>
+</Project>

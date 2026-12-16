@@ -811,6 +811,10 @@ HRESULT gc_heap::initialize_gc (size_t soh_segment_size,
 
     dprintf (1, ("conserve_mem_setting = %d", conserve_mem_setting));
 
+#ifdef ARENA_SCOPES
+    arena_initialize();
+#endif //ARENA_SCOPES
+
 #ifdef WRITE_WATCH
     hardware_write_watch_api_supported();
 #ifdef BACKGROUND_GC

@@ -2102,6 +2102,39 @@ size_t gc_heap::compute_basic_region_budgets(
         }
     }
 
+#if defined(ARENA_SCOPES) && defined(MULTIPLE_HEAPS)
+    // Arena scopes: every fold hands its region to gen0 and the scope's next
+    // allocation takes another basic region, so a heap whose scopes fold uses
+    // regions faster than its generation budgets say. Without this the GC
+    // decommits the regions the folds return and the scopes then commit them
+    // again, a few system calls and first-touch faults per fold, under the
+    // heap's allocation lock (measured: 82 us per fold on one thread, and 82 %
+    // of the wall time waiting for that lock on 16). Each heap's budget grows
+    // by the regions its scopes took since the last GC, decayed by half per GC
+    // once they take fewer: a burst is kept for about log2 (burst) + 1 GCs,
+    // then the budget is the stock one again. Not under high memory load or
+    // near the hard limit (the demand drops to zero there), and only when
+    // scopes can open. Workstation GC keeps its free regions committed and has
+    // no such cost, so this is server GC only.
+    if (arena_safe_p)
+    {
+        bool keep_p = !dt_high_memory_load_p() && !near_heap_hard_limit_p();
+        size_t kept = 0;
+        for (int i = 0; i < n_heaps; i++)
+        {
+            gc_heap* hp = g_heaps[i];
+            size_t demand = max (hp->arena_regions_taken, hp->arena_region_demand / 2);
+            hp->arena_regions_taken = 0;
+            hp->arena_region_demand = keep_p ? demand : 0;
+            heap_basic_budget_in_region_units[i] += hp->arena_region_demand;
+            total_budget_in_region_units += hp->arena_region_demand;
+            kept += hp->arena_region_demand;
+        }
+        arena_counters[arena_cnt_regions_kept] += (int64_t)kept;
+        arena_counters[arena_cnt_regions_kept_now] = (int64_t)kept;
+    }
+#endif //ARENA_SCOPES && MULTIPLE_HEAPS
+
     return total_budget_in_region_units;
 }
 

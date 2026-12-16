@@ -29,7 +29,46 @@
     #endif
 #endif
 
-FORCEINLINE void InlinedSetCardsAfterBulkCopyHelper(Object **start, size_t len)
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+// Records an escape when ref is in an arena region and dst is not in that
+// region (escapeValue is the GC_ARENA_ESC_* value naming the path). Returns
+// true for such a store, whose slot then needs a card whatever generation the
+// destination is in: an arena reads as gen2 to the ordinary card logic, and the
+// scope's objects become gen0 when it is folded.
+FORCEINLINE bool ArenaNoteStore(void* dst, Object* ref, uint8_t escapeValue)
+{
+    // Zero-cost gating: one load and branch on the armed flag; nothing else
+    // runs until the first Open has armed the arena.
+    if (VolatileLoadWithoutBarrier(&g_arenaArmed) == 0)
+    {
+        return false;
+    }
+    uint8_t* table = VolatileLoadWithoutBarrier(&g_arena_escape_table);
+
+    BYTE* o = (BYTE*)ref;
+    if ((o < g_lowest_address) || (o >= g_highest_address))
+    {
+        return false;
+    }
+
+    uint8_t* escapeByte = table + ((size_t)o >> g_region_shr);
+    uint8_t value = *escapeByte;
+    if ((value == GC_ARENA_ESC_NONE) || ((((size_t)dst ^ (size_t)o) >> g_region_shr) == 0))
+    {
+        return false;
+    }
+
+    if (value == GC_ARENA_ESC_CLEAN)
+    {
+        // Release: on weakly ordered CPUs the store that handed the reference
+        // out must be visible before the escape byte (STRIP-NOTES (x)).
+        VolatileStore(escapeByte, escapeValue);
+    }
+    return true;
+}
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
+
+FORCEINLINE void InlinedSetCardsAfterBulkCopyHelper(Object **start, const void* source, size_t len)
 {
     // Caller is expected to check whether the writes were even into the heap
     _ASSERTE(len >= sizeof(uintptr_t));
@@ -99,6 +138,16 @@ FORCEINLINE void InlinedSetCardsAfterBulkCopyHelper(Object **start, size_t len)
     }
     while (bundleByteCount != 0);
 #endif
+
+#ifdef FEATURE_ARENA_ESCAPE_BARRIER
+    // Zero-cost gating: one load and branch on the armed flag, and the escape
+    // scan is out of line, so with no scope the bulk copy pays that branch and
+    // nothing else (the scan inline here cost +3.7 % in state A).
+    if (VolatileLoadWithoutBarrier(&g_arenaArmed) != 0)
+    {
+        ArenaNoteBulkCopyEscapes(start, source, len);
+    }
+#endif // FEATURE_ARENA_ESCAPE_BARRIER
 }
 
 #endif // !_GCHELPERS_INL_
