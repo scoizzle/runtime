@@ -8403,18 +8403,24 @@ bool gc_heap::arena_sparse_rule_compacts_p (int condemned_gen_number)
     return (arena_sparse_fold_p && (condemned_gen_number < max_generation));
 }
 
-#ifdef DYNAMIC_HEAP_COUNT
-// change_heap_count moves the generations of the heaps going idle to the
-// heaps staying, and equalize_promoted_bytes moves regions between the heaps
-// in operation: a marked region (see arena_fold) can end up on a heap whose
-// flags are clear, where no GC compacts or skips it (arena_sparse_rule_compacts_p,
-// arena_plan_leave_sparse_dest) until a fold of its own. Between GCs a marked
-// region is in gen0, or in gen1 with heap_segment_flags_arena_sparse_gen1
-// (arena_check_sparse_left). Walks only if some heap had a flag set.
-void gc_heap::arena_sparse_flags_rehome (int heaps_before_or_after, int new_n_heaps)
+#ifdef MULTIPLE_HEAPS
+// The rule of folding's flags (see arena_fold) are per heap, and server GC
+// moves generations' regions between heaps: equalize_promoted_bytes after
+// every mark phase (condemned regions), and change_heap_count (the
+// generations of heaps going idle, then equalize_promoted_bytes). A marked
+// region on a heap whose flags are clear was neither compacted
+// (arena_sparse_rule_compacts_p) nor skipped as a destination
+// (arena_plan_leave_sparse_dest) nor checked (arena_check_sparse_left), and
+// was promoted in place. Sets the flags from the regions' marks on the first
+// heaps_after heaps and clears them on the rest. Between GCs, and before a
+// plan phase, a marked region is in gen0, or in gen1 with
+// heap_segment_flags_arena_sparse_gen1 (arena_check_sparse_left); one in gen1
+// without it gets it, so the heap's next GC that condemns gen1 compacts it
+// out. Walks gen0 and gen1 only if some heap had a flag set.
+void gc_heap::arena_sparse_flags_rehome (int heaps_before, int heaps_after)
 {
     bool any_p = false;
-    for (int i = 0; i < heaps_before_or_after; i++)
+    for (int i = 0; i < max (heaps_before, heaps_after); i++)
     {
         gc_heap* hp = g_heaps[i];
         any_p = any_p || hp->arena_sparse_fold_p || hp->arena_sparse_gen1_p;
@@ -8426,7 +8432,7 @@ void gc_heap::arena_sparse_flags_rehome (int heaps_before_or_after, int new_n_he
         return;
     }
 
-    for (int i = 0; i < new_n_heaps; i++)
+    for (int i = 0; i < heaps_after; i++)
     {
         gc_heap* hp = g_heaps[i];
         for (int gen_number = 0; gen_number <= 1; gen_number++)
@@ -8444,7 +8450,6 @@ void gc_heap::arena_sparse_flags_rehome (int heaps_before_or_after, int new_n_he
                 }
                 else
                 {
-                    assert ((region->flags & heap_segment_flags_arena_sparse_gen1) != 0);
                     region->flags |= heap_segment_flags_arena_sparse_gen1;
                     hp->arena_sparse_gen1_p = true;
                 }
@@ -8452,7 +8457,7 @@ void gc_heap::arena_sparse_flags_rehome (int heaps_before_or_after, int new_n_he
         }
     }
 }
-#endif //DYNAMIC_HEAP_COUNT
+#endif //MULTIPLE_HEAPS
 
 // The rule of folding's part of the plan phase (see arena_fold): a compaction
 // does not use a sparse folded region as a destination, so the region empties

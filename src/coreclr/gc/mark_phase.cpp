@@ -3349,6 +3349,11 @@ void gc_heap::mark_phase (int condemned_gen_number)
 #ifdef USE_REGIONS
         sync_promoted_bytes();
         equalize_promoted_bytes(settings.condemned_generation);
+#if defined(ARENA_SCOPES) && defined(MULTIPLE_HEAPS)
+        // Before the plan phase (arena_plan_leave_sparse_dest,
+        // decide_on_compacting): the marked regions may have moved.
+        arena_sparse_flags_rehome (n_heaps, n_heaps);
+#endif //ARENA_SCOPES && MULTIPLE_HEAPS
 #endif //USE_REGIONS
 
 #ifdef MULTIPLE_HEAPS

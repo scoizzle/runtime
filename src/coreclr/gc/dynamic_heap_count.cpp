@@ -1243,7 +1243,7 @@ bool gc_heap::change_heap_count (int new_n_heaps)
 #ifdef ARENA_SCOPES
         // The rule of folding's flags are per heap and the regions they stand
         // for moved with the generations above.
-        arena_sparse_flags_rehome (max (old_n_heaps, new_n_heaps), new_n_heaps);
+        arena_sparse_flags_rehome (old_n_heaps, new_n_heaps);
 #endif //ARENA_SCOPES
     }
 

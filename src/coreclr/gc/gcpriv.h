@@ -2916,12 +2916,12 @@ private:
     // region off a sparse folded region it has not allocated in yet (see
     // arena_fold). Returns false where the region stays the destination.
     PER_HEAP_METHOD bool arena_plan_leave_sparse_dest (generation* gen, heap_segment* region, uint8_t* old_loc);
-    // After a heap count change moved generations' regions between heaps:
-    // sets arena_sparse_fold_p and arena_sparse_gen1_p on the heaps that now
-    // hold marked regions, clears them elsewhere (see arena_fold).
-#ifdef DYNAMIC_HEAP_COUNT
-    PER_HEAP_ISOLATED_METHOD void arena_sparse_flags_rehome (int heaps_before_or_after, int new_n_heaps);
-#endif //DYNAMIC_HEAP_COUNT
+    // Server GC moved generations' regions between heaps: sets
+    // arena_sparse_fold_p and arena_sparse_gen1_p on the heaps that now hold
+    // marked regions, clears them elsewhere (see arena_fold).
+#ifdef MULTIPLE_HEAPS
+    PER_HEAP_ISOLATED_METHOD void arena_sparse_flags_rehome (int heaps_before, int heaps_after);
+#endif //MULTIPLE_HEAPS
     PER_HEAP_ISOLATED_METHOD arena_state* arena_begin_divert (alloc_context* acontext);
     PER_HEAP_ISOLATED_METHOD void arena_end_divert (alloc_context* acontext, arena_state* arena);
     PER_HEAP_ISOLATED_METHOD void arena_retire_gen0_quantum (arena_state* arena, alloc_context* acontext);
