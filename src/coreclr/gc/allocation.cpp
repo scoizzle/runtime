@@ -8403,6 +8403,57 @@ bool gc_heap::arena_sparse_rule_compacts_p (int condemned_gen_number)
     return (arena_sparse_fold_p && (condemned_gen_number < max_generation));
 }
 
+#ifdef DYNAMIC_HEAP_COUNT
+// change_heap_count moves the generations of the heaps going idle to the
+// heaps staying, and equalize_promoted_bytes moves regions between the heaps
+// in operation: a marked region (see arena_fold) can end up on a heap whose
+// flags are clear, where no GC compacts or skips it (arena_sparse_rule_compacts_p,
+// arena_plan_leave_sparse_dest) until a fold of its own. Between GCs a marked
+// region is in gen0, or in gen1 with heap_segment_flags_arena_sparse_gen1
+// (arena_check_sparse_left). Walks only if some heap had a flag set.
+void gc_heap::arena_sparse_flags_rehome (int heaps_before_or_after, int new_n_heaps)
+{
+    bool any_p = false;
+    for (int i = 0; i < heaps_before_or_after; i++)
+    {
+        gc_heap* hp = g_heaps[i];
+        any_p = any_p || hp->arena_sparse_fold_p || hp->arena_sparse_gen1_p;
+        hp->arena_sparse_fold_p = false;
+        hp->arena_sparse_gen1_p = false;
+    }
+    if (!any_p)
+    {
+        return;
+    }
+
+    for (int i = 0; i < new_n_heaps; i++)
+    {
+        gc_heap* hp = g_heaps[i];
+        for (int gen_number = 0; gen_number <= 1; gen_number++)
+        {
+            for (heap_segment* region = heap_segment_rw (generation_start_segment (hp->generation_of (gen_number)));
+                 region != nullptr; region = heap_segment_next (region))
+            {
+                if ((region->flags & heap_segment_flags_arena_sparse) == 0)
+                {
+                    continue;
+                }
+                if (gen_number == 0)
+                {
+                    hp->arena_sparse_fold_p = true;
+                }
+                else
+                {
+                    assert ((region->flags & heap_segment_flags_arena_sparse_gen1) != 0);
+                    region->flags |= heap_segment_flags_arena_sparse_gen1;
+                    hp->arena_sparse_gen1_p = true;
+                }
+            }
+        }
+    }
+}
+#endif //DYNAMIC_HEAP_COUNT
+
 // The rule of folding's part of the plan phase (see arena_fold): a compaction
 // does not use a sparse folded region as a destination, so the region empties
 // and is freed instead of holding other survivors in gen1 or gen2 (a deferred

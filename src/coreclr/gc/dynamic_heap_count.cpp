@@ -1239,6 +1239,12 @@ bool gc_heap::change_heap_count (int new_n_heaps)
                 generation_free_obj_space (gen) = 0;
             }
         }
+
+#ifdef ARENA_SCOPES
+        // The rule of folding's flags are per heap and the regions they stand
+        // for moved with the generations above.
+        arena_sparse_flags_rehome (max (old_n_heaps, new_n_heaps), new_n_heaps);
+#endif //ARENA_SCOPES
     }
 
     dprintf (3, ("individual heap%d changing %d->%d", heap_number, n_heaps, new_n_heaps));
